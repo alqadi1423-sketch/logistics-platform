@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 
 /**
  * Interim authentication for the pre-NestJS stepping stone.
@@ -7,6 +8,10 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
  * Only its SHA-256 hash is stored here (never in the domain layer).
  * Presenting the access key to POST /login exchanges it for a bearer
  * session token; only the token's hash is stored, with an expiry.
+ *
+ * Credentials and sessions persist in the same SQLite database as the
+ * domain data (see sqlite-repository.ts), so logins survive restarts.
+ * Constructed without a database it uses a private in-memory one.
  *
  * This is deliberately minimal: no passwords, no recovery, no
  * revocation UI. It must be replaced by real auth (hashed passwords
@@ -20,6 +25,22 @@ export interface Session {
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS auth_credentials (
+  access_key_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
+  ON auth_sessions (user_id);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry
+  ON auth_sessions (expires_at);
+`;
+
 function hashSecret(secret: string): string {
   return createHash("sha256").update(secret).digest("hex");
 }
@@ -31,29 +52,33 @@ function secretsEqual(a: string, b: string): boolean {
 }
 
 export class AuthStore {
-  /** access-key hash -> userId */
-  credentials: Map<string, string>;
-  /** userId -> access-key hash (to replace a key if re-issued) */
-  credentialByUser: Map<string, string>;
-  /** session-token hash -> session */
-  sessions: Map<string, Session>;
+  db: DatabaseSync;
+  ownsDb: boolean;
 
-  constructor() {
-    this.credentials = new Map();
-    this.credentialByUser = new Map();
-    this.sessions = new Map();
+  constructor(db?: DatabaseSync) {
+    this.db = db ?? new DatabaseSync(":memory:");
+    this.ownsDb = db === undefined;
+    this.db.exec(SCHEMA);
+  }
+
+  close(): void {
+    if (this.ownsDb) {
+      this.db.close();
+    }
   }
 
   /** Issues a new access key for a user; the plaintext is returned once. */
   issueAccessKey(userId: string): string {
-    const previous = this.credentialByUser.get(userId);
-    if (previous) {
-      this.credentials.delete(previous);
-    }
     const accessKey = `ak_${randomBytes(24).toString("base64url")}`;
-    const hash = hashSecret(accessKey);
-    this.credentials.set(hash, userId);
-    this.credentialByUser.set(userId, hash);
+    // One live key per user: re-issuing replaces the previous hash.
+    this.db
+      .prepare("DELETE FROM auth_credentials WHERE user_id = ?")
+      .run(userId);
+    this.db
+      .prepare(
+        "INSERT INTO auth_credentials (access_key_hash, user_id) VALUES (?, ?)",
+      )
+      .run(hashSecret(accessKey), userId);
     return accessKey;
   }
 
@@ -65,11 +90,15 @@ export class AuthStore {
     if (typeof accessKey !== "string" || accessKey.length === 0) {
       return null;
     }
-    const hash = hashSecret(accessKey);
-    const owner = this.credentials.get(hash);
-    if (!owner) {
+    const row: any = this.db
+      .prepare(
+        "SELECT user_id FROM auth_credentials WHERE access_key_hash = ?",
+      )
+      .get(hashSecret(accessKey));
+    if (!row) {
       return null;
     }
+    const owner: string = row.user_id;
     if (userId !== undefined && userId !== null && userId !== "") {
       if (typeof userId !== "string" || !secretsEqual(owner, userId)) {
         return null;
@@ -81,10 +110,15 @@ export class AuthStore {
   /** Creates a bearer session token; plaintext returned once. */
   createSession(userId: string): string {
     const token = `st_${randomBytes(32).toString("base64url")}`;
-    this.sessions.set(hashSecret(token), {
-      userId,
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    });
+    this.db
+      .prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")
+      .run(Date.now());
+    this.db
+      .prepare(
+        `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(hashSecret(token), userId, Date.now() + SESSION_TTL_MS);
     return token;
   }
 
@@ -94,20 +128,28 @@ export class AuthStore {
       return null;
     }
     const hash = hashSecret(token);
-    const session = this.sessions.get(hash);
-    if (!session) {
+    const row: any = this.db
+      .prepare(
+        "SELECT user_id, expires_at FROM auth_sessions WHERE token_hash = ?",
+      )
+      .get(hash);
+    if (!row) {
       return null;
     }
-    if (session.expiresAt <= Date.now()) {
-      this.sessions.delete(hash);
+    if (Number(row.expires_at) <= Date.now()) {
+      this.db
+        .prepare("DELETE FROM auth_sessions WHERE token_hash = ?")
+        .run(hash);
       return null;
     }
-    return session.userId;
+    return row.user_id as string;
   }
 
   revokeSession(token: unknown): void {
     if (typeof token === "string") {
-      this.sessions.delete(hashSecret(token));
+      this.db
+        .prepare("DELETE FROM auth_sessions WHERE token_hash = ?")
+        .run(hashSecret(token));
     }
   }
 }

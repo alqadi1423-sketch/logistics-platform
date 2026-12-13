@@ -1,0 +1,626 @@
+import { DatabaseSync } from "node:sqlite";
+import type {
+  AuditEntry,
+  CodCollection,
+  CodHandover,
+  Driver,
+  DriverLocation,
+  Merchant,
+  Notification,
+  NotificationStatus,
+  Order,
+  OrderReturn,
+  OrderStatusEvent,
+  ProofOfDelivery,
+  Role,
+  User,
+} from "./entities.ts";
+import type { Repository } from "./repository.ts";
+
+/**
+ * Interim persistent Repository on Node's built-in SQLite
+ * (node:sqlite, no external dependencies). It replaces the in-memory
+ * repository so state survives restarts, and is itself replaced by
+ * PostgreSQL/Prisma later — the Repository interface is the boundary.
+ *
+ * Each entity is one row: key columns (id, merchant_id, status,
+ * tracking_token, ...) are real indexed columns for lookup and tenant
+ * scoping; the full entity is stored as a JSON payload. `seq` is an
+ * autoincrement insertion order so list results are stable and
+ * append-only records (events, collections, audit) keep their order.
+ *
+ * Schema creation is idempotent (CREATE ... IF NOT EXISTS) and runs
+ * on open, so opening an existing database file is the migration.
+ */
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS merchants (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS users (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT,
+  role TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_users_merchant ON users (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_users_role ON users (role);
+CREATE TABLE IF NOT EXISTS drivers (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drivers_merchant ON drivers (merchant_id);
+CREATE TABLE IF NOT EXISTS orders (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  tracking_token TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant ON orders (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_status
+  ON orders (merchant_id, status);
+CREATE TABLE IF NOT EXISTS order_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_events_order
+  ON order_events (merchant_id, order_id);
+CREATE TABLE IF NOT EXISTS proofs_of_delivery (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_proofs_order
+  ON proofs_of_delivery (merchant_id, order_id);
+CREATE TABLE IF NOT EXISTS cod_collections (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_merchant
+  ON cod_collections (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_driver
+  ON cod_collections (merchant_id, driver_id);
+CREATE TABLE IF NOT EXISTS notifications (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_merchant
+  ON notifications (merchant_id, status);
+CREATE INDEX IF NOT EXISTS idx_notifications_status
+  ON notifications (status);
+CREATE TABLE IF NOT EXISTS cod_handovers (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_merchant
+  ON cod_handovers (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_driver
+  ON cod_handovers (merchant_id, driver_id);
+CREATE TABLE IF NOT EXISTS order_returns (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_returns_merchant
+  ON order_returns (merchant_id);
+CREATE TABLE IF NOT EXISTS audit_entries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_entries_merchant
+  ON audit_entries (merchant_id);
+CREATE TABLE IF NOT EXISTS driver_locations (
+  driver_id TEXT PRIMARY KEY,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_locations_merchant
+  ON driver_locations (merchant_id);
+`;
+
+function payloadOf(entity: unknown): string {
+  return JSON.stringify(entity);
+}
+
+function parse<T>(row: any): T | null {
+  return row ? (JSON.parse(row.payload) as T) : null;
+}
+
+function parseAll<T>(rows: any[]): T[] {
+  return rows.map((row) => JSON.parse(row.payload) as T);
+}
+
+export class SqliteRepository implements Repository {
+  db: DatabaseSync;
+  ownsDb: boolean;
+
+  /**
+   * Accepts a database file path (or ":memory:") or an already-open
+   * DatabaseSync, so the API layer can share one database file with
+   * the auth store. close() only closes a database this instance
+   * opened itself.
+   */
+  constructor(pathOrDb: string | DatabaseSync = ":memory:") {
+    if (typeof pathOrDb === "string") {
+      this.db = new DatabaseSync(pathOrDb);
+      this.ownsDb = true;
+      if (pathOrDb !== ":memory:") {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+      }
+    } else {
+      this.db = pathOrDb;
+      this.ownsDb = false;
+    }
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.db.exec(SCHEMA);
+  }
+
+  close(): void {
+    if (this.ownsDb) {
+      this.db.close();
+    }
+  }
+
+  async insertMerchant(merchant: Merchant): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO merchants (id, payload) VALUES (?, ?)
+         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload`,
+      )
+      .run(merchant.id, payloadOf(merchant));
+  }
+
+  async getMerchant(id: string): Promise<Merchant | null> {
+    return parse<Merchant>(
+      this.db.prepare("SELECT payload FROM merchants WHERE id = ?").get(id),
+    );
+  }
+
+  async insertUser(user: User): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO users (id, merchant_id, role, payload) VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           role = excluded.role,
+           payload = excluded.payload`,
+      )
+      .run(user.id, user.merchantId, user.role, payloadOf(user));
+  }
+
+  async getUser(id: string): Promise<User | null> {
+    return parse<User>(
+      this.db.prepare("SELECT payload FROM users WHERE id = ?").get(id),
+    );
+  }
+
+  async listUsersByMerchant(merchantId: string): Promise<User[]> {
+    return parseAll<User>(
+      this.db
+        .prepare(
+          "SELECT payload FROM users WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+
+  async countUsersByRole(role: Role): Promise<number> {
+    const row: any = this.db
+      .prepare("SELECT COUNT(*) AS n FROM users WHERE role = ?")
+      .get(role);
+    return Number(row.n);
+  }
+
+  async insertDriver(driver: Driver): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO drivers (id, merchant_id, user_id, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           user_id = excluded.user_id,
+           payload = excluded.payload`,
+      )
+      .run(driver.id, driver.merchantId, driver.userId, payloadOf(driver));
+  }
+
+  async getDriver(id: string): Promise<Driver | null> {
+    return parse<Driver>(
+      this.db.prepare("SELECT payload FROM drivers WHERE id = ?").get(id),
+    );
+  }
+
+  async getDriverByUserId(userId: string): Promise<Driver | null> {
+    return parse<Driver>(
+      this.db
+        .prepare("SELECT payload FROM drivers WHERE user_id = ?")
+        .get(userId),
+    );
+  }
+
+  async listDriversByMerchant(merchantId: string): Promise<Driver[]> {
+    return parseAll<Driver>(
+      this.db
+        .prepare(
+          "SELECT payload FROM drivers WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertOrder(order: Order): Promise<void> {
+    this.upsertOrder(order);
+  }
+
+  async getOrder(id: string): Promise<Order | null> {
+    return parse<Order>(
+      this.db.prepare("SELECT payload FROM orders WHERE id = ?").get(id),
+    );
+  }
+
+  async updateOrder(order: Order): Promise<void> {
+    this.upsertOrder(order);
+  }
+
+  upsertOrder(order: Order): void {
+    this.db
+      .prepare(
+        `INSERT INTO orders (id, merchant_id, status, tracking_token, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           tracking_token = excluded.tracking_token,
+           payload = excluded.payload`,
+      )
+      .run(
+        order.id,
+        order.merchantId,
+        order.status,
+        order.trackingToken,
+        payloadOf(order),
+      );
+  }
+
+  async listOrdersByMerchant(merchantId: string): Promise<Order[]> {
+    return parseAll<Order>(
+      this.db
+        .prepare(
+          "SELECT payload FROM orders WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertOrderEvent(event: OrderStatusEvent): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO order_events (id, merchant_id, order_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(event.id, event.merchantId, event.orderId, payloadOf(event));
+  }
+
+  async listOrderEvents(
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderStatusEvent[]> {
+    return parseAll<OrderStatusEvent>(
+      this.db
+        .prepare(
+          `SELECT payload FROM order_events
+           WHERE merchant_id = ? AND order_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, orderId),
+    );
+  }
+
+  async getOrderByTrackingToken(token: string): Promise<Order | null> {
+    return parse<Order>(
+      this.db
+        .prepare("SELECT payload FROM orders WHERE tracking_token = ?")
+        .get(token),
+    );
+  }
+
+  async insertProofOfDelivery(proof: ProofOfDelivery): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO proofs_of_delivery (id, merchant_id, order_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(proof.id, proof.merchantId, proof.orderId, payloadOf(proof));
+  }
+
+  async listProofsByOrder(
+    merchantId: string,
+    orderId: string,
+  ): Promise<ProofOfDelivery[]> {
+    return parseAll<ProofOfDelivery>(
+      this.db
+        .prepare(
+          `SELECT payload FROM proofs_of_delivery
+           WHERE merchant_id = ? AND order_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, orderId),
+    );
+  }
+
+  async insertCodCollection(collection: CodCollection): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO cod_collections
+           (id, merchant_id, driver_id, order_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        collection.id,
+        collection.merchantId,
+        collection.driverId,
+        collection.orderId,
+        payloadOf(collection),
+      );
+  }
+
+  async listCodCollectionsByMerchant(
+    merchantId: string,
+  ): Promise<CodCollection[]> {
+    return parseAll<CodCollection>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cod_collections
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async listCodCollectionsByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CodCollection[]> {
+    return parseAll<CodCollection>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cod_collections
+           WHERE merchant_id = ? AND driver_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, driverId),
+    );
+  }
+
+  async insertNotification(notification: Notification): Promise<void> {
+    this.upsertNotification(notification);
+  }
+
+  async updateNotification(notification: Notification): Promise<void> {
+    this.upsertNotification(notification);
+  }
+
+  upsertNotification(notification: Notification): void {
+    this.db
+      .prepare(
+        `INSERT INTO notifications (id, merchant_id, status, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(
+        notification.id,
+        notification.merchantId,
+        notification.status,
+        payloadOf(notification),
+      );
+  }
+
+  async listNotificationsByMerchant(
+    merchantId: string,
+    status?: NotificationStatus,
+  ): Promise<Notification[]> {
+    if (status === undefined) {
+      return parseAll<Notification>(
+        this.db
+          .prepare(
+            `SELECT payload FROM notifications
+             WHERE merchant_id = ? ORDER BY seq`,
+          )
+          .all(merchantId),
+      );
+    }
+    return parseAll<Notification>(
+      this.db
+        .prepare(
+          `SELECT payload FROM notifications
+           WHERE merchant_id = ? AND status = ? ORDER BY seq`,
+        )
+        .all(merchantId, status),
+    );
+  }
+
+  async listPendingNotifications(limit: number): Promise<Notification[]> {
+    return parseAll<Notification>(
+      this.db
+        .prepare(
+          `SELECT payload FROM notifications
+           WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+        )
+        .all(limit),
+    );
+  }
+
+  async insertCodHandover(handover: CodHandover): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO cod_handovers (id, merchant_id, driver_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        handover.id,
+        handover.merchantId,
+        handover.driverId,
+        payloadOf(handover),
+      );
+  }
+
+  async listCodHandoversByMerchant(
+    merchantId: string,
+  ): Promise<CodHandover[]> {
+    return parseAll<CodHandover>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cod_handovers
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async listCodHandoversByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CodHandover[]> {
+    return parseAll<CodHandover>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cod_handovers
+           WHERE merchant_id = ? AND driver_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, driverId),
+    );
+  }
+
+  async insertOrderReturn(orderReturn: OrderReturn): Promise<void> {
+    this.upsertOrderReturn(orderReturn);
+  }
+
+  async updateOrderReturn(orderReturn: OrderReturn): Promise<void> {
+    this.upsertOrderReturn(orderReturn);
+  }
+
+  upsertOrderReturn(orderReturn: OrderReturn): void {
+    this.db
+      .prepare(
+        `INSERT INTO order_returns
+           (id, merchant_id, order_id, status, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           order_id = excluded.order_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(
+        orderReturn.id,
+        orderReturn.merchantId,
+        orderReturn.orderId,
+        orderReturn.status,
+        payloadOf(orderReturn),
+      );
+  }
+
+  async getOrderReturn(id: string): Promise<OrderReturn | null> {
+    return parse<OrderReturn>(
+      this.db
+        .prepare("SELECT payload FROM order_returns WHERE id = ?")
+        .get(id),
+    );
+  }
+
+  async listOrderReturnsByMerchant(
+    merchantId: string,
+  ): Promise<OrderReturn[]> {
+    return parseAll<OrderReturn>(
+      this.db
+        .prepare(
+          `SELECT payload FROM order_returns
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertAuditEntry(entry: AuditEntry): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO audit_entries (id, merchant_id, payload)
+         VALUES (?, ?, ?)`,
+      )
+      .run(entry.id, entry.merchantId, payloadOf(entry));
+  }
+
+  async listAuditEntriesByMerchant(
+    merchantId: string,
+  ): Promise<AuditEntry[]> {
+    return parseAll<AuditEntry>(
+      this.db
+        .prepare(
+          `SELECT payload FROM audit_entries
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async listOrderEventsByMerchant(
+    merchantId: string,
+  ): Promise<OrderStatusEvent[]> {
+    return parseAll<OrderStatusEvent>(
+      this.db
+        .prepare(
+          `SELECT payload FROM order_events
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async upsertDriverLocation(location: DriverLocation): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO driver_locations (driver_id, merchant_id, payload)
+         VALUES (?, ?, ?)
+         ON CONFLICT(driver_id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           payload = excluded.payload`,
+      )
+      .run(location.driverId, location.merchantId, payloadOf(location));
+  }
+
+  async getDriverLocation(driverId: string): Promise<DriverLocation | null> {
+    return parse<DriverLocation>(
+      this.db
+        .prepare("SELECT payload FROM driver_locations WHERE driver_id = ?")
+        .get(driverId),
+    );
+  }
+}

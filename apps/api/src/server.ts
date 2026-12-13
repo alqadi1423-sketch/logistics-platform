@@ -1,11 +1,12 @@
 import { createServer } from "node:http";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DomainError,
-  InMemoryRepository,
   LogisticsService,
+  SqliteRepository,
 } from "../../../packages/domain/src/index.ts";
 import { AuthStore } from "./auth.ts";
 
@@ -14,6 +15,12 @@ import { AuthStore } from "./auth.ts";
  * Interim stepping stone before NestJS/PostgreSQL: all business rules
  * stay in the domain service; this layer only does HTTP, interim auth
  * (see auth.ts), input-shape checks, and error mapping.
+ *
+ * State persists in one SQLite file (domain data + auth) via
+ * node:sqlite, so restarts keep merchants, orders, credentials, and
+ * sessions. `npm start` uses DATABASE_PATH, defaulting to
+ * ./data/logistics.db; createApp() without a path uses :memory:
+ * (tests pass a temp file or :memory: explicitly).
  */
 
 const MAX_BODY_BYTES = 64 * 1024;
@@ -88,12 +95,22 @@ interface Route {
 
 export interface AppOptions {
   serviceOptions?: Record<string, any>;
+  /** SQLite file path, or ":memory:" (default, for tests). */
+  databasePath?: string;
 }
 
 export function createApp(options: AppOptions = {}): any {
-  const repo = new InMemoryRepository();
+  const databasePath = options.databasePath ?? ":memory:";
+  if (databasePath !== ":memory:") {
+    mkdirSync(dirname(databasePath), { recursive: true });
+  }
+  const db = new DatabaseSync(databasePath);
+  if (databasePath !== ":memory:") {
+    db.exec("PRAGMA journal_mode = WAL;");
+  }
+  const repo = new SqliteRepository(db);
   const service = new LogisticsService(repo, options.serviceOptions ?? {});
-  const auth = new AuthStore();
+  const auth = new AuthStore(db);
 
   const indexHtmlPath = join(
     dirname(fileURLToPath(import.meta.url)),
@@ -541,7 +558,16 @@ export function createApp(options: AppOptions = {}): any {
     }
   });
 
-  return { server, service, repo, auth };
+  /** Stops the HTTP server (if listening) and closes the database. */
+  async function close(): Promise<void> {
+    if (server.listening) {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+    db.close();
+  }
+
+  return { server, service, repo, auth, db, close };
 }
 
 const isMain =
@@ -549,9 +575,11 @@ const isMain =
   import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
   const port = Number(process.env.PORT ?? 3000);
-  const { server } = createApp();
+  const databasePath = process.env.DATABASE_PATH ?? "./data/logistics.db";
+  const { server } = createApp({ databasePath });
   server.listen(port, () => {
     console.log(`Logistics platform API listening on http://localhost:${port}`);
+    console.log(`Database: ${databasePath}`);
     console.log("First run: POST /bootstrap to create the platform admin.");
   });
 }
