@@ -1,4 +1,5 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 
 /**
@@ -13,9 +14,13 @@ import { DatabaseSync } from "node:sqlite";
  * domain data (see sqlite-repository.ts), so logins survive restarts.
  * Constructed without a database it uses a private in-memory one.
  *
- * This is deliberately minimal: no passwords, no recovery, no
- * revocation UI. It must be replaced by real auth (hashed passwords
- * or an identity provider) before any production use.
+ * Phase B adds real email/password auth alongside the access keys
+ * (kept working for demo/seed and API clients): scrypt password
+ * hashing, hashed single-use reset/verification tokens, and cookie
+ * sessions with CSRF (server.ts). Email delivery of tokens needs a
+ * provider (Phase C/D); until then tokens are recorded in an
+ * outbox-style table without plaintext and can only be surfaced in
+ * explicit dev mode (AUTH_DEV_TOKENS=1, never in production).
  */
 
 export interface Session {
@@ -23,7 +28,24 @@ export interface Session {
   expiresAt: number;
 }
 
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+/**
+ * scrypt parameters (OWASP-recommended interactive-login profile):
+ * N=16384, r=8, p=1, 64-byte key, 16-byte per-user salt.
+ * Encoded as scrypt$N$r$p$saltB64url$hashB64url so params can be
+ * raised later without invalidating existing hashes.
+ */
+export const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1, keylen: 64 } as const;
+const PASSWORD_MIN_LENGTH = 10;
+const PASSWORD_MAX_LENGTH = 128;
+export const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+export const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+const scryptAsync = promisify(scrypt) as (
+  password: string,
+  salt: Buffer,
+  keylen: number,
+  options: Record<string, number>,
+) => Promise<Buffer>;
 /** 24 random bytes = 192 bits of entropy; 32 bytes = 256 bits. */
 const ACCESS_KEY_BYTES = 24;
 const SESSION_TOKEN_BYTES = 32;
@@ -45,6 +67,31 @@ CREATE INDEX IF NOT EXISTS idx_auth_sessions_user
   ON auth_sessions (user_id);
 CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry
   ON auth_sessions (expires_at);
+CREATE TABLE IF NOT EXISTS auth_passwords (
+  user_id TEXT PRIMARY KEY,
+  password_hash TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auth_tokens (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  used_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_auth_tokens_user
+  ON auth_tokens (user_id, purpose);
+-- Outbox-style delivery record. Deliberately contains NO token
+-- plaintext (only its hash lives in auth_tokens): when an email
+-- provider is wired (Phase C/D) it mints/delivers through its own
+-- secure channel and marks rows sent.
+CREATE TABLE IF NOT EXISTS auth_email_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending_provider',
+  created_at INTEGER NOT NULL
+);
 `;
 
 function hashSecret(secret: string): string {
@@ -57,14 +104,29 @@ function secretsEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
+export interface AuthStoreOptions {
+  sessionTtlMs?: number;
+}
+
+export type OneTimeTokenPurpose = "password_reset" | "email_verification";
+
 export class AuthStore {
   db: DatabaseSync;
   ownsDb: boolean;
+  sessionTtlMs: number;
 
-  constructor(db?: DatabaseSync) {
+  constructor(db?: DatabaseSync, options: AuthStoreOptions = {}) {
     this.db = db ?? new DatabaseSync(":memory:");
     this.ownsDb = db === undefined;
+    this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
     this.db.exec(SCHEMA);
+    // Migration for pre-Phase-B databases: CSRF hash per session.
+    const cols = this.db
+      .prepare("PRAGMA table_info(auth_sessions)")
+      .all() as any[];
+    if (!cols.some((c) => c.name === "csrf_hash")) {
+      this.db.exec("ALTER TABLE auth_sessions ADD COLUMN csrf_hash TEXT");
+    }
   }
 
   close(): void {
@@ -131,7 +193,7 @@ export class AuthStore {
         `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
          VALUES (?, ?, ?)`,
       )
-      .run(hashSecret(token), userId, Date.now() + SESSION_TTL_MS);
+      .run(hashSecret(token), userId, Date.now() + this.sessionTtlMs);
     return token;
   }
 
@@ -169,6 +231,216 @@ export class AuthStore {
       .prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")
       .run(now);
     return Number(result.changes ?? 0);
+  }
+
+  // ---- passwords (Phase B) -------------------------------------------
+
+  static validatePassword(password: unknown): string {
+    if (
+      typeof password !== "string" ||
+      password.length < PASSWORD_MIN_LENGTH ||
+      password.length > PASSWORD_MAX_LENGTH
+    ) {
+      throw new Error(
+        `Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters`,
+      );
+    }
+    return password;
+  }
+
+  async setPassword(userId: string, password: unknown): Promise<void> {
+    const valid = AuthStore.validatePassword(password);
+    const salt = randomBytes(16);
+    const derived = await scryptAsync(valid, salt, SCRYPT_PARAMS.keylen, {
+      N: SCRYPT_PARAMS.N,
+      r: SCRYPT_PARAMS.r,
+      p: SCRYPT_PARAMS.p,
+      maxmem: 64 * 1024 * 1024,
+    });
+    const encoded = [
+      "scrypt",
+      SCRYPT_PARAMS.N,
+      SCRYPT_PARAMS.r,
+      SCRYPT_PARAMS.p,
+      salt.toString("base64url"),
+      derived.toString("base64url"),
+    ].join("$");
+    this.db
+      .prepare(
+        `INSERT INTO auth_passwords (user_id, password_hash, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(user_id) DO UPDATE SET
+           password_hash = excluded.password_hash,
+           updated_at = excluded.updated_at`,
+      )
+      .run(userId, encoded, Date.now());
+  }
+
+  hasPassword(userId: string): boolean {
+    return (
+      this.db
+        .prepare("SELECT user_id FROM auth_passwords WHERE user_id = ?")
+        .get(userId) !== undefined
+    );
+  }
+
+  /** Constant-work verify: unknown users run scrypt against a dummy. */
+  async verifyPassword(
+    userId: string | null,
+    password: unknown,
+  ): Promise<boolean> {
+    if (
+      typeof password !== "string" ||
+      password.length === 0 ||
+      password.length > PASSWORD_MAX_LENGTH
+    ) {
+      return false;
+    }
+    const row: any = userId
+      ? this.db
+          .prepare(
+            "SELECT password_hash FROM auth_passwords WHERE user_id = ?",
+          )
+          .get(userId)
+      : undefined;
+    const encoded: string =
+      row?.password_hash ??
+      // Dummy hash with production params; result is discarded.
+      `scrypt$${SCRYPT_PARAMS.N}$${SCRYPT_PARAMS.r}$${SCRYPT_PARAMS.p}$` +
+        `${Buffer.alloc(16).toString("base64url")}$` +
+        `${Buffer.alloc(SCRYPT_PARAMS.keylen).toString("base64url")}`;
+    const parts = encoded.split("$");
+    if (parts.length !== 6 || parts[0] !== "scrypt") {
+      return false;
+    }
+    const [, n, r, p, saltB64, hashB64] = parts;
+    const expected = Buffer.from(hashB64, "base64url");
+    let derived: Buffer;
+    try {
+      derived = await scryptAsync(password, Buffer.from(saltB64, "base64url"), expected.length, {
+        N: Number(n),
+        r: Number(r),
+        p: Number(p),
+        maxmem: 64 * 1024 * 1024,
+      });
+    } catch {
+      return false;
+    }
+    const matches =
+      derived.length === expected.length &&
+      timingSafeEqual(derived, expected);
+    return row !== undefined && matches;
+  }
+
+  // ---- one-time tokens: password reset / email verification ---------
+
+  /**
+   * Mints a single-use token; only its SHA-256 hash is stored.
+   * Previous unused tokens for the same purpose are invalidated.
+   * An outbox row records that delivery is owed (no plaintext).
+   */
+  createOneTimeToken(
+    userId: string,
+    purpose: OneTimeTokenPurpose,
+    ttlMs: number,
+  ): string {
+    const token = `ot_${randomBytes(32).toString("base64url")}`;
+    this.db
+      .prepare(
+        "DELETE FROM auth_tokens WHERE user_id = ? AND purpose = ? AND used_at IS NULL",
+      )
+      .run(userId, purpose);
+    this.db
+      .prepare(
+        `INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(hashSecret(token), userId, purpose, Date.now() + ttlMs);
+    this.db
+      .prepare(
+        `INSERT INTO auth_email_outbox (user_id, purpose, created_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(userId, purpose, Date.now());
+    return token;
+  }
+
+  /** Consumes a token exactly once; returns userId or null. */
+  consumeOneTimeToken(
+    token: unknown,
+    purpose: OneTimeTokenPurpose,
+  ): string | null {
+    if (
+      typeof token !== "string" ||
+      token.length === 0 ||
+      token.length > MAX_SECRET_LENGTH
+    ) {
+      return null;
+    }
+    const hash = hashSecret(token);
+    const row: any = this.db
+      .prepare(
+        `SELECT user_id, expires_at, used_at, token_hash
+         FROM auth_tokens WHERE token_hash = ? AND purpose = ?`,
+      )
+      .get(hash, purpose);
+    const matches = secretsEqual(row?.token_hash ?? DUMMY_HASH, hash);
+    if (!row || !matches || row.used_at !== null) {
+      return null;
+    }
+    if (Number(row.expires_at) <= Date.now()) {
+      this.db.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").run(hash);
+      return null;
+    }
+    this.db
+      .prepare("UPDATE auth_tokens SET used_at = ? WHERE token_hash = ?")
+      .run(Date.now(), hash);
+    return row.user_id as string;
+  }
+
+  // ---- cookie sessions + CSRF -----------------------------------------
+
+  /** Session plus its CSRF token (double-submit cookie pattern). */
+  createSessionWithCsrf(userId: string): { token: string; csrfToken: string } {
+    const token = this.createSession(userId);
+    const csrfToken = `csrf_${randomBytes(32).toString("base64url")}`;
+    this.db
+      .prepare("UPDATE auth_sessions SET csrf_hash = ? WHERE token_hash = ?")
+      .run(hashSecret(csrfToken), hashSecret(token));
+    return { token, csrfToken };
+  }
+
+  verifyCsrf(sessionToken: unknown, csrfToken: unknown): boolean {
+    if (
+      typeof sessionToken !== "string" ||
+      typeof csrfToken !== "string" ||
+      csrfToken.length === 0 ||
+      csrfToken.length > MAX_SECRET_LENGTH
+    ) {
+      return false;
+    }
+    const row: any = this.db
+      .prepare("SELECT csrf_hash FROM auth_sessions WHERE token_hash = ?")
+      .get(hashSecret(sessionToken));
+    if (!row?.csrf_hash) {
+      return false;
+    }
+    return secretsEqual(row.csrf_hash, hashSecret(csrfToken));
+  }
+
+  /** Revokes every session of a user, optionally keeping one token. */
+  revokeAllSessions(userId: string, exceptToken?: string | null): void {
+    if (exceptToken) {
+      this.db
+        .prepare(
+          "DELETE FROM auth_sessions WHERE user_id = ? AND token_hash != ?",
+        )
+        .run(userId, hashSecret(exceptToken));
+    } else {
+      this.db
+        .prepare("DELETE FROM auth_sessions WHERE user_id = ?")
+        .run(userId);
+    }
   }
 
   revokeSession(token: unknown): void {

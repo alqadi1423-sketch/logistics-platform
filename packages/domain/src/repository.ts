@@ -27,6 +27,9 @@ export interface Repository {
 
   insertUser(user: User): Promise<void>;
   getUser(id: string): Promise<User | null>;
+  /** Login lookup; emails are unique across the platform. */
+  getUserByEmail(email: string): Promise<User | null>;
+  updateUser(user: User): Promise<void>;
   listUsersByMerchant(merchantId: string): Promise<User[]>;
   countUsersByRole(role: Role): Promise<number>;
 
@@ -133,6 +136,17 @@ export class InMemoryRepository implements Repository {
   async getUser(id: string): Promise<User | null> {
     const user = this.users.get(id);
     return user ? clone(user) : null;
+  }
+
+  async getUserByEmail(email: string): Promise<User | null> {
+    const user = [...this.users.values()].find(
+      (candidate) => candidate.email === email.toLowerCase(),
+    );
+    return user ? clone(user) : null;
+  }
+
+  async updateUser(user: User): Promise<void> {
+    this.users.set(user.id, clone(user));
   }
 
   async listUsersByMerchant(merchantId: string): Promise<User[]> {

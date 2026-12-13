@@ -20,6 +20,8 @@ export interface User {
   name: string;
   email: string;
   role: Role;
+  /** Set true only via the email-verification token flow (Phase B). */
+  emailVerified?: boolean;
   createdAt: string;
 }
 

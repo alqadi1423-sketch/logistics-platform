@@ -217,6 +217,7 @@ export class LogisticsService {
       "recordCodHandover",
       "markOrderReturned",
       "confirmReturnReceipt",
+      "markEmailVerified",
     ] as const;
     for (const name of mutating) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -246,12 +247,14 @@ export class LogisticsService {
     if ((await this.repo.countUsersByRole("platform_admin")) > 0) {
       throw new ForbiddenError("Platform admin already exists");
     }
+    await this.requireEmailAvailable(input.email);
     const user: User = {
       id: this.idGen(),
       merchantId: null,
       name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: "platform_admin",
+      emailVerified: false,
       createdAt: this.now(),
     };
     await this.repo.insertUser(user);
@@ -291,12 +294,14 @@ export class LogisticsService {
         `Role ${input.role} cannot be created here; use createDriver for drivers`,
       );
     }
+    await this.requireEmailAvailable(input.email);
     const user: User = {
       id: this.idGen(),
       merchantId,
       name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: input.role,
+      emailVerified: false,
       createdAt: this.now(),
     };
     await this.repo.insertUser(user);
@@ -315,12 +320,14 @@ export class LogisticsService {
     },
   ): Promise<Driver> {
     await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    await this.requireEmailAvailable(input.email);
     const user: User = {
       id: this.idGen(),
       merchantId,
       name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: "driver",
+      emailVerified: false,
       createdAt: this.now(),
     };
     await this.repo.insertUser(user);
@@ -336,6 +343,25 @@ export class LogisticsService {
     };
     await this.repo.insertDriver(driver);
     return driver;
+  }
+
+  /** Emails are the login identity, so they are unique platform-wide. */
+  private async requireEmailAvailable(email: unknown): Promise<void> {
+    const normalized = requireEmail(email);
+    if (await this.repo.getUserByEmail(normalized)) {
+      throw new ValidationError("Email is already in use");
+    }
+  }
+
+  /** Marks a user's email verified (called after token confirmation). */
+  async markEmailVerified(userId: string): Promise<User> {
+    const user = await this.repo.getUser(userId);
+    if (!user) {
+      throw new NotFoundError("User not found");
+    }
+    const updated = { ...user, emailVerified: true };
+    await this.repo.updateUser(updated);
+    return updated;
   }
 
   async listDrivers(actorId: string, merchantId: string): Promise<Driver[]> {

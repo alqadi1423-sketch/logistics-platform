@@ -45,18 +45,43 @@
   <div id="msg" class="msg"></div>
 
   <section id="authSection">
-    <h2>تسجيل الدخول بمفتاح الوصول</h2>
-    <label for="accessKey">مفتاح الوصول (يُسلَّم لك مرة واحدة عند إنشاء حسابك)</label>
+    <h2>تسجيل الدخول</h2>
+    <div class="grid">
+      <div><label for="loginEmail">البريد</label><input id="loginEmail" dir="ltr" autocomplete="username"></div>
+      <div><label for="loginPassword">كلمة المرور</label><input id="loginPassword" type="password" dir="ltr" autocomplete="current-password"></div>
+    </div>
+    <button id="passwordLoginBtn">دخول بالبريد وكلمة المرور</button>
+    <div class="row">
+      <div><label for="resetEmail">نسيت كلمة المرور؟ بريدك لطلب إعادة تعيين</label><input id="resetEmail" dir="ltr"></div>
+      <button id="resetBtn" class="secondary">طلب إعادة تعيين</button>
+    </div>
+    <p class="muted">رابط إعادة التعيين يصل بالبريد عند توفر مزود البريد؛ حتى ذلك الحين تواصل مع مدير متجرك.</p>
+    <hr>
+    <label for="accessKey">أو بمفتاح الوصول (يُسلَّم لك مرة واحدة عند إنشاء حسابك)</label>
     <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
-    <button id="loginBtn">دخول</button>
+    <button id="loginBtn" class="secondary">دخول بمفتاح الوصول</button>
     <hr>
     <h2>أول تشغيل؟ أنشئ مشرف المنصة</h2>
     <div class="grid">
       <div><label for="bootName">الاسم</label><input id="bootName" maxlength="120"></div>
       <div><label for="bootEmail">البريد</label><input id="bootEmail" dir="ltr"></div>
+      <div><label for="bootPassword">كلمة المرور (10 أحرف على الأقل)</label><input id="bootPassword" type="password" dir="ltr" autocomplete="new-password"></div>
     </div>
     <button id="bootstrapBtn" class="secondary">إنشاء المشرف</button>
     <p class="muted">ينجح مرة واحدة فقط. سيظهر مفتاح الوصول — احفظه فورًا، لن يظهر مجددًا.</p>
+  </section>
+
+  <section id="accountSection" class="hidden">
+    <h2>حسابي</h2>
+    <p id="verifyState" class="muted"></p>
+    <button id="verifyBtn" class="secondary small hidden">طلب تأكيد البريد</button>
+    <div class="grid">
+      <div><label for="curPassword">كلمة المرور الحالية</label><input id="curPassword" type="password" dir="ltr" autocomplete="current-password"></div>
+      <div><label for="newPassword">كلمة المرور الجديدة</label><input id="newPassword" type="password" dir="ltr" autocomplete="new-password"></div>
+    </div>
+    <button id="changePasswordBtn">تغيير كلمة المرور</button>
+    <button id="setPasswordBtn" class="secondary">تعيين كلمة مرور لأول مرة</button>
+    <p class="muted">تغيير كلمة المرور يلغي جلساتك الأخرى.</p>
   </section>
 
   <section id="adminSection" class="hidden">
@@ -147,8 +172,13 @@
 const $ = (id) => document.getElementById(id);
 const STATUS_AR = { new:"جديد", assigned:"مُسند", picked_up:"تم الاستلام", in_transit:"في الطريق", delivered:"تم التسليم", failed:"تعذر التسليم", returned:"مرتجع", cancelled:"ملغي" };
 const ROLE_AR = { platform_admin:"مشرف منصة", merchant_manager:"مدير متجر", merchant_staff:"موظف", driver:"مندوب" };
-let token = sessionStorage.getItem("token") || null;
+// Session lives in an httpOnly cookie (Phase B); JS never sees it.
+// The readable csrf cookie is echoed as a header on mutations.
 let me = null;
+function csrfToken() {
+  const m = document.cookie.match(/(?:^|; )csrf=([^;]*)/);
+  return m ? decodeURIComponent(m[1]) : "";
+}
 let drivers = [];
 
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
@@ -158,7 +188,9 @@ function showMsg(text, ok) { const m = $("msg"); m.textContent = text; m.classNa
 async function api(method, path, body) {
   const res = await fetch(path, {
     method,
-    headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+    credentials: "same-origin",
+    headers: { "content-type": "application/json",
+      ...(method !== "GET" ? { "x-csrf-token": csrfToken() } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
@@ -168,9 +200,8 @@ async function api(method, path, body) {
 const merchantPath = (suffix) => "/merchants/" + encodeURIComponent(me.merchantId) + suffix;
 
 async function refreshMe() {
-  if (!token) { render(); return; }
   try { me = (await api("GET", "/me")).user; }
-  catch { token = null; sessionStorage.removeItem("token"); me = null; }
+  catch { me = null; }
   render();
   if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); }
 }
@@ -182,6 +213,13 @@ function render() {
   $("who").classList.toggle("hidden", !loggedIn);
   if (loggedIn) $("who").textContent = me.name + " — " + (ROLE_AR[me.role] || me.role);
   $("adminSection").classList.toggle("hidden", !(loggedIn && me.role === "platform_admin"));
+  $("accountSection").classList.toggle("hidden", !loggedIn);
+  if (loggedIn) {
+    $("verifyState").textContent = me.emailVerified
+      ? "بريدك مؤكد: " + me.email
+      : "بريدك غير مؤكد بعد: " + me.email;
+    $("verifyBtn").classList.toggle("hidden", !!me.emailVerified);
+  }
   const inMerchant = loggedIn && !!me.merchantId;
   for (const id of ["ordersSection","driversSection","returnsSection"]) $(id).classList.toggle("hidden", !inMerchant);
   $("createOrderSection").classList.toggle("hidden", !(inMerchant && me.role !== "driver"));
@@ -284,20 +322,53 @@ async function refreshReturns() {
 $("loginBtn").onclick = async () => {
   try {
     const data = await api("POST", "/login", { accessKey: $("accessKey").value.trim() });
-    token = data.token; sessionStorage.setItem("token", token); me = data.user;
+    me = data.user;
     showMsg("تم تسجيل الدخول.", true); await refreshMe();
   } catch (e) { showMsg(e.message, false); }
 };
 $("bootstrapBtn").onclick = async () => {
   try {
-    const data = await api("POST", "/bootstrap", { name: $("bootName").value, email: $("bootEmail").value });
-    token = data.token; sessionStorage.setItem("token", token); me = data.user;
+    const data = await api("POST", "/bootstrap", { name: $("bootName").value, email: $("bootEmail").value,
+      ...($("bootPassword").value ? { password: $("bootPassword").value } : {}) });
+    me = data.user;
     showMsg("أُنشئ المشرف. مفتاح وصولك (احفظه الآن):\n" + data.accessKey, true); await refreshMe();
   } catch (e) { showMsg(e.message, false); }
 };
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
-  token = null; me = null; sessionStorage.removeItem("token"); render();
+  me = null; render();
+};
+$("passwordLoginBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/login", { email: $("loginEmail").value.trim(), password: $("loginPassword").value });
+    me = data.user;
+    showMsg("تم تسجيل الدخول.", true); await refreshMe();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("resetBtn").onclick = async () => {
+  try {
+    await api("POST", "/auth/password-reset/request", { email: $("resetEmail").value.trim() });
+    showMsg("إذا كان البريد مسجلًا فسيصلك رابط إعادة التعيين عند توفر مزود البريد.", true);
+  } catch (e) { showMsg(e.message, false); }
+};
+$("verifyBtn").onclick = async () => {
+  try {
+    await api("POST", "/auth/email-verification/request", {});
+    showMsg("طُلب تأكيد البريد؛ رابط التأكيد يصل بالبريد عند توفر المزود.", true);
+  } catch (e) { showMsg(e.message, false); }
+};
+$("changePasswordBtn").onclick = async () => {
+  try {
+    await api("POST", "/auth/password/change",
+      { currentPassword: $("curPassword").value, newPassword: $("newPassword").value });
+    showMsg("تم تغيير كلمة المرور وإلغاء جلساتك الأخرى.", true);
+  } catch (e) { showMsg(e.message, false); }
+};
+$("setPasswordBtn").onclick = async () => {
+  try {
+    await api("POST", "/auth/password/set", { password: $("newPassword").value });
+    showMsg("تم تعيين كلمة المرور؛ يمكنك الدخول ببريدك الآن.", true);
+  } catch (e) { showMsg(e.message, false); }
 };
 $("createMerchantBtn").onclick = async () => {
   try {

@@ -8,7 +8,12 @@ import {
   LogisticsService,
   SqliteRepository,
 } from "../../../packages/domain/src/index.ts";
-import { AuthStore } from "./auth.ts";
+import {
+  AuthStore,
+  RESET_TOKEN_TTL_MS,
+  VERIFY_TOKEN_TTL_MS,
+} from "./auth.ts";
+import { loadConfig, type AppConfig } from "./config.ts";
 import {
   DEFAULT_RATE_LIMITS,
   RateLimiter,
@@ -18,8 +23,10 @@ import {
 /**
  * Runnable HTTP API over LogisticsService, Node built-ins only.
  * Interim stepping stone before NestJS/PostgreSQL: all business rules
- * stay in the domain service; this layer only does HTTP, interim auth
- * (see auth.ts), input-shape checks, and error mapping.
+ * stay in the domain service; this layer only does HTTP, auth
+ * (see auth.ts: email/password + access keys, cookie sessions with
+ * CSRF for the dashboard, Bearer for API clients), input-shape
+ * checks, and error mapping.
  *
  * State persists in one SQLite file (domain data + auth) via
  * node:sqlite, so restarts keep merchants, orders, credentials, and
@@ -83,6 +90,21 @@ function clientIp(req: any, trustProxy: boolean): string {
     }
   }
   return String(req.socket?.remoteAddress ?? "unknown").slice(0, 64);
+}
+
+function parseCookies(header: unknown): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  if (typeof header !== "string" || header.length > 4096) return cookies;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (name === "session" || name === "csrf") {
+      cookies[name] = value.slice(0, 512);
+    }
+  }
+  return cookies;
 }
 
 function safeDecode(value: string): string {
@@ -228,6 +250,11 @@ export interface AppOptions {
    * console.log; tests pass a capture function.
    */
   logger?: ((line: string) => void) | null;
+  /** Full validated config; individual options above override it. */
+  config?: AppConfig;
+  /** Dev-only token surfacing; refused in production (config.ts). */
+  devAuthTokens?: boolean;
+  sessionTtlMs?: number;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -241,8 +268,15 @@ export function createApp(options: AppOptions = {}): any {
   }
   const repo = new SqliteRepository(db);
   const service = new LogisticsService(repo, options.serviceOptions ?? {});
-  const auth = new AuthStore(db);
-  const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === "1";
+  const config = options.config;
+  const auth = new AuthStore(db, {
+    sessionTtlMs: options.sessionTtlMs ?? config?.sessionTtlMs,
+  });
+  const trustProxy =
+    options.trustProxy ?? config?.trustProxy ?? process.env.TRUST_PROXY === "1";
+  const devAuthTokens =
+    options.devAuthTokens ?? config?.devAuthTokens ?? false;
+  const isProduction = config?.nodeEnv === "production";
   const logger = options.logger ?? null;
   const rateLimiter = new RateLimiter({
     ...DEFAULT_RATE_LIMITS,
@@ -279,7 +313,71 @@ export function createApp(options: AppOptions = {}): any {
     }
     const driver =
       user.role === "driver" ? await repo.getDriverByUserId(user.id) : null;
-    return { ...user, driverId: driver?.id ?? null };
+    return {
+      ...user,
+      emailVerified: user.emailVerified ?? false,
+      driverId: driver?.id ?? null,
+    };
+  }
+
+  function isHttps(req: any): boolean {
+    if (trustProxy) {
+      const proto = String(req.headers["x-forwarded-proto"] ?? "")
+        .split(",")[0]
+        .trim();
+      if (proto === "https") return true;
+    }
+    return isProduction || process.env.ENABLE_HSTS === "1";
+  }
+
+  /**
+   * Starts a session and sets the dashboard cookies on the response:
+   * httpOnly session cookie + readable CSRF cookie (double-submit).
+   * The Bearer token is still returned in the body for API clients.
+   */
+  function startSession(req: any, res: any, userId: string) {
+    const { token, csrfToken } = auth.createSessionWithCsrf(userId);
+    const maxAge = Math.floor(auth.sessionTtlMs / 1000);
+    const secure = isHttps(req) ? "; Secure" : "";
+    res.setHeader("set-cookie", [
+      `session=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`,
+      `csrf=${csrfToken}; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`,
+    ]);
+    return { token, csrfToken };
+  }
+
+  function clearSessionCookies(req: any, res: any): void {
+    const secure = isHttps(req) ? "; Secure" : "";
+    res.setHeader("set-cookie", [
+      `session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`,
+      `csrf=; SameSite=Lax; Path=/; Max-Age=0${secure}`,
+    ]);
+  }
+
+  async function maybeSetPassword(
+    userId: string,
+    password: unknown,
+  ): Promise<void> {
+    if (password === undefined || password === null) return;
+    try {
+      await auth.setPassword(userId, password);
+    } catch (error) {
+      throw new HttpError(
+        400,
+        "VALIDATION",
+        error instanceof Error ? error.message : "Invalid password",
+      );
+    }
+  }
+
+  /** Verification token + outbox row; dev token only in dev mode. */
+  function issueVerification(userId: string): Record<string, unknown> {
+    const token = auth.createOneTimeToken(
+      userId,
+      "email_verification",
+      VERIFY_TOKEN_TTL_MS,
+    );
+    return devAuthTokens ? { devToken: token } : {};
   }
 
   const routes: Route[] = [
@@ -292,9 +390,9 @@ export function createApp(options: AppOptions = {}): any {
     {
       method: "POST",
       pattern: /^\/bootstrap$/,
-      rateLimit: "bootstrap", bodyFields: ["name", "email"],
+      rateLimit: "bootstrap", bodyFields: ["name", "email", "password"],
       auth: false,
-      handler: async ({ body }) => {
+      handler: async ({ body, req, res }) => {
         let admin;
         try {
           admin = await service.bootstrapPlatformAdmin({
@@ -307,25 +405,51 @@ export function createApp(options: AppOptions = {}): any {
           }
           throw error;
         }
+        await maybeSetPassword(admin.id, body.password);
         const accessKey = auth.issueAccessKey(admin.id);
-        const token = auth.createSession(admin.id);
+        const { token } = startSession(req, res, admin.id);
         return {
           status: 201,
-          body: { user: await userView(admin.id), accessKey, token },
+          body: {
+            user: await userView(admin.id),
+            accessKey,
+            token,
+            ...issueVerification(admin.id),
+          },
         };
       },
     },
     {
       method: "POST",
       pattern: /^\/login$/,
-      rateLimit: "login", bodyFields: ["accessKey", "userId"],
+      rateLimit: "login",
+      bodyFields: ["accessKey", "userId", "email", "password"],
       auth: false,
-      handler: async ({ body }) => {
-        const userId = auth.verifyAccessKey(body.accessKey, body.userId);
-        if (!userId) {
-          throw new HttpError(401, "UNAUTHORIZED", "Invalid access key");
+      handler: async ({ body, req, res }) => {
+        let userId: string | null = null;
+        if (body.email !== undefined || body.password !== undefined) {
+          const email =
+            typeof body.email === "string"
+              ? body.email.trim().toLowerCase()
+              : "";
+          const user = email ? await repo.getUserByEmail(email) : null;
+          // verifyPassword runs scrypt even for unknown emails.
+          const ok = await auth.verifyPassword(user?.id ?? null, body.password);
+          userId = ok && user ? user.id : null;
+          if (!userId) {
+            throw new HttpError(
+              401,
+              "UNAUTHORIZED",
+              "Invalid email or password",
+            );
+          }
+        } else {
+          userId = auth.verifyAccessKey(body.accessKey, body.userId);
+          if (!userId) {
+            throw new HttpError(401, "UNAUTHORIZED", "Invalid access key");
+          }
         }
-        const token = auth.createSession(userId);
+        const { token } = startSession(req, res, userId);
         return { body: { user: await userView(userId), token } };
       },
     },
@@ -334,8 +458,9 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/logout$/,
       bodyFields: [],
       auth: true,
-      handler: async ({ token }) => {
+      handler: async ({ token, req, res }) => {
         auth.revokeSession(token);
+        clearSessionCookies(req, res);
         return { body: { ok: true } };
       },
     },
@@ -344,6 +469,131 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/me$/,
       auth: true,
       handler: async ({ actorId }) => ({ body: { user: await userView(actorId) } }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/password\/set$/,
+      bodyFields: ["password"],
+      auth: true,
+      handler: async ({ actorId, body }) => {
+        if (auth.hasPassword(actorId)) {
+          throw new HttpError(
+            409,
+            "CONFLICT",
+            "Password already set; use change instead",
+          );
+        }
+        await maybeSetPassword(actorId, body.password);
+        return { body: { ok: true } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/password\/change$/,
+      bodyFields: ["currentPassword", "newPassword"],
+      auth: true,
+      rateLimit: "authToken",
+      handler: async ({ actorId, token, body }) => {
+        const ok = await auth.verifyPassword(actorId, body.currentPassword);
+        if (!ok) {
+          throw new HttpError(401, "UNAUTHORIZED", "Invalid current password");
+        }
+        await maybeSetPassword(actorId, body.newPassword);
+        // Changing the password revokes every other session.
+        auth.revokeAllSessions(actorId, token);
+        return { body: { ok: true } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/password-reset\/request$/,
+      bodyFields: ["email"],
+      rateLimit: "passwordReset",
+      auth: false,
+      handler: async ({ body }) => {
+        // Always 202: never reveal whether the email exists.
+        const email =
+          typeof body.email === "string"
+            ? body.email.trim().toLowerCase()
+            : "";
+        const user = email ? await repo.getUserByEmail(email) : null;
+        let dev: Record<string, unknown> = {};
+        if (user) {
+          const token = auth.createOneTimeToken(
+            user.id,
+            "password_reset",
+            RESET_TOKEN_TTL_MS,
+          );
+          if (devAuthTokens) dev = { devToken: token };
+        }
+        return { status: 202, body: { ok: true, ...dev } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/password-reset\/confirm$/,
+      bodyFields: ["token", "newPassword"],
+      rateLimit: "authToken",
+      auth: false,
+      handler: async ({ body }) => {
+        // Validate the new password before consuming the token.
+        try {
+          AuthStore.validatePassword(body.newPassword);
+        } catch (error) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            error instanceof Error ? error.message : "Invalid password",
+          );
+        }
+        const userId = auth.consumeOneTimeToken(body.token, "password_reset");
+        if (!userId) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            "Invalid or expired reset token",
+          );
+        }
+        await auth.setPassword(userId, body.newPassword);
+        auth.revokeAllSessions(userId);
+        return { body: { ok: true } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/email-verification\/request$/,
+      bodyFields: [],
+      rateLimit: "passwordReset",
+      auth: true,
+      handler: async ({ actorId }) => {
+        const user = await repo.getUser(actorId);
+        if (user?.emailVerified) {
+          return { status: 202, body: { ok: true, alreadyVerified: true } };
+        }
+        return { status: 202, body: { ok: true, ...issueVerification(actorId) } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/email-verification\/confirm$/,
+      bodyFields: ["token"],
+      rateLimit: "authToken",
+      auth: false,
+      handler: async ({ body }) => {
+        const userId = auth.consumeOneTimeToken(
+          body.token,
+          "email_verification",
+        );
+        if (!userId) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            "Invalid or expired verification token",
+          );
+        }
+        const user = await service.markEmailVerified(userId);
+        return { body: { ok: true, user: await userView(user.id) } };
+      },
     },
     {
       method: "POST",
@@ -361,15 +611,19 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/users$/,
       auth: true,
-      bodyFields: ["name", "email", "role"],
+      bodyFields: ["name", "email", "role", "password"],
       handler: async ({ actorId, params, body }) => {
         const user = await service.createUser(actorId, params.merchantId, {
           name: body.name,
           email: body.email,
           role: body.role,
         });
+        await maybeSetPassword(user.id, body.password);
         const accessKey = auth.issueAccessKey(user.id);
-        return { status: 201, body: { user, accessKey } };
+        return {
+          status: 201,
+          body: { user, accessKey, ...issueVerification(user.id) },
+        };
       },
     },
     {
@@ -384,7 +638,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers$/,
       auth: true,
-      bodyFields: ["name", "email", "phone", "vehicle"],
+      bodyFields: ["name", "email", "phone", "vehicle", "password"],
       handler: async ({ actorId, params, body }) => {
         const driver = await service.createDriver(actorId, params.merchantId, {
           name: body.name,
@@ -392,8 +646,12 @@ export function createApp(options: AppOptions = {}): any {
           phone: body.phone,
           vehicle: body.vehicle ?? null,
         });
+        await maybeSetPassword(driver.userId, body.password);
         const accessKey = auth.issueAccessKey(driver.userId);
-        return { status: 201, body: { driver, accessKey } };
+        return {
+          status: 201,
+          body: { driver, accessKey, ...issueVerification(driver.userId) },
+        };
       },
     },
     {
@@ -726,12 +984,19 @@ export function createApp(options: AppOptions = {}): any {
 
       let actorId: string | null = null;
       let token: string | null = null;
+      let authVia: "bearer" | "cookie" | null = null;
       if (route.auth) {
         const header = String(req.headers.authorization ?? "");
-        token =
-          header.startsWith("Bearer ") && header.length <= 512
-            ? header.slice(7)
-            : null;
+        if (header.startsWith("Bearer ") && header.length <= 512) {
+          token = header.slice(7);
+          authVia = "bearer";
+        } else {
+          const cookies = parseCookies(req.headers.cookie);
+          if (cookies.session) {
+            token = cookies.session;
+            authVia = "cookie";
+          }
+        }
         actorId = token ? auth.authenticate(token) : null;
         if (!actorId) {
           res.setHeader("www-authenticate", "Bearer");
@@ -741,6 +1006,18 @@ export function createApp(options: AppOptions = {}): any {
             "UNAUTHORIZED",
             "Missing or invalid session token",
           );
+          return;
+        }
+        // Cookie-authenticated mutations require the double-submit
+        // CSRF token; Bearer requests are not ambient credentials
+        // and need none.
+        if (
+          authVia === "cookie" &&
+          req.method !== "GET" &&
+          req.method !== "HEAD" &&
+          !auth.verifyCsrf(token, req.headers["x-csrf-token"])
+        ) {
+          sendError(res, 403, "CSRF", "Missing or invalid CSRF token");
           return;
         }
       }
@@ -767,9 +1044,12 @@ export function createApp(options: AppOptions = {}): any {
       const result = await route.handler({
         actorId,
         token,
+        authVia,
         params,
         body,
         query: url.searchParams,
+        req,
+        res,
       });
       sendJson(res, result.status ?? 200, result.body);
     } catch (error) {
@@ -807,7 +1087,10 @@ export function createApp(options: AppOptions = {}): any {
   server.maxRequestsPerSocket = 100;
 
   /** Stops the HTTP server (if listening) and closes the database. */
+  let closed = false;
   async function close(): Promise<void> {
+    if (closed) return;
+    closed = true;
     clearInterval(sessionCleanup);
     if (server.listening) {
       server.closeAllConnections?.();
@@ -823,9 +1106,17 @@ const isMain =
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  const port = Number(process.env.PORT ?? 3000);
-  const databasePath = process.env.DATABASE_PATH ?? "./data/logistics.db";
+  let config;
+  try {
+    config = loadConfig(process.env);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
+  const port = config.port;
+  const databasePath = config.databasePath;
   const { server } = createApp({
+    config,
     databasePath,
     logger: (line) => console.log(line),
   });

@@ -91,4 +91,7 @@ export const DEFAULT_RATE_LIMITS: Record<string, RateLimitRule> = {
   track: { limit: 60, windowMs: 60 * 1000 },
   // Confirmation codes are 6 digits; cap guessing per client IP.
   deliver: { limit: 30, windowMs: 5 * 60 * 1000 },
+  // Phase B auth flows: reset/verification requests and confirms.
+  passwordReset: { limit: 5, windowMs: 60 * 60 * 1000 },
+  authToken: { limit: 20, windowMs: 60 * 60 * 1000 },
 };

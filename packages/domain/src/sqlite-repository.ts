@@ -44,9 +44,11 @@ CREATE TABLE IF NOT EXISTS users (
   id TEXT NOT NULL UNIQUE,
   merchant_id TEXT,
   role TEXT NOT NULL,
+  email TEXT,
   payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_users_merchant ON users (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_users_email ON users (email);
 CREATE INDEX IF NOT EXISTS idx_users_role ON users (role);
 CREATE TABLE IF NOT EXISTS drivers (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +183,31 @@ export class SqliteRepository implements Repository {
     }
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
+    // Idempotent migration for databases created before Phase B:
+    // users.email is the login lookup column (payload stays canonical).
+    const userColumns = this.db
+      .prepare("PRAGMA table_info(users)")
+      .all() as any[];
+    if (!userColumns.some((c) => c.name === "email")) {
+      this.db.exec("ALTER TABLE users ADD COLUMN email TEXT");
+      this.db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_users_email ON users (email)",
+      );
+      // Backfill from payloads so login works for pre-Phase-B users.
+      const rows = this.db
+        .prepare("SELECT id, payload FROM users WHERE email IS NULL")
+        .all() as any[];
+      const update = this.db.prepare(
+        "UPDATE users SET email = ? WHERE id = ?",
+      );
+      for (const row of rows) {
+        try {
+          update.run(JSON.parse(row.payload).email ?? null, row.id);
+        } catch {
+          // Corrupt payload: leave email null; payload remains canonical.
+        }
+      }
+    }
   }
 
   close(): void {
@@ -207,19 +234,33 @@ export class SqliteRepository implements Repository {
   async insertUser(user: User): Promise<void> {
     this.db
       .prepare(
-        `INSERT INTO users (id, merchant_id, role, payload) VALUES (?, ?, ?, ?)
+        `INSERT INTO users (id, merchant_id, role, email, payload)
+         VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            merchant_id = excluded.merchant_id,
            role = excluded.role,
+           email = excluded.email,
            payload = excluded.payload`,
       )
-      .run(user.id, user.merchantId, user.role, payloadOf(user));
+      .run(user.id, user.merchantId, user.role, user.email, payloadOf(user));
   }
 
   async getUser(id: string): Promise<User | null> {
     return parse<User>(
       this.db.prepare("SELECT payload FROM users WHERE id = ?").get(id),
     );
+  }
+
+  async getUserByEmail(email: string): Promise<User | null> {
+    return parse<User>(
+      this.db
+        .prepare("SELECT payload FROM users WHERE email = ? ORDER BY seq LIMIT 1")
+        .get(email.toLowerCase()),
+    );
+  }
+
+  async updateUser(user: User): Promise<void> {
+    await this.insertUser(user);
   }
 
   async listUsersByMerchant(merchantId: string): Promise<User[]> {
