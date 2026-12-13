@@ -6,7 +6,8 @@
   "name": "logistics-platform",
   "private": true,
   "scripts": {
-    "test": "node --test \"packages/domain/test/*.test.ts\""
+    "start": "node apps/api/src/server.ts",
+    "test": "node --test \"packages/domain/test/*.test.ts\" \"apps/api/test/*.test.ts\""
   },
   "type": "module",
   "version": "0.1.0"

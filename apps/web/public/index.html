@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>منصة التوصيل — لوحة التحكم</title>
+<style>
+  :root { --bg:#f4f6f8; --card:#fff; --ink:#17202a; --muted:#66788a; --accent:#0b6e4f; --danger:#b3261e; --line:#dde4ea; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background:var(--bg); color:var(--ink); }
+  header { background:var(--accent); color:#fff; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+  header h1 { font-size:20px; margin:0; }
+  main { max-width:1100px; margin:20px auto; padding:0 14px 40px; display:grid; gap:16px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  section h2 { margin:0 0 12px; font-size:17px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:8px 0 4px; }
+  input, select, textarea { width:100%; padding:9px 10px; border:1px solid var(--line); border-radius:8px; font:inherit; background:#fff; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px 14px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 16px; font:inherit; cursor:pointer; margin-top:12px; }
+  button.secondary { background:#e8eef2; color:var(--ink); }
+  button.danger { background:var(--danger); }
+  button.small { padding:5px 10px; margin:2px; font-size:13px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { border-bottom:1px solid var(--line); padding:8px 6px; text-align:right; vertical-align:top; }
+  .badge { display:inline-block; padding:2px 9px; border-radius:99px; background:#e8eef2; font-size:12px; }
+  .msg { padding:10px 14px; border-radius:8px; display:none; white-space:pre-wrap; word-break:break-all; }
+  .msg.ok { display:block; background:#e2f2ea; }
+  .msg.err { display:block; background:#fbe7e5; }
+  .muted { color:var(--muted); font-size:13px; }
+  .hidden { display:none !important; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; align-items:end; }
+  .row > div { flex:1; min-width:180px; }
+  code { direction:ltr; unicode-bidi:embed; background:#eef2f5; padding:1px 5px; border-radius:5px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>منصة التوصيل — لوحة التحكم</h1>
+  <div>
+    <span id="who" class="hidden"></span>
+    <button id="logoutBtn" class="secondary small hidden">تسجيل الخروج</button>
+  </div>
+</header>
+<main>
+  <div id="msg" class="msg"></div>
+
+  <section id="authSection">
+    <h2>تسجيل الدخول بمفتاح الوصول</h2>
+    <label for="accessKey">مفتاح الوصول (يُسلَّم لك مرة واحدة عند إنشاء حسابك)</label>
+    <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
+    <button id="loginBtn">دخول</button>
+    <hr>
+    <h2>أول تشغيل؟ أنشئ مشرف المنصة</h2>
+    <div class="grid">
+      <div><label for="bootName">الاسم</label><input id="bootName"></div>
+      <div><label for="bootEmail">البريد</label><input id="bootEmail" dir="ltr"></div>
+    </div>
+    <button id="bootstrapBtn" class="secondary">إنشاء المشرف</button>
+    <p class="muted">ينجح مرة واحدة فقط. سيظهر مفتاح الوصول — احفظه فورًا، لن يظهر مجددًا.</p>
+  </section>
+
+  <section id="adminSection" class="hidden">
+    <h2>إدارة المنصة</h2>
+    <div class="row">
+      <div><label for="merchantName">اسم متجر جديد</label><input id="merchantName"></div>
+      <button id="createMerchantBtn">إنشاء متجر</button>
+    </div>
+    <div class="grid">
+      <div><label for="mgrMerchantId">معرّف المتجر</label><input id="mgrMerchantId" dir="ltr"></div>
+      <div><label for="mgrName">اسم مدير المتجر</label><input id="mgrName"></div>
+      <div><label for="mgrEmail">بريد المدير</label><input id="mgrEmail" dir="ltr"></div>
+    </div>
+    <button id="createManagerBtn">إنشاء مدير المتجر</button>
+  </section>
+
+  <section id="ordersSection" class="hidden">
+    <h2>الطلبات <button id="refreshOrdersBtn" class="secondary small">تحديث</button></h2>
+    <div style="overflow-x:auto">
+    <table>
+      <thead><tr><th>العميل</th><th>الوجهة</th><th>التحصيل</th><th>الحالة</th><th>المندوب</th><th>إجراءات</th></tr></thead>
+      <tbody id="ordersBody"></tbody>
+    </table>
+    </div>
+    <p id="ordersEmpty" class="muted hidden">لا توجد طلبات بعد.</p>
+  </section>
+
+  <section id="createOrderSection" class="hidden">
+    <h2>طلب جديد</h2>
+    <div class="grid">
+      <div><label for="coCustomer">اسم العميل</label><input id="coCustomer"></div>
+      <div><label for="coPhone">جوال العميل</label><input id="coPhone" dir="ltr"></div>
+      <div><label for="coPickup">عنوان الاستلام</label><input id="coPickup"></div>
+      <div><label for="coDropoff">عنوان التسليم</label><input id="coDropoff"></div>
+      <div><label for="coItem">وصف الأصناف</label><input id="coItem" placeholder="مثال: صندوقان"></div>
+      <div><label for="coQty">الكمية</label><input id="coQty" type="number" min="1" value="1"></div>
+      <div><label for="coCod">مبلغ التحصيل عند الاستلام (ريال)</label><input id="coCod" type="number" min="0" step="0.01" value="0"></div>
+    </div>
+    <button id="createOrderBtn">إنشاء الطلب</button>
+  </section>
+
+  <section id="driversSection" class="hidden">
+    <h2>المناديب والتحصيل</h2>
+    <div style="overflow-x:auto">
+    <table>
+      <thead><tr><th>المندوب</th><th>الجوال</th><th>المستحق عليه</th><th>تسليم نقد للمتجر (ريال)</th></tr></thead>
+      <tbody id="driversBody"></tbody>
+    </table>
+    </div>
+    <div id="createDriverBox">
+      <h2 style="margin-top:18px">مندوب جديد</h2>
+      <div class="grid">
+        <div><label for="drName">الاسم</label><input id="drName"></div>
+        <div><label for="drEmail">البريد</label><input id="drEmail" dir="ltr"></div>
+        <div><label for="drPhone">الجوال</label><input id="drPhone" dir="ltr"></div>
+        <div><label for="drVehicle">المركبة</label><input id="drVehicle"></div>
+      </div>
+      <button id="createDriverBtn">إنشاء مندوب</button>
+    </div>
+  </section>
+
+  <section id="returnsSection" class="hidden">
+    <h2>مرتجعات بانتظار تأكيد الاستلام <button id="refreshReturnsBtn" class="secondary small">تحديث</button></h2>
+    <div id="returnsList" class="muted">—</div>
+  </section>
+
+  <section id="reportSection" class="hidden">
+    <h2>التقرير اليومي</h2>
+    <div class="row">
+      <div><label for="reportDate">التاريخ</label><input id="reportDate" type="date"></div>
+      <button id="reportBtn">عرض التقرير</button>
+    </div>
+    <div id="reportOut" style="margin-top:12px"></div>
+  </section>
+
+  <section>
+    <h2>تتبع طلب (للعميل، دون دخول)</h2>
+    <div class="row">
+      <div><label for="trackToken">رمز التتبع</label><input id="trackToken" dir="ltr"></div>
+      <button id="trackBtn">تتبع</button>
+    </div>
+    <div id="trackOut" style="margin-top:12px"></div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const STATUS_AR = { new:"جديد", assigned:"مُسند", picked_up:"تم الاستلام", in_transit:"في الطريق", delivered:"تم التسليم", failed:"تعذر التسليم", returned:"مرتجع", cancelled:"ملغي" };
+const ROLE_AR = { platform_admin:"مشرف منصة", merchant_manager:"مدير متجر", merchant_staff:"موظف", driver:"مندوب" };
+let token = sessionStorage.getItem("token") || null;
+let me = null;
+let drivers = [];
+
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function money(minor) { return (minor / 100).toFixed(2) + " ر.س"; }
+function showMsg(text, ok) { const m = $("msg"); m.textContent = text; m.className = "msg " + (ok ? "ok" : "err"); m.scrollIntoView({behavior:"smooth", block:"nearest"}); }
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error((data.error && data.error.message) || ("خطأ " + res.status));
+  return data;
+}
+const merchantPath = (suffix) => "/merchants/" + encodeURIComponent(me.merchantId) + suffix;
+
+async function refreshMe() {
+  if (!token) { render(); return; }
+  try { me = (await api("GET", "/me")).user; }
+  catch { token = null; sessionStorage.removeItem("token"); me = null; }
+  render();
+  if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); }
+}
+
+function render() {
+  const loggedIn = !!me;
+  $("authSection").classList.toggle("hidden", loggedIn);
+  $("logoutBtn").classList.toggle("hidden", !loggedIn);
+  $("who").classList.toggle("hidden", !loggedIn);
+  if (loggedIn) $("who").textContent = me.name + " — " + (ROLE_AR[me.role] || me.role);
+  $("adminSection").classList.toggle("hidden", !(loggedIn && me.role === "platform_admin"));
+  const inMerchant = loggedIn && !!me.merchantId;
+  for (const id of ["ordersSection","driversSection","returnsSection"]) $(id).classList.toggle("hidden", !inMerchant);
+  $("createOrderSection").classList.toggle("hidden", !(inMerchant && me.role !== "driver"));
+  $("reportSection").classList.toggle("hidden", !(inMerchant && me.role !== "driver"));
+  $("createDriverBox").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
+}
+
+async function refreshDrivers() {
+  drivers = (await api("GET", merchantPath("/drivers"))).drivers;
+  const rows = [];
+  for (const d of drivers) {
+    let outstanding = "—";
+    try { outstanding = money((await api("GET", merchantPath("/drivers/" + d.id + "/cod-summary"))).summary.outstandingMinor); } catch {}
+    const handoverCell = me.role === "merchant_manager"
+      ? '<input type="number" min="0" step="0.01" style="width:110px;display:inline-block" id="ho-' + d.id + '"> ' +
+        '<button class="small" data-handover="' + d.id + '">تسجيل التسليم</button>'
+      : "—";
+    rows.push("<tr><td>" + esc(d.name) + "</td><td dir='ltr'>" + esc(d.phone) + "</td><td>" + outstanding + "</td><td>" + handoverCell + "</td></tr>");
+  }
+  $("driversBody").innerHTML = rows.join("");
+  document.querySelectorAll("[data-handover]").forEach((btn) => btn.onclick = async () => {
+    const driverId = btn.getAttribute("data-handover");
+    const amount = Math.round(parseFloat($("ho-" + driverId).value || "0") * 100);
+    try {
+      await api("POST", merchantPath("/drivers/" + driverId + "/handovers"), { amountMinor: amount });
+      showMsg("تم تسجيل تسليم النقد.", true); await refreshDrivers();
+    } catch (e) { showMsg(e.message, false); }
+  });
+}
+
+function orderActions(o) {
+  const btns = [];
+  const isManager = me.role === "merchant_manager";
+  const isDriver = me.role === "driver";
+  if (o.status === "new" && isManager) {
+    const opts = drivers.map((d) => '<option value="' + d.id + '">' + esc(d.name) + "</option>").join("");
+    btns.push('<select id="assign-' + o.id + '" style="width:auto;display:inline-block">' + opts + "</select>");
+    btns.push('<button class="small" data-act="assign" data-id="' + o.id + '">إسناد</button>');
+    btns.push('<button class="small danger" data-act="cancel" data-id="' + o.id + '">إلغاء</button>');
+  }
+  if (o.status === "assigned" && isManager) btns.push('<button class="small secondary" data-act="unassign" data-id="' + o.id + '">فك الإسناد</button>');
+  if (o.status === "assigned" && isDriver) btns.push('<button class="small" data-act="picked_up" data-id="' + o.id + '">استلمت الطلب</button>');
+  if (o.status === "picked_up" && isDriver) btns.push('<button class="small" data-act="in_transit" data-id="' + o.id + '">بدأت التوصيل</button>');
+  if (o.status === "failed" && isDriver) btns.push('<button class="small" data-act="in_transit" data-id="' + o.id + '">محاولة أخرى</button>');
+  if (o.status === "in_transit" && isDriver) {
+    btns.push('<input placeholder="رمز التأكيد" dir="ltr" style="width:110px;display:inline-block" id="code-' + o.id + '">');
+    btns.push('<button class="small" data-act="deliver" data-id="' + o.id + '">تسليم</button>');
+    btns.push('<button class="small secondary" data-act="failed" data-id="' + o.id + '">تعذر التسليم</button>');
+  }
+  if (["picked_up","in_transit","failed"].includes(o.status) && (isDriver || isManager)) {
+    btns.push('<button class="small danger" data-act="return" data-id="' + o.id + '">مرتجع</button>');
+  }
+  return btns.join(" ");
+}
+
+async function refreshOrders() {
+  const orders = (await api("GET", merchantPath("/orders"))).orders;
+  $("ordersEmpty").classList.toggle("hidden", orders.length > 0);
+  const driverName = (id) => { const d = drivers.find((x) => x.id === id); return d ? d.name : "—"; };
+  $("ordersBody").innerHTML = orders.map((o) =>
+    "<tr><td>" + esc(o.customerName) + "<br><span class='muted' dir='ltr'>" + esc(o.customerPhone) + "</span></td>" +
+    "<td>" + esc(o.dropoffAddress) + "</td><td>" + money(o.codAmountMinor) + "</td>" +
+    "<td><span class='badge'>" + (STATUS_AR[o.status] || o.status) + "</span></td>" +
+    "<td>" + esc(driverName(o.driverId)) + "</td><td>" + orderActions(o) + "</td></tr>"
+  ).join("");
+  document.querySelectorAll("[data-act]").forEach((btn) => btn.onclick = () => orderAction(btn.getAttribute("data-act"), btn.getAttribute("data-id")));
+}
+
+async function orderAction(act, orderId) {
+  const base = merchantPath("/orders/" + orderId);
+  try {
+    if (act === "assign") await api("POST", base + "/assign", { driverId: $("assign-" + orderId).value });
+    else if (act === "unassign") await api("POST", base + "/unassign", {});
+    else if (act === "deliver") await api("POST", base + "/deliver", { proof: { type: "confirmation_code", code: $("code-" + orderId).value.trim() } });
+    else if (act === "return") {
+      const reason = prompt("سبب الإرجاع:"); if (!reason) return;
+      await api("POST", base + "/return", { reason });
+    }
+    else await api("POST", base + "/status", { to: act === "cancel" ? "cancelled" : act });
+    showMsg("تم تحديث الطلب.", true);
+    await refreshOrders(); await refreshDrivers(); await refreshReturns();
+  } catch (e) { showMsg(e.message, false); }
+}
+
+async function refreshReturns() {
+  const returns = (await api("GET", merchantPath("/returns/pending"))).returns;
+  if (!returns.length) { $("returnsList").textContent = "لا مرتجعات معلقة."; return; }
+  $("returnsList").innerHTML = returns.map((r) =>
+    "<div>طلب <code>" + esc(r.orderId.slice(0, 8)) + "</code> — السبب: " + esc(r.reason) +
+    (me.role === "merchant_manager" ? ' <button class="small" data-confirm-return="' + r.id + '">تأكيد استلام البضاعة</button>' : "") + "</div>"
+  ).join("");
+  document.querySelectorAll("[data-confirm-return]").forEach((btn) => btn.onclick = async () => {
+    try {
+      await api("POST", merchantPath("/returns/" + btn.getAttribute("data-confirm-return") + "/confirm"), {});
+      showMsg("تم تأكيد استلام المرتجع.", true); await refreshReturns();
+    } catch (e) { showMsg(e.message, false); }
+  });
+}
+
+$("loginBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/login", { accessKey: $("accessKey").value.trim() });
+    token = data.token; sessionStorage.setItem("token", token); me = data.user;
+    showMsg("تم تسجيل الدخول.", true); await refreshMe();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("bootstrapBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/bootstrap", { name: $("bootName").value, email: $("bootEmail").value });
+    token = data.token; sessionStorage.setItem("token", token); me = data.user;
+    showMsg("أُنشئ المشرف. مفتاح وصولك (احفظه الآن):\n" + data.accessKey, true); await refreshMe();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("logoutBtn").onclick = async () => {
+  try { await api("POST", "/logout", {}); } catch {}
+  token = null; me = null; sessionStorage.removeItem("token"); render();
+};
+$("createMerchantBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/merchants", { name: $("merchantName").value });
+    $("mgrMerchantId").value = data.merchant.id;
+    showMsg("أُنشئ المتجر. معرّفه: " + data.merchant.id, true);
+  } catch (e) { showMsg(e.message, false); }
+};
+$("createManagerBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/merchants/" + encodeURIComponent($("mgrMerchantId").value.trim()) + "/users",
+      { name: $("mgrName").value, email: $("mgrEmail").value, role: "merchant_manager" });
+    showMsg("أُنشئ المدير. مفتاح وصوله (سلّمه له الآن):\n" + data.accessKey, true);
+  } catch (e) { showMsg(e.message, false); }
+};
+$("createOrderBtn").onclick = async () => {
+  try {
+    const data = await api("POST", merchantPath("/orders"), {
+      customerName: $("coCustomer").value, customerPhone: $("coPhone").value,
+      pickupAddress: $("coPickup").value, dropoffAddress: $("coDropoff").value,
+      items: [{ description: $("coItem").value, quantity: parseInt($("coQty").value, 10) || 1 }],
+      codAmountMinor: Math.round(parseFloat($("coCod").value || "0") * 100),
+    });
+    showMsg("أُنشئ الطلب. رمز تتبع العميل: " + data.order.trackingToken, true);
+    await refreshOrders();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("createDriverBtn").onclick = async () => {
+  try {
+    const data = await api("POST", merchantPath("/drivers"), {
+      name: $("drName").value, email: $("drEmail").value, phone: $("drPhone").value,
+      vehicle: $("drVehicle").value || null,
+    });
+    showMsg("أُنشئ المندوب. مفتاح وصوله (سلّمه له الآن):\n" + data.accessKey, true);
+    await refreshDrivers(); await refreshOrders();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("refreshOrdersBtn").onclick = () => refreshOrders().catch((e) => showMsg(e.message, false));
+$("refreshReturnsBtn").onclick = () => refreshReturns().catch((e) => showMsg(e.message, false));
+$("reportBtn").onclick = async () => {
+  try {
+    const date = $("reportDate").value;
+    const r = (await api("GET", merchantPath("/reports/daily") + (date ? "?date=" + date : ""))).report;
+    $("reportOut").innerHTML =
+      "<table><tr><th>طلبات أُنشئت</th><td>" + r.ordersCreated + "</td><th>سُلّمت</th><td>" + r.delivered + "</td></tr>" +
+      "<tr><th>تعذر</th><td>" + r.failed + "</td><th>مرتجع</th><td>" + r.returned + "</td></tr>" +
+      "<tr><th>نسبة نجاح التسليم</th><td>" + Math.round(r.deliverySuccessRate * 100) + "%</td><th>مرتجعات معلقة</th><td>" + r.pendingReturns + "</td></tr>" +
+      "<tr><th>حُصّل اليوم</th><td>" + money(r.codCollectedMinor) + "</td><th>سُلّم للمتجر اليوم</th><td>" + money(r.codHandedOverMinor) + "</td></tr>" +
+      "<tr><th>المستحق على المناديب</th><td colspan='3'>" + money(r.codOutstandingMinor) + "</td></tr></table>" +
+      (r.drivers.length ? "<p class='muted'>" + r.drivers.map((d) => esc(d.driverName) + ": " + d.deliveredCount + " تسليم، حصّل " + money(d.collectedMinor)).join(" — ") + "</p>" : "");
+  } catch (e) { showMsg(e.message, false); }
+};
+$("trackBtn").onclick = async () => {
+  try {
+    const t = (await api("GET", "/track/" + encodeURIComponent($("trackToken").value.trim()))).tracking;
+    $("trackOut").innerHTML = "<p>المتجر: <b>" + esc(t.merchantName) + "</b> — الحالة: <span class='badge'>" +
+      (STATUS_AR[t.status] || t.status) + "</span> — مبلغ التحصيل: " + money(t.codAmountMinor) + "</p>" +
+      "<ul>" + t.timeline.map((e) => "<li>" + (STATUS_AR[e.status] || e.status) + " — <span dir='ltr'>" + esc(e.at) + "</span></li>").join("") + "</ul>";
+  } catch (e) { showMsg(e.message, false); }
+};
+$("reportDate").value = new Date().toISOString().slice(0, 10);
+refreshMe();
+</script>
+</body>
+</html>
