@@ -1,4 +1,9 @@
-import { createHash, randomBytes, randomInt } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomInt,
+  timingSafeEqual,
+} from "node:crypto";
 import type {
   AuditAction,
   AuditEntry,
@@ -29,6 +34,44 @@ import {
   summarizeSettlement,
   type SettlementSummary,
 } from "./settlement.ts";
+
+/** Input bounds (Phase A hardening). Money caps are minor units. */
+export const LIMITS = {
+  name: 120,
+  merchantName: 160,
+  email: 254,
+  phone: 20,
+  vehicle: 80,
+  address: 500,
+  itemDescription: 300,
+  itemsPerOrder: 100,
+  itemQuantity: 10_000,
+  weightGrams: 1_000_000,
+  codAmountMinor: 100_000_000,
+  note: 1_000,
+  reason: 500,
+  conditionNote: 1_000,
+  photoRef: 512,
+  confirmationCode: 32,
+  trackingToken: 256,
+} as const;
+
+const ROLES: readonly Role[] = [
+  "platform_admin",
+  "merchant_manager",
+  "merchant_staff",
+  "driver",
+];
+const ORDER_STATUSES: readonly OrderStatus[] = [
+  "new",
+  "assigned",
+  "picked_up",
+  "in_transit",
+  "delivered",
+  "failed",
+  "returned",
+  "cancelled",
+];
 
 export interface ServiceOptions {
   idGen?: () => string;
@@ -144,6 +187,7 @@ export class LogisticsService {
   now: () => string;
   trackingTokenGen: () => string;
   confirmationCodeGen: () => string;
+  private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
     this.repo = repo;
@@ -154,6 +198,42 @@ export class LogisticsService {
     this.confirmationCodeGen =
       options.confirmationCodeGen ??
       (() => String(randomInt(0, 1_000_000)).padStart(6, "0"));
+    // Serialize mutating operations within this process so concurrent
+    // calls cannot interleave check-then-write sequences (bootstrap
+    // twice, double delivery, parallel handovers exceeding cash).
+    // A notification sender must not call back into a mutating method.
+    const mutating = [
+      "bootstrapPlatformAdmin",
+      "createMerchant",
+      "createUser",
+      "createDriver",
+      "createOrder",
+      "assignOrder",
+      "unassignOrder",
+      "advanceOrderStatus",
+      "deliverOrder",
+      "dispatchNotifications",
+      "recordDriverLocation",
+      "recordCodHandover",
+      "markOrderReturned",
+      "confirmReturnReceipt",
+    ] as const;
+    for (const name of mutating) {
+      const original = (this[name] as (...args: any[]) => Promise<any>).bind(
+        this,
+      );
+      (this as any)[name] = (...args: any[]) =>
+        this.enqueueMutation(() => original(...args));
+    }
+  }
+
+  private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationQueue.then(fn, fn);
+    this.mutationQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   // ---- platform level -------------------------------------------------
@@ -169,7 +249,7 @@ export class LogisticsService {
     const user: User = {
       id: this.idGen(),
       merchantId: null,
-      name: requireText(input.name, "name"),
+      name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: "platform_admin",
       createdAt: this.now(),
@@ -188,7 +268,7 @@ export class LogisticsService {
     }
     const merchant: Merchant = {
       id: this.idGen(),
-      name: requireText(input.name, "name"),
+      name: requireText(input.name, "name", LIMITS.merchantName),
       createdAt: this.now(),
     };
     await this.repo.insertMerchant(merchant);
@@ -203,6 +283,9 @@ export class LogisticsService {
     input: { name: string; email: string; role: Role },
   ): Promise<User> {
     await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    if (!ROLES.includes(input.role)) {
+      throw new ValidationError(`Unknown role: ${String(input.role)}`);
+    }
     if (input.role === "platform_admin" || input.role === "driver") {
       throw new ValidationError(
         `Role ${input.role} cannot be created here; use createDriver for drivers`,
@@ -211,7 +294,7 @@ export class LogisticsService {
     const user: User = {
       id: this.idGen(),
       merchantId,
-      name: requireText(input.name, "name"),
+      name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: input.role,
       createdAt: this.now(),
@@ -235,7 +318,7 @@ export class LogisticsService {
     const user: User = {
       id: this.idGen(),
       merchantId,
-      name: requireText(input.name, "name"),
+      name: requireText(input.name, "name", LIMITS.name),
       email: requireEmail(input.email),
       role: "driver",
       createdAt: this.now(),
@@ -246,8 +329,8 @@ export class LogisticsService {
       merchantId,
       userId: user.id,
       name: user.name,
-      phone: requireText(input.phone, "phone"),
-      vehicle: input.vehicle ?? null,
+      phone: requirePhone(input.phone),
+      vehicle: optionalText(input.vehicle, "vehicle", LIMITS.vehicle),
       active: true,
       createdAt: this.now(),
     };
@@ -279,36 +362,71 @@ export class LogisticsService {
       );
     }
     const codAmountMinor = input.codAmountMinor ?? 0;
-    if (!Number.isInteger(codAmountMinor) || codAmountMinor < 0) {
+    if (
+      !Number.isInteger(codAmountMinor) ||
+      codAmountMinor < 0 ||
+      codAmountMinor > LIMITS.codAmountMinor
+    ) {
       throw new ValidationError(
-        "codAmountMinor must be a non-negative integer (minor units)",
+        `codAmountMinor must be a non-negative integer no greater than ${LIMITS.codAmountMinor} (minor units)`,
       );
     }
     if (
       input.weightGrams != null &&
-      (!Number.isInteger(input.weightGrams) || input.weightGrams <= 0)
+      (!Number.isInteger(input.weightGrams) ||
+        input.weightGrams <= 0 ||
+        input.weightGrams > LIMITS.weightGrams)
     ) {
-      throw new ValidationError("weightGrams must be a positive integer");
+      throw new ValidationError(
+        `weightGrams must be an integer between 1 and ${LIMITS.weightGrams}`,
+      );
     }
     if (!Array.isArray(input.items) || input.items.length === 0) {
       throw new ValidationError("Order must contain at least one item");
     }
-    for (const item of input.items) {
-      requireText(item.description, "item description");
-      if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
-        throw new ValidationError("Item quantity must be a positive integer");
-      }
+    if (input.items.length > LIMITS.itemsPerOrder) {
+      throw new ValidationError(
+        `Order may contain at most ${LIMITS.itemsPerOrder} items`,
+      );
     }
+    const items = input.items.map((item) => {
+      if (item === null || typeof item !== "object" || Array.isArray(item)) {
+        throw new ValidationError("Each item must be an object");
+      }
+      const description = requireText(
+        item.description,
+        "item description",
+        LIMITS.itemDescription,
+      );
+      if (
+        !Number.isInteger(item.quantity) ||
+        item.quantity <= 0 ||
+        item.quantity > LIMITS.itemQuantity
+      ) {
+        throw new ValidationError(
+          `Item quantity must be an integer between 1 and ${LIMITS.itemQuantity}`,
+        );
+      }
+      return { description, quantity: item.quantity };
+    });
     const at = this.now();
     const confirmationCode = this.confirmationCodeGen();
     const order: Order = {
       id: this.idGen(),
       merchantId,
-      customerName: requireText(input.customerName, "customerName"),
-      customerPhone: requireText(input.customerPhone, "customerPhone"),
-      pickupAddress: requireText(input.pickupAddress, "pickupAddress"),
-      dropoffAddress: requireText(input.dropoffAddress, "dropoffAddress"),
-      items: input.items.map((item) => ({ ...item })),
+      customerName: requireText(input.customerName, "customerName", LIMITS.name),
+      customerPhone: requirePhone(input.customerPhone, "customerPhone"),
+      pickupAddress: requireText(
+        input.pickupAddress,
+        "pickupAddress",
+        LIMITS.address,
+      ),
+      dropoffAddress: requireText(
+        input.dropoffAddress,
+        "dropoffAddress",
+        LIMITS.address,
+      ),
+      items,
       weightGrams: input.weightGrams ?? null,
       codAmountMinor,
       status: "new",
@@ -395,6 +513,10 @@ export class LogisticsService {
     to: OrderStatus,
     note?: string | null,
   ): Promise<Order> {
+    if (!ORDER_STATUSES.includes(to)) {
+      throw new ValidationError(`Unknown order status: ${String(to)}`);
+    }
+    const cleanNote = optionalText(note, "note", LIMITS.note);
     const actor = await this.requireMerchantMember(actorId, merchantId);
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (to === "assigned" || to === "new") {
@@ -413,12 +535,12 @@ export class LogisticsService {
     order.status = to;
     order.updatedAt = this.now();
     await this.repo.updateOrder(order);
-    await this.recordEvent(order, from, to, actor.id, note ?? null, order.updatedAt);
+    await this.recordEvent(order, from, to, actor.id, cleanNote, order.updatedAt);
     if (to === "returned") {
       await this.createReturnRecord(
         order,
         actor.id,
-        note?.trim() ? note.trim() : "unspecified",
+        cleanNote ?? "unspecified",
         null,
         order.updatedAt,
       );
@@ -492,20 +614,29 @@ export class LogisticsService {
       );
     }
 
+    const cleanNote = optionalText(input.note, "note", LIMITS.note);
     let photoRef: string | null = null;
-    if (input.proof.type === "confirmation_code") {
-      const code = requireText(input.proof.code, "confirmation code");
-      if (hashConfirmationCode(code) !== order.confirmationCodeHash) {
+    if (input.proof?.type === "confirmation_code") {
+      const code = requireText(
+        input.proof.code,
+        "confirmation code",
+        LIMITS.confirmationCode,
+      );
+      if (!hashesEqual(hashConfirmationCode(code), order.confirmationCodeHash)) {
         throw new ValidationError("Confirmation code does not match");
       }
-    } else if (input.proof.type === "photo") {
-      photoRef = requireText(input.proof.photoRef, "photoRef");
+    } else if (input.proof?.type === "photo") {
+      photoRef = requireText(input.proof.photoRef, "photoRef", LIMITS.photoRef);
     } else {
       throw new ValidationError("Delivery proof is required");
     }
 
     const collectedMinor = input.collectedMinor ?? order.codAmountMinor;
-    if (!Number.isInteger(collectedMinor) || collectedMinor < 0) {
+    if (
+      !Number.isInteger(collectedMinor) ||
+      collectedMinor < 0 ||
+      collectedMinor > LIMITS.codAmountMinor
+    ) {
       throw new ValidationError(
         "collectedMinor must be a non-negative integer (minor units)",
       );
@@ -568,7 +699,7 @@ export class LogisticsService {
       from,
       "delivered",
       actor.id,
-      input.note ?? null,
+      cleanNote,
       at,
     );
     return { order, proof, cod };
@@ -581,7 +712,9 @@ export class LogisticsService {
    */
   async getPublicTracking(token: string): Promise<PublicTrackingView> {
     const order =
-      typeof token === "string" && token.length > 0
+      typeof token === "string" &&
+        token.length > 0 &&
+        token.length <= LIMITS.trackingToken
         ? await this.repo.getOrderByTrackingToken(token)
         : null;
     if (!order) {
@@ -609,6 +742,12 @@ export class LogisticsService {
     merchantId: string,
     status?: Notification["status"],
   ): Promise<Notification[]> {
+    if (
+      status !== undefined &&
+      !["pending", "sent", "failed"].includes(status)
+    ) {
+      throw new ValidationError(`Unknown notification status: ${String(status)}`);
+    }
     const actor = await this.requireMerchantMember(actorId, merchantId);
     if (actor.role === "driver") {
       throw new ForbiddenError("Drivers cannot read the notification outbox");
@@ -628,6 +767,18 @@ export class LogisticsService {
   ): Promise<DispatchResult> {
     const limit = options.limit ?? 50;
     const maxAttempts = options.maxAttempts ?? 3;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new ValidationError("limit must be an integer between 1 and 500");
+    }
+    if (
+      !Number.isInteger(maxAttempts) ||
+      maxAttempts < 1 ||
+      maxAttempts > 10
+    ) {
+      throw new ValidationError(
+        "maxAttempts must be an integer between 1 and 10",
+      );
+    }
     const pending = await this.repo.listPendingNotifications(limit);
     const result: DispatchResult = {
       attempted: 0,
@@ -647,8 +798,9 @@ export class LogisticsService {
         delete notification.payload.trackingToken;
         result.sent += 1;
       } catch (error) {
-        notification.lastError =
-          error instanceof Error ? error.message : String(error);
+        notification.lastError = (
+          error instanceof Error ? error.message : String(error)
+        ).slice(0, 500);
         if (notification.attempts >= maxAttempts) {
           notification.status = "failed";
           result.failed += 1;
@@ -717,6 +869,8 @@ export class LogisticsService {
       throw new NotFoundError("Driver profile not found");
     }
     if (
+      input === null ||
+      typeof input !== "object" ||
       typeof input.lat !== "number" ||
       !Number.isFinite(input.lat) ||
       input.lat < -90 ||
@@ -787,9 +941,13 @@ export class LogisticsService {
       );
     }
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
-    if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
+    if (
+      !Number.isInteger(input.amountMinor) ||
+      input.amountMinor <= 0 ||
+      input.amountMinor > LIMITS.codAmountMinor
+    ) {
       throw new ValidationError(
-        "amountMinor must be a positive integer (minor units)",
+        `amountMinor must be a positive integer no greater than ${LIMITS.codAmountMinor} (minor units)`,
       );
     }
     const summary = await this.driverCodSummary(actorId, merchantId, driverId);
@@ -805,7 +963,7 @@ export class LogisticsService {
       driverId: driver.id,
       amountMinor: input.amountMinor,
       recordedBy: actor.id,
-      note: input.note?.trim() ? input.note.trim() : null,
+      note: optionalText(input.note, "note", LIMITS.note),
       at: this.now(),
     };
     await this.repo.insertCodHandover(handover);
@@ -855,7 +1013,7 @@ export class LogisticsService {
   ): Promise<OrderReturn> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     const order = await this.requireOrderInMerchant(merchantId, orderId);
-    const reason = requireText(input.reason, "reason");
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
     assertTransition(order.status, "returned");
     await this.requireStatusActor(actor, order, "returned");
     const from = order.status;
@@ -868,7 +1026,7 @@ export class LogisticsService {
       order,
       actor.id,
       reason,
-      input.conditionNote?.trim() ? input.conditionNote.trim() : null,
+      optionalText(input.conditionNote, "conditionNote", LIMITS.conditionNote),
       at,
     );
   }
@@ -932,8 +1090,13 @@ export class LogisticsService {
     orderReturn.status = "confirmed";
     orderReturn.receivedBackAt = at;
     orderReturn.confirmedBy = actor.id;
-    if (input.conditionNote?.trim()) {
-      orderReturn.conditionNote = input.conditionNote.trim();
+    const cleanConditionNote = optionalText(
+      input.conditionNote,
+      "conditionNote",
+      LIMITS.conditionNote,
+    );
+    if (cleanConditionNote !== null) {
+      orderReturn.conditionNote = cleanConditionNote;
     }
     await this.repo.updateOrderReturn(orderReturn);
     await this.recordAudit({
@@ -974,8 +1137,8 @@ export class LogisticsService {
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can read reports");
     }
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) {
-      throw new ValidationError("date must be YYYY-MM-DD");
+    if (!isRealCalendarDate(date)) {
+      throw new ValidationError("date must be a real YYYY-MM-DD date");
     }
     const onDate = (iso: string) => iso.slice(0, 10) === date;
     const throughDate = (iso: string) => iso.slice(0, 10) <= date;
@@ -1283,19 +1446,71 @@ export class LogisticsService {
   }
 }
 
-function requireText(value: string, field: string): string {
+function requireText(value: string, field: string, maxLength: number): string {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new ValidationError(`${field} is required`);
   }
-  return value.trim();
+  const trimmed = value.trim();
+  if (trimmed.length > maxLength) {
+    throw new ValidationError(
+      `${field} must be at most ${maxLength} characters`,
+    );
+  }
+  // Control characters (except tab/newline in long text) have no place
+  // in stored fields and complicate logs and downstream channels.
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(trimmed)) {
+    throw new ValidationError(`${field} contains control characters`);
+  }
+  return trimmed;
+}
+
+function optionalText(
+  value: string | null | undefined,
+  field: string,
+  maxLength: number,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (typeof value !== "string") {
+    throw new ValidationError(`${field} must be a string`);
+  }
+  return value.trim().length === 0
+    ? null
+    : requireText(value, field, maxLength);
 }
 
 function requireEmail(value: string): string {
-  const email = requireText(value, "email");
-  if (!email.includes("@")) {
-    throw new ValidationError("email must contain @");
+  const email = requireText(value, "email", LIMITS.email).toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new ValidationError("email must be a valid email address");
   }
   return email;
+}
+
+function requirePhone(value: string, field = "phone"): string {
+  const phone = requireText(value, field, LIMITS.phone);
+  if (!/^[+0-9][0-9\s-]{5,18}$/.test(phone)) {
+    throw new ValidationError(`${field} must be a valid phone number`);
+  }
+  return phone;
+}
+
+function isRealCalendarDate(date: string): boolean {
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return false;
+  }
+  const parsed = new Date(`${date}T00:00:00.000Z`);
+  return (
+    !Number.isNaN(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 10) === date
+  );
+}
+
+function hashesEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
 function hashConfirmationCode(code: string): string {
