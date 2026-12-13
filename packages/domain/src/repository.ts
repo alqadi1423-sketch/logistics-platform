@@ -1,11 +1,14 @@
 import type {
+  AuditEntry,
   CodCollection,
+  CodHandover,
   Driver,
   DriverLocation,
   Merchant,
   Notification,
   NotificationStatus,
   Order,
+  OrderReturn,
   OrderStatusEvent,
   ProofOfDelivery,
   Role,
@@ -59,6 +62,24 @@ export interface Repository {
   /** Oldest pending notifications across merchants, for the dispatcher. */
   listPendingNotifications(limit: number): Promise<Notification[]>;
 
+  insertCodHandover(handover: CodHandover): Promise<void>;
+  listCodHandoversByMerchant(merchantId: string): Promise<CodHandover[]>;
+  listCodHandoversByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CodHandover[]>;
+
+  insertOrderReturn(orderReturn: OrderReturn): Promise<void>;
+  updateOrderReturn(orderReturn: OrderReturn): Promise<void>;
+  getOrderReturn(id: string): Promise<OrderReturn | null>;
+  listOrderReturnsByMerchant(merchantId: string): Promise<OrderReturn[]>;
+
+  insertAuditEntry(entry: AuditEntry): Promise<void>;
+  listAuditEntriesByMerchant(merchantId: string): Promise<AuditEntry[]>;
+
+  /** All status events of a merchant, for reporting. */
+  listOrderEventsByMerchant(merchantId: string): Promise<OrderStatusEvent[]>;
+
   upsertDriverLocation(location: DriverLocation): Promise<void>;
   getDriverLocation(driverId: string): Promise<DriverLocation | null>;
 }
@@ -75,6 +96,9 @@ export class InMemoryRepository implements Repository {
   orderEvents: OrderStatusEvent[];
   proofs: ProofOfDelivery[];
   codCollections: CodCollection[];
+  codHandovers: CodHandover[];
+  orderReturns: Map<string, OrderReturn>;
+  auditEntries: AuditEntry[];
   notifications: Map<string, Notification>;
   driverLocations: Map<string, DriverLocation>;
 
@@ -86,6 +110,9 @@ export class InMemoryRepository implements Repository {
     this.orderEvents = [];
     this.proofs = [];
     this.codCollections = [];
+    this.codHandovers = [];
+    this.orderReturns = new Map();
+    this.auditEntries = [];
     this.notifications = new Map();
     this.driverLocations = new Map();
   }
@@ -244,6 +271,71 @@ export class InMemoryRepository implements Repository {
     return [...this.notifications.values()]
       .filter((notification) => notification.status === "pending")
       .slice(0, limit)
+      .map(clone);
+  }
+
+  async insertCodHandover(handover: CodHandover): Promise<void> {
+    this.codHandovers.push(clone(handover));
+  }
+
+  async listCodHandoversByMerchant(
+    merchantId: string,
+  ): Promise<CodHandover[]> {
+    return this.codHandovers
+      .filter((handover) => handover.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async listCodHandoversByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CodHandover[]> {
+    return this.codHandovers
+      .filter(
+        (handover) =>
+          handover.merchantId === merchantId && handover.driverId === driverId,
+      )
+      .map(clone);
+  }
+
+  async insertOrderReturn(orderReturn: OrderReturn): Promise<void> {
+    this.orderReturns.set(orderReturn.id, clone(orderReturn));
+  }
+
+  async updateOrderReturn(orderReturn: OrderReturn): Promise<void> {
+    this.orderReturns.set(orderReturn.id, clone(orderReturn));
+  }
+
+  async getOrderReturn(id: string): Promise<OrderReturn | null> {
+    const orderReturn = this.orderReturns.get(id);
+    return orderReturn ? clone(orderReturn) : null;
+  }
+
+  async listOrderReturnsByMerchant(
+    merchantId: string,
+  ): Promise<OrderReturn[]> {
+    return [...this.orderReturns.values()]
+      .filter((orderReturn) => orderReturn.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async insertAuditEntry(entry: AuditEntry): Promise<void> {
+    this.auditEntries.push(clone(entry));
+  }
+
+  async listAuditEntriesByMerchant(
+    merchantId: string,
+  ): Promise<AuditEntry[]> {
+    return this.auditEntries
+      .filter((entry) => entry.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async listOrderEventsByMerchant(
+    merchantId: string,
+  ): Promise<OrderStatusEvent[]> {
+    return this.orderEvents
+      .filter((event) => event.merchantId === merchantId)
       .map(clone);
   }
 

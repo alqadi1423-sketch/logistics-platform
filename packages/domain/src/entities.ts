@@ -141,3 +141,57 @@ export interface DriverLocation {
   lng: number;
   at: string;
 }
+
+/**
+ * Cash a driver hands back to the merchant. Append-only: a mistake is
+ * corrected by a new record, never by editing or deleting. Recorded
+ * by the merchant manager who received the cash.
+ */
+export interface CodHandover {
+  id: string;
+  merchantId: string;
+  driverId: string;
+  amountMinor: number;
+  recordedBy: string;
+  note: string | null;
+  at: string;
+}
+
+export type ReturnStatus = "pending" | "confirmed";
+
+/**
+ * A returned order on its way back to the merchant. Created when the
+ * order is marked returned; stays pending until a manager confirms
+ * the goods were physically received back.
+ */
+export interface OrderReturn {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  driverId: string | null;
+  reportedBy: string;
+  reason: string;
+  conditionNote: string | null;
+  status: ReturnStatus;
+  createdAt: string;
+  receivedBackAt: string | null;
+  confirmedBy: string | null;
+}
+
+export type AuditAction =
+  | "cod_collected"
+  | "cod_handed_over"
+  | "return_confirmed";
+
+/** Append-only audit entry for money movements and return confirmations. */
+export interface AuditEntry {
+  id: string;
+  merchantId: string;
+  actorId: string;
+  action: AuditAction;
+  orderId: string | null;
+  driverId: string | null;
+  amountMinor: number | null;
+  note: string | null;
+  at: string;
+}

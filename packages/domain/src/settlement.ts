@@ -52,3 +52,28 @@ export function summarizeSettlement(
     ordersWithOutstanding,
   };
 }
+
+/**
+ * Allocates a driver's total handed-over cash across their collections,
+ * oldest first, producing per-order movements for summarizeSettlement.
+ * Handovers are recorded per driver, not per order, so this FIFO
+ * allocation is what makes ordersWithOutstanding meaningful.
+ */
+export function allocateHandovers(
+  collections: readonly { orderId: string; collectedMinor: number }[],
+  totalHandedOverMinor: number,
+): CodMovement[] {
+  if (!Number.isInteger(totalHandedOverMinor) || totalHandedOverMinor < 0) {
+    throw new Error("totalHandedOverMinor must be a non-negative integer");
+  }
+  let remaining = totalHandedOverMinor;
+  return collections.map((collection) => {
+    const handedOverMinor = Math.min(remaining, collection.collectedMinor);
+    remaining -= handedOverMinor;
+    return {
+      orderId: collection.orderId,
+      collectedMinor: collection.collectedMinor,
+      handedOverMinor,
+    };
+  });
+}
