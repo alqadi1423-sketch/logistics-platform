@@ -1,8 +1,13 @@
 import type {
+  CodCollection,
   Driver,
+  DriverLocation,
   Merchant,
+  Notification,
+  NotificationStatus,
   Order,
   OrderStatusEvent,
+  ProofOfDelivery,
   Role,
   User,
 } from "./entities.ts";
@@ -34,6 +39,28 @@ export interface Repository {
 
   insertOrderEvent(event: OrderStatusEvent): Promise<void>;
   listOrderEvents(merchantId: string, orderId: string): Promise<OrderStatusEvent[]>;
+
+  /** Public tracking lookup; the token itself is the credential. */
+  getOrderByTrackingToken(token: string): Promise<Order | null>;
+
+  insertProofOfDelivery(proof: ProofOfDelivery): Promise<void>;
+  listProofsByOrder(merchantId: string, orderId: string): Promise<ProofOfDelivery[]>;
+
+  insertCodCollection(collection: CodCollection): Promise<void>;
+  listCodCollectionsByMerchant(merchantId: string): Promise<CodCollection[]>;
+  listCodCollectionsByDriver(merchantId: string, driverId: string): Promise<CodCollection[]>;
+
+  insertNotification(notification: Notification): Promise<void>;
+  updateNotification(notification: Notification): Promise<void>;
+  listNotificationsByMerchant(
+    merchantId: string,
+    status?: NotificationStatus,
+  ): Promise<Notification[]>;
+  /** Oldest pending notifications across merchants, for the dispatcher. */
+  listPendingNotifications(limit: number): Promise<Notification[]>;
+
+  upsertDriverLocation(location: DriverLocation): Promise<void>;
+  getDriverLocation(driverId: string): Promise<DriverLocation | null>;
 }
 
 function clone<T>(value: T): T {
@@ -46,6 +73,10 @@ export class InMemoryRepository implements Repository {
   drivers: Map<string, Driver>;
   orders: Map<string, Order>;
   orderEvents: OrderStatusEvent[];
+  proofs: ProofOfDelivery[];
+  codCollections: CodCollection[];
+  notifications: Map<string, Notification>;
+  driverLocations: Map<string, DriverLocation>;
 
   constructor() {
     this.merchants = new Map();
@@ -53,6 +84,10 @@ export class InMemoryRepository implements Repository {
     this.drivers = new Map();
     this.orders = new Map();
     this.orderEvents = [];
+    this.proofs = [];
+    this.codCollections = [];
+    this.notifications = new Map();
+    this.driverLocations = new Map();
   }
 
   async insertMerchant(merchant: Merchant): Promise<void> {
@@ -138,5 +173,86 @@ export class InMemoryRepository implements Repository {
         (event) => event.merchantId === merchantId && event.orderId === orderId,
       )
       .map(clone);
+  }
+
+  async getOrderByTrackingToken(token: string): Promise<Order | null> {
+    const order = [...this.orders.values()].find(
+      (candidate) => candidate.trackingToken === token,
+    );
+    return order ? clone(order) : null;
+  }
+
+  async insertProofOfDelivery(proof: ProofOfDelivery): Promise<void> {
+    this.proofs.push(clone(proof));
+  }
+
+  async listProofsByOrder(
+    merchantId: string,
+    orderId: string,
+  ): Promise<ProofOfDelivery[]> {
+    return this.proofs
+      .filter((proof) => proof.merchantId === merchantId && proof.orderId === orderId)
+      .map(clone);
+  }
+
+  async insertCodCollection(collection: CodCollection): Promise<void> {
+    this.codCollections.push(clone(collection));
+  }
+
+  async listCodCollectionsByMerchant(
+    merchantId: string,
+  ): Promise<CodCollection[]> {
+    return this.codCollections
+      .filter((collection) => collection.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async listCodCollectionsByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CodCollection[]> {
+    return this.codCollections
+      .filter(
+        (collection) =>
+          collection.merchantId === merchantId && collection.driverId === driverId,
+      )
+      .map(clone);
+  }
+
+  async insertNotification(notification: Notification): Promise<void> {
+    this.notifications.set(notification.id, clone(notification));
+  }
+
+  async updateNotification(notification: Notification): Promise<void> {
+    this.notifications.set(notification.id, clone(notification));
+  }
+
+  async listNotificationsByMerchant(
+    merchantId: string,
+    status?: NotificationStatus,
+  ): Promise<Notification[]> {
+    return [...this.notifications.values()]
+      .filter(
+        (notification) =>
+          notification.merchantId === merchantId &&
+          (status === undefined || notification.status === status),
+      )
+      .map(clone);
+  }
+
+  async listPendingNotifications(limit: number): Promise<Notification[]> {
+    return [...this.notifications.values()]
+      .filter((notification) => notification.status === "pending")
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  async upsertDriverLocation(location: DriverLocation): Promise<void> {
+    this.driverLocations.set(location.driverId, clone(location));
+  }
+
+  async getDriverLocation(driverId: string): Promise<DriverLocation | null> {
+    const location = this.driverLocations.get(driverId);
+    return location ? clone(location) : null;
   }
 }

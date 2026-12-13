@@ -1,9 +1,14 @@
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import type {
+  CodCollection,
   Driver,
+  DriverLocation,
   Merchant,
+  Notification,
   Order,
   OrderItem,
   OrderStatusEvent,
+  ProofOfDelivery,
   Role,
   User,
 } from "./entities.ts";
@@ -15,10 +20,60 @@ import {
 } from "./errors.ts";
 import { assertTransition, type OrderStatus } from "./order.ts";
 import type { Repository } from "./repository.ts";
+import {
+  summarizeSettlement,
+  type SettlementSummary,
+} from "./settlement.ts";
 
 export interface ServiceOptions {
   idGen?: () => string;
   now?: () => string;
+  /** Generates the unguessable public tracking token for an order. */
+  trackingTokenGen?: () => string;
+  /** Generates the customer confirmation code for an order. */
+  confirmationCodeGen?: () => string;
+}
+
+export type DeliveryProofInput =
+  | { type: "confirmation_code"; code: string }
+  | { type: "photo"; photoRef: string };
+
+export interface DeliverOrderInput {
+  proof: DeliveryProofInput;
+  /**
+   * Cash collected from the customer, integer minor units.
+   * Defaults to the full COD amount.
+   */
+  collectedMinor?: number;
+  /** Must be true to accept collecting less than the COD amount. */
+  allowPartial?: boolean;
+  note?: string | null;
+}
+
+export interface DeliveryResult {
+  order: Order;
+  proof: ProofOfDelivery;
+  cod: CodCollection;
+}
+
+/** What the public tracking page may show. Nothing else leaks. */
+export interface PublicTrackingView {
+  merchantName: string;
+  status: OrderStatus;
+  /** Amount the customer should have ready, integer minor units. */
+  codAmountMinor: number;
+  timeline: { status: OrderStatus; at: string }[];
+}
+
+/** Injected by the API layer; throws to signal a failed send. */
+export type NotificationSender = (notification: Notification) => Promise<void>;
+
+export interface DispatchResult {
+  attempted: number;
+  sent: number;
+  failed: number;
+  /** Still pending after this run, awaiting a later retry. */
+  retrying: number;
 }
 
 export interface CreateOrderInput {
@@ -51,11 +106,18 @@ export class LogisticsService {
   repo: Repository;
   idGen: () => string;
   now: () => string;
+  trackingTokenGen: () => string;
+  confirmationCodeGen: () => string;
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
     this.repo = repo;
     this.idGen = options.idGen ?? (() => crypto.randomUUID());
     this.now = options.now ?? (() => new Date().toISOString());
+    this.trackingTokenGen =
+      options.trackingTokenGen ?? (() => randomBytes(24).toString("base64url"));
+    this.confirmationCodeGen =
+      options.confirmationCodeGen ??
+      (() => String(randomInt(0, 1_000_000)).padStart(6, "0"));
   }
 
   // ---- platform level -------------------------------------------------
@@ -202,6 +264,7 @@ export class LogisticsService {
       }
     }
     const at = this.now();
+    const confirmationCode = this.confirmationCodeGen();
     const order: Order = {
       id: this.idGen(),
       merchantId,
@@ -214,12 +277,21 @@ export class LogisticsService {
       codAmountMinor,
       status: "new",
       driverId: null,
+      trackingToken: this.trackingTokenGen(),
+      confirmationCodeHash: hashConfirmationCode(confirmationCode),
       createdBy: actor.id,
       createdAt: at,
       updatedAt: at,
     };
     await this.repo.insertOrder(order);
-    await this.recordEvent(order, null, "new", actor.id, null, at);
+    // The customer notification carries the tracking token and the
+    // confirmation code: that message is how the customer receives
+    // both. The dispatcher scrubs them from the stored payload after
+    // a successful send.
+    await this.recordEvent(order, null, "new", actor.id, null, at, {
+      trackingToken: order.trackingToken,
+      confirmationCode,
+    });
     return order;
   }
 
@@ -295,6 +367,11 @@ export class LogisticsService {
       );
     }
     assertTransition(order.status, to);
+    if (to === "delivered") {
+      throw new ValidationError(
+        "Delivery requires proof; use deliverOrder",
+      );
+    }
     await this.requireStatusActor(actor, order, to);
     const from = order.status;
     order.status = to;
@@ -334,6 +411,299 @@ export class LogisticsService {
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return this.repo.listOrderEvents(merchantId, orderId);
+  }
+
+
+  // ---- delivery journey (phase 2) --------------------------------------
+
+  /**
+   * Delivers an order. Only the assigned driver, only from in_transit,
+   * and only with proof: the customer's confirmation code or a photo
+   * reference. Records the proof and the COD collection; collecting
+   * less than the COD amount requires allowPartial and leaves the
+   * remainder tracked as outstanding.
+   */
+  async deliverOrder(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    input: DeliverOrderInput,
+  ): Promise<DeliveryResult> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    const driver =
+      actor.role === "driver"
+        ? await this.repo.getDriverByUserId(actor.id)
+        : null;
+    if (!driver || order.driverId !== driver.id) {
+      throw new ForbiddenError(
+        "Only the assigned driver can deliver this order",
+      );
+    }
+    assertTransition(order.status, "delivered");
+    if (order.status !== "in_transit") {
+      throw new ValidationError(
+        `Order must be in_transit to deliver, currently ${order.status}`,
+      );
+    }
+
+    let photoRef: string | null = null;
+    if (input.proof.type === "confirmation_code") {
+      const code = requireText(input.proof.code, "confirmation code");
+      if (hashConfirmationCode(code) !== order.confirmationCodeHash) {
+        throw new ValidationError("Confirmation code does not match");
+      }
+    } else if (input.proof.type === "photo") {
+      photoRef = requireText(input.proof.photoRef, "photoRef");
+    } else {
+      throw new ValidationError("Delivery proof is required");
+    }
+
+    const collectedMinor = input.collectedMinor ?? order.codAmountMinor;
+    if (!Number.isInteger(collectedMinor) || collectedMinor < 0) {
+      throw new ValidationError(
+        "collectedMinor must be a non-negative integer (minor units)",
+      );
+    }
+    if (collectedMinor > order.codAmountMinor) {
+      throw new ValidationError(
+        "Collected amount exceeds the order COD amount",
+      );
+    }
+    const outstandingMinor = order.codAmountMinor - collectedMinor;
+    if (outstandingMinor > 0 && !input.allowPartial) {
+      throw new ValidationError(
+        "Partial COD collection requires allowPartial; " +
+          `${outstandingMinor} minor units would remain outstanding`,
+      );
+    }
+
+    const at = this.now();
+    const proof: ProofOfDelivery = {
+      id: this.idGen(),
+      merchantId,
+      orderId: order.id,
+      driverId: driver.id,
+      type: input.proof.type,
+      photoRef,
+      at,
+    };
+    await this.repo.insertProofOfDelivery(proof);
+    const cod: CodCollection = {
+      id: this.idGen(),
+      merchantId,
+      orderId: order.id,
+      driverId: driver.id,
+      expectedMinor: order.codAmountMinor,
+      collectedMinor,
+      outstandingMinor,
+      partial: outstandingMinor > 0,
+      at,
+    };
+    await this.repo.insertCodCollection(cod);
+
+    const from = order.status;
+    order.status = "delivered";
+    order.updatedAt = at;
+    await this.repo.updateOrder(order);
+    await this.recordEvent(
+      order,
+      from,
+      "delivered",
+      actor.id,
+      input.note ?? null,
+      at,
+    );
+    return { order, proof, cod };
+  }
+
+  /**
+   * Public tracking by token, no login. Returns merchant name, status
+   * timeline, and the COD amount only — never the customer's name,
+   * phone, addresses, driver, or any other order.
+   */
+  async getPublicTracking(token: string): Promise<PublicTrackingView> {
+    const order =
+      typeof token === "string" && token.length > 0
+        ? await this.repo.getOrderByTrackingToken(token)
+        : null;
+    if (!order) {
+      throw new NotFoundError("Tracking token not found");
+    }
+    const merchant = await this.repo.getMerchant(order.merchantId);
+    const events = await this.repo.listOrderEvents(
+      order.merchantId,
+      order.id,
+    );
+    return {
+      merchantName: merchant?.name ?? "",
+      status: order.status,
+      codAmountMinor: order.codAmountMinor,
+      timeline: events.map((event) => ({
+        status: event.toStatus,
+        at: event.at,
+      })),
+    };
+  }
+
+  /** Outbox records for a merchant, optionally filtered by status. */
+  async listNotifications(
+    actorId: string,
+    merchantId: string,
+    status?: Notification["status"],
+  ): Promise<Notification[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role === "driver") {
+      throw new ForbiddenError("Drivers cannot read the notification outbox");
+    }
+    return this.repo.listNotificationsByMerchant(merchantId, status);
+  }
+
+  /**
+   * Delivers pending outbox notifications through the injected sender.
+   * A failure increments the retry count; the record stays pending
+   * until maxAttempts is reached, then it is marked failed. Sensitive
+   * payload values are scrubbed after a successful send.
+   */
+  async dispatchNotifications(
+    sender: NotificationSender,
+    options: { limit?: number; maxAttempts?: number } = {},
+  ): Promise<DispatchResult> {
+    const limit = options.limit ?? 50;
+    const maxAttempts = options.maxAttempts ?? 3;
+    const pending = await this.repo.listPendingNotifications(limit);
+    const result: DispatchResult = {
+      attempted: 0,
+      sent: 0,
+      failed: 0,
+      retrying: 0,
+    };
+    for (const notification of pending) {
+      result.attempted += 1;
+      notification.attempts += 1;
+      try {
+        await sender(structuredClone(notification));
+        notification.status = "sent";
+        notification.sentAt = this.now();
+        notification.lastError = null;
+        delete notification.payload.confirmationCode;
+        delete notification.payload.trackingToken;
+        result.sent += 1;
+      } catch (error) {
+        notification.lastError =
+          error instanceof Error ? error.message : String(error);
+        if (notification.attempts >= maxAttempts) {
+          notification.status = "failed";
+          result.failed += 1;
+        } else {
+          notification.status = "pending";
+          result.retrying += 1;
+        }
+      }
+      await this.repo.updateNotification(notification);
+    }
+    return result;
+  }
+
+  /**
+   * COD position of one driver: collected at delivery, nothing handed
+   * over yet (handover/settlement is phase 3), outstanding tracked
+   * per order through the shared settlement logic.
+   */
+  async driverCodSummary(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+  ): Promise<SettlementSummary> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const driver = await this.repo.getDriver(driverId);
+    if (!driver) {
+      throw new NotFoundError(`Driver ${driverId} not found`);
+    }
+    if (driver.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Driver belongs to a different merchant",
+      );
+    }
+    if (actor.role === "driver" && actor.id !== driver.userId) {
+      throw new ForbiddenError("Drivers can only read their own COD summary");
+    }
+    const collections = await this.repo.listCodCollectionsByDriver(
+      merchantId,
+      driverId,
+    );
+    return summarizeSettlement(
+      collections.map((collection) => ({
+        orderId: collection.orderId,
+        collectedMinor: collection.collectedMinor,
+        handedOverMinor: 0,
+      })),
+    );
+  }
+
+  /** Records the driver's own last known location. */
+  async recordDriverLocation(
+    actorId: string,
+    merchantId: string,
+    input: { lat: number; lng: number },
+  ): Promise<DriverLocation> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "driver") {
+      throw new ForbiddenError("Only a driver can record their location");
+    }
+    const driver = await this.repo.getDriverByUserId(actor.id);
+    if (!driver) {
+      throw new NotFoundError("Driver profile not found");
+    }
+    if (
+      typeof input.lat !== "number" ||
+      !Number.isFinite(input.lat) ||
+      input.lat < -90 ||
+      input.lat > 90 ||
+      typeof input.lng !== "number" ||
+      !Number.isFinite(input.lng) ||
+      input.lng < -180 ||
+      input.lng > 180
+    ) {
+      throw new ValidationError("lat must be -90..90 and lng -180..180");
+    }
+    const location: DriverLocation = {
+      driverId: driver.id,
+      merchantId,
+      lat: input.lat,
+      lng: input.lng,
+      at: this.now(),
+    };
+    await this.repo.upsertDriverLocation(location);
+    return location;
+  }
+
+  /**
+   * Reads a driver's last known location. Only the driver themself or
+   * their merchant's manager may read it.
+   */
+  async getDriverLocation(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+  ): Promise<DriverLocation | null> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const driver = await this.repo.getDriver(driverId);
+    if (!driver) {
+      throw new NotFoundError(`Driver ${driverId} not found`);
+    }
+    if (driver.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Driver belongs to a different merchant",
+      );
+    }
+    const isSelf = actor.role === "driver" && actor.id === driver.userId;
+    if (!isSelf && actor.role !== "merchant_manager") {
+      throw new ForbiddenError(
+        "Only the driver themself or the merchant manager can read driver location",
+      );
+    }
+    return this.repo.getDriverLocation(driverId);
   }
 
   // ---- guards ----------------------------------------------------------
@@ -452,6 +822,11 @@ export class LogisticsService {
     }
   }
 
+  /**
+   * Records the status event and enqueues outbox notifications:
+   * the customer is notified of every change; the merchant is also
+   * notified of outcomes that need their attention.
+   */
   private async recordEvent(
     order: Order,
     from: OrderStatus | null,
@@ -459,6 +834,7 @@ export class LogisticsService {
     actorId: string,
     note: string | null,
     at: string,
+    extraCustomerPayload: Record<string, string | number> = {},
   ): Promise<void> {
     await this.repo.insertOrderEvent({
       id: this.idGen(),
@@ -469,6 +845,44 @@ export class LogisticsService {
       actorId,
       note,
       at,
+    });
+    await this.enqueueNotification(order, "customer", `order_${to}`, {
+      orderId: order.id,
+      status: to,
+      ...extraCustomerPayload,
+    }, at);
+    if (
+      to === "delivered" ||
+      to === "failed" ||
+      to === "returned" ||
+      to === "cancelled"
+    ) {
+      await this.enqueueNotification(order, "merchant", `order_${to}`, {
+        orderId: order.id,
+        status: to,
+      }, at);
+    }
+  }
+
+  private async enqueueNotification(
+    order: Order,
+    recipientType: Notification["recipientType"],
+    templateKey: string,
+    payload: Record<string, string | number>,
+    at: string,
+  ): Promise<void> {
+    await this.repo.insertNotification({
+      id: this.idGen(),
+      merchantId: order.merchantId,
+      orderId: order.id,
+      recipientType,
+      templateKey,
+      payload,
+      status: "pending",
+      attempts: 0,
+      lastError: null,
+      createdAt: at,
+      sentAt: null,
     });
   }
 }
@@ -486,4 +900,8 @@ function requireEmail(value: string): string {
     throw new ValidationError("email must contain @");
   }
   return email;
+}
+
+function hashConfirmationCode(code: string): string {
+  return createHash("sha256").update(code).digest("hex");
 }

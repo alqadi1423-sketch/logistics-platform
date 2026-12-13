@@ -53,6 +53,14 @@ export interface Order {
   codAmountMinor: number;
   status: OrderStatus;
   driverId: string | null;
+  /** Unguessable token for the public customer tracking page. */
+  trackingToken: string;
+  /**
+   * SHA-256 hash of the customer confirmation code. The plaintext code
+   * is only ever sent to the customer (via the notification outbox);
+   * it is never stored on the order.
+   */
+  confirmationCodeHash: string;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -67,5 +75,69 @@ export interface OrderStatusEvent {
   toStatus: OrderStatus;
   actorId: string;
   note: string | null;
+  at: string;
+}
+
+export type ProofType = "confirmation_code" | "photo";
+
+/** Proof that an order was handed to the customer. Append-only. */
+export interface ProofOfDelivery {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  driverId: string;
+  type: ProofType;
+  /** Storage reference of the delivery photo; null for code proof. */
+  photoRef: string | null;
+  at: string;
+}
+
+/**
+ * Cash collected by the driver at delivery. Amounts are integer minor
+ * units. A partial collection is explicit: `partial` is true and
+ * `outstandingMinor` tracks what the customer still owes.
+ */
+export interface CodCollection {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  driverId: string;
+  expectedMinor: number;
+  collectedMinor: number;
+  outstandingMinor: number;
+  partial: boolean;
+  at: string;
+}
+
+export type NotificationRecipient = "customer" | "merchant";
+export type NotificationStatus = "pending" | "sent" | "failed";
+
+/**
+ * Channel-agnostic notification outbox record. Every order status
+ * change enqueues records here; a dispatcher delivers them through an
+ * injected sender (SMS/WhatsApp/email adapters live outside domain).
+ * Payloads may contain sensitive values (e.g. the confirmation code);
+ * the dispatcher scrubs them after a successful send.
+ */
+export interface Notification {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  recipientType: NotificationRecipient;
+  templateKey: string;
+  payload: Record<string, string | number>;
+  status: NotificationStatus;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
+  sentAt: string | null;
+}
+
+/** Last known location of a driver, scoped to their merchant. */
+export interface DriverLocation {
+  driverId: string;
+  merchantId: string;
+  lat: number;
+  lng: number;
   at: string;
 }

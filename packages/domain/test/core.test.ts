@@ -8,6 +8,8 @@ async function setup() {
   const service = new LogisticsService(new InMemoryRepository(), {
     idGen: () => `id-${++seq}`,
     now: () => "2026-12-14T00:00:00.000Z",
+    trackingTokenGen: () => `token-${++seq}`,
+    confirmationCodeGen: () => "123456",
   });
   const admin = await service.bootstrapPlatformAdmin({
     name: "Admin",
@@ -77,7 +79,7 @@ test("happy path: create -> assign -> pickup -> in_transit -> delivered, with ev
   assert.equal(assigned.status, "assigned");
   assert.equal(assigned.driverId, driverA.id);
 
-  for (const to of ["picked_up", "in_transit", "delivered"] as const) {
+  for (const to of ["picked_up", "in_transit"] as const) {
     const updated = await service.advanceOrderStatus(
       driverA.userId,
       merchantA.id,
@@ -86,6 +88,14 @@ test("happy path: create -> assign -> pickup -> in_transit -> delivered, with ev
     );
     assert.equal(updated.status, to);
   }
+  // Delivery requires proof of delivery (phase 2):
+  const { order: delivered } = await service.deliverOrder(
+    driverA.userId,
+    merchantA.id,
+    order.id,
+    { proof: { type: "confirmation_code", code: "123456" } },
+  );
+  assert.equal(delivered.status, "delivered");
 
   const events = await service.listOrderEvents(
     managerA.id,
