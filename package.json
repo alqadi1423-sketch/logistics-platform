@@ -1,0 +1,13 @@
+{
+  "description": "Logistics and delivery platform for merchants and delivery companies",
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "logistics-platform",
+  "private": true,
+  "scripts": {
+    "test": "node --test \"packages/domain/test/*.test.ts\""
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
