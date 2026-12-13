@@ -9,7 +9,9 @@
     "seed:demo": "node apps/api/src/seed-demo.ts",
     "start": "node apps/api/src/server.ts",
     "test": "node --test \"packages/domain/test/*.test.ts\" \"apps/api/test/*.test.ts\"",
-    "backup": "node apps/api/src/backup.ts"
+    "backup": "node apps/api/src/backup.ts",
+    "backup:retention": "node scripts/backup.mjs",
+    "load:smoke": "node scripts/load-smoke.mjs"
   },
   "type": "module",
   "version": "0.1.0"

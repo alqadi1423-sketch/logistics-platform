@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -40,16 +41,16 @@ const MAX_ID_LENGTH = 128;
 const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 /**
- * Security headers on every response. The dashboard is one inline
- * script/style page, so script/style allow 'unsafe-inline' for this
- * interim UI; everything else is locked to same-origin, framing is
- * denied, and API responses are never cached. HSTS is added only
- * when the request is known to be HTTPS (see trustProxy).
+ * Security headers on every response. Dashboard JS/CSS are separate
+ * same-origin files (/app.js, /style.css, Phase C), so the CSP needs
+ * no inline allowances. Framing is denied and API responses are
+ * never cached (static assets override cache-control). HSTS is
+ * added only when the request is known to be HTTPS (see trustProxy).
  */
 const SECURITY_HEADERS: Record<string, string> = {
   "content-security-policy":
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; " +
-    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; " +
+    "default-src 'self'; script-src 'self'; " +
+    "style-src 'self'; img-src 'self' data:; " +
     "connect-src 'self'; font-src 'self'; object-src 'none'; " +
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
@@ -295,16 +296,40 @@ export function createApp(options: AppOptions = {}): any {
   );
   sessionCleanup.unref?.();
 
-  const indexHtmlPath = join(
+  const publicDir = join(
     dirname(fileURLToPath(import.meta.url)),
-    "../../web/public/index.html",
+    "../../web/public",
   );
-  let indexHtml: string | null = null;
-  try {
-    indexHtml = readFileSync(indexHtmlPath, "utf8");
-  } catch {
-    indexHtml = null;
+  function loadAsset(name: string): { body: string; etag: string } | null {
+    try {
+      const body = readFileSync(join(publicDir, name), "utf8");
+      const etag =
+        '"' + createHash("sha256").update(body).digest("hex").slice(0, 32) + '"';
+      return { body, etag };
+    } catch {
+      return null;
+    }
   }
+  const indexHtml = loadAsset("index.html")?.body ?? null;
+  const staticAssets: Record<
+    string,
+    { asset: { body: string; etag: string } | null; contentType: string }
+  > = {
+    "/app.js": {
+      asset: loadAsset("app.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/style.css": {
+      asset: loadAsset("style.css"),
+      contentType: "text/css; charset=utf-8",
+    },
+  };
+
+  // Graceful-shutdown state: /ready flips to 503 first so load
+  // balancers stop sending traffic, in-flight requests drain, then
+  // the database closes. See close() below.
+  let shuttingDown = false;
+  let inFlight = 0;
 
   async function userView(userId: string): Promise<any> {
     const user = await repo.getUser(userId);
@@ -385,7 +410,26 @@ export function createApp(options: AppOptions = {}): any {
       method: "GET",
       pattern: /^\/health$/,
       auth: false,
-      handler: async () => ({ body: { ok: true } }),
+      // Liveness: the process is up. Deliberately no DB access, so a
+      // database problem does not get the process killed/restarted.
+      handler: async () => ({ body: { ok: true, status: "ok" } }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/ready$/,
+      auth: false,
+      // Readiness: safe to receive traffic (DB answers, not draining).
+      handler: async () => {
+        if (shuttingDown) {
+          throw new HttpError(503, "NOT_READY", "Server is shutting down");
+        }
+        try {
+          db.prepare("SELECT 1").get();
+        } catch {
+          throw new HttpError(503, "NOT_READY", "Database unavailable");
+        }
+        return { body: { ok: true, status: "ready", db: "ok" } };
+      },
     },
     {
       method: "POST",
@@ -893,6 +937,10 @@ export function createApp(options: AppOptions = {}): any {
   ];
 
   const server = createServer(async (req: any, res: any) => {
+    inFlight += 1;
+    res.on("close", () => {
+      inFlight -= 1;
+    });
     const startedAt = Date.now();
     const requestId = crypto.randomUUID();
     res.setHeader("x-request-id", requestId);
@@ -935,9 +983,47 @@ export function createApp(options: AppOptions = {}): any {
         res.end(req.method === "HEAD" ? undefined : indexHtml);
         return;
       }
-      if (path === "/health" && req.method === "HEAD") {
-        res.writeHead(200, { "content-length": 0 });
+      if (
+        (path === "/health" || path === "/ready") &&
+        req.method === "HEAD"
+      ) {
+        let ready = path === "/health";
+        if (!ready && !shuttingDown) {
+          try {
+            db.prepare("SELECT 1").get();
+            ready = true;
+          } catch {
+            ready = false;
+          }
+        }
+        res.writeHead(ready ? 200 : 503, { "content-length": 0 });
         res.end();
+        return;
+      }
+      const staticAsset = staticAssets[path];
+      if (staticAsset && (req.method === "GET" || req.method === "HEAD")) {
+        if (staticAsset.asset === null) {
+          sendError(res, 404, "NOT_FOUND", "Asset not built");
+          return;
+        }
+        const { body, etag } = staticAsset.asset;
+        res.setHeader("etag", etag);
+        // Short cache + revalidation: deploys take effect within
+        // minutes, repeat visits are cheap, no stale-forever risk.
+        res.setHeader(
+          "cache-control",
+          "public, max-age=300, must-revalidate",
+        );
+        if (req.headers["if-none-match"] === etag) {
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "content-type": staticAsset.contentType,
+          "content-length": Buffer.byteLength(body),
+        });
+        res.end(req.method === "HEAD" ? undefined : body);
         return;
       }
 
@@ -1086,20 +1172,44 @@ export function createApp(options: AppOptions = {}): any {
   server.keepAliveTimeout = 5_000;
   server.maxRequestsPerSocket = 100;
 
-  /** Stops the HTTP server (if listening) and closes the database. */
+  /**
+   * Graceful shutdown: flip /ready to 503, stop accepting new
+   * connections, let in-flight requests finish (up to
+   * drainTimeoutMs, default 10s), force-close whatever remains,
+   * then close the database. Safe to call more than once.
+   */
   let closed = false;
-  async function close(): Promise<void> {
+  async function close(
+    options: { drainTimeoutMs?: number } = {},
+  ): Promise<void> {
     if (closed) return;
     closed = true;
+    shuttingDown = true;
     clearInterval(sessionCleanup);
     if (server.listening) {
+      const drained = new Promise<void>((resolve) =>
+        server.close(() => resolve()),
+      );
+      server.closeIdleConnections?.();
+      const deadline = Date.now() + (options.drainTimeoutMs ?? 10_000);
+      while (inFlight > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
       server.closeAllConnections?.();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await drained;
     }
     db.close();
   }
 
-  return { server, service, repo, auth, db, close };
+  return {
+    server,
+    service,
+    repo,
+    auth,
+    db,
+    close,
+    isShuttingDown: () => shuttingDown,
+  };
 }
 
 const isMain =
@@ -1115,11 +1225,33 @@ if (isMain) {
   }
   const port = config.port;
   const databasePath = config.databasePath;
-  const { server } = createApp({
+  const { server, close } = createApp({
     config,
     databasePath,
     logger: (line) => console.log(line),
   });
+  let signalCount = 0;
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.on(signal, () => {
+      signalCount += 1;
+      if (signalCount > 1) {
+        console.error(`${signal} again; exiting immediately.`);
+        process.exit(1);
+      }
+      console.log(`${signal} received; draining and shutting down...`);
+      close()
+        .then(() => {
+          console.log("Shutdown complete.");
+          process.exit(0);
+        })
+        .catch((error) => {
+          console.error(
+            `Shutdown failed: ${error instanceof Error ? error.message : error}`,
+          );
+          process.exit(1);
+        });
+    });
+  }
   server.listen(port, () => {
     console.log(`Logistics platform API listening on http://localhost:${port}`);
     console.log(`Database: ${databasePath}`);

@@ -1,0 +1,119 @@
+# Phase C deployment preparation — NOT deployed yet.
+# Owner decisions still needed: a server, a domain (set DOMAIN in
+# .env), and who pays for them. See docs/DEPLOYMENT.md.
+#
+#   cp .env.example .env   # set DOMAIN=your-domain.example
+#   docker compose up -d --build
+#
+# Caddy terminates TLS (automatic HTTPS for a real domain; internal
+# CA for localhost) and is the only public entry point. The app
+# port is never published directly.
+
+services:
+  app:
+    build: .
+    image: logistics-platform:latest
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATABASE_PATH: /data/logistics.db
+      # Caddy sets X-Forwarded-For/-Proto; rate limiting, Secure
+      # cookies, and HSTS depend on trusting it here.
+      TRUST_PROXY: "1"
+      ENABLE_HSTS: "1"
+      # AUTH_DEV_TOKENS must stay unset/0 in production (refused).
+    volumes:
+      - app-data:/data
+      - app-backups:/backups
+    expose:
+      - "3000"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Grace period for the app's own drain (default 10s) + DB close.
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      # Placeholder: replace with the real domain in .env.
+      # localhost = local trial with Caddy's internal CA.
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      app:
+        condition: service_healthy
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Daily online backup with retention pruning. Start explicitly:
+  #   docker compose --profile backup up -d backup
+  # Backups land in the app-backups volume; copy them OFF the server
+  # regularly (see docs/DEPLOYMENT.md) — a volume on the same host
+  # is not disaster recovery.
+  backup:
+    build: .
+    image: logistics-platform:latest
+    profiles: ["backup"]
+    restart: unless-stopped
+    environment:
+      DATABASE_PATH: /data/logistics.db
+      BACKUP_DIR: /backups
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+    volumes:
+      - app-data:/data
+      - app-backups:/backups
+    command: ["node", "scripts/backup.mjs", "--loop"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+volumes:
+  app-data:
+  app-backups:
+  caddy-data:
+  caddy-config:

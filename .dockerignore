@@ -1,0 +1,16 @@
+.git
+.github
+node_modules
+dist
+data
+backups
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+docs
+**/test

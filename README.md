@@ -34,8 +34,11 @@
   مع مصادقة بريد/كلمة مرور (scrypt) ومفاتيح وصول للتجربة والعملاء
   البرمجيين، وجلسات كوكي httpOnly مع CSRF للوحة وBearer للـ API.
   يُستبدل لاحقًا بـ NestJS.
-- `apps/web/public/index.html` — لوحة تحكم عربية RTL بصفحة واحدة
-  (HTML/JS خام) يخدمها الخادم نفسه على `/`.
+- `apps/web/public/` — لوحة تحكم عربية RTL (`index.html` + `app.js`
+  + `style.css` منفصلة، بلا سكربت/تنسيق داخلي) يخدمها الخادم على `/`.
+- `Dockerfile` و`docker-compose.yml` و`deploy/` — تجهيز نشر
+  المرحلة ج (Caddy وHTTPS تلقائي ونسخ احتياطي)؛ لم يُنشر بعد،
+  والدليل الكامل في [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## التشغيل والاختبار
 
@@ -118,8 +121,8 @@ DATABASE_PATH=./data/demo.db npm start
 
 ## الأمان والتصليب (المرحلة أ)
 
-- رؤوس أمان على كل رد: CSP مقيدة بنفس الأصل (مع `unsafe-inline`
-  مؤقتًا لأن اللوحة ملف واحد بسكربت داخلي)، `nosniff`، منع التأطير،
+- رؤوس أمان على كل رد: CSP مقيدة بنفس الأصل بلا أي `unsafe-inline`
+  (ملفات اللوحة منفصلة منذ المرحلة ج)، `nosniff`، منع التأطير،
   `Referrer-Policy: no-referrer`، و`Cache-Control: no-store` للـ API.
   HSTS تُضاف عند معرفة أن الطلب HTTPS خلف وكيل موثوق أو بـ
   `ENABLE_HSTS=1`.
@@ -137,9 +140,26 @@ DATABASE_PATH=./data/demo.db npm start
   إنشاء المشرف أو التسليم المزدوج. كل SQL بمعاملات مربوطة.
 - لوحة التحكم تهرب كل بيانات المستخدم قبل إدراجها في HTML.
 - مؤجل بوعي: مزود بريد فعلي لرموز الاستعادة والتأكيد وPostgreSQL
-  حي (المرحلة ج، انظر docs/DATABASE.md)، إزالة `unsafe-inline`
-  بفصل ملفات اللوحة (المرحلة ج)، وإنهاء TLS عند الوكيل/الخادم
-  (المرحلة ج).
+  حي ونشر فعلي على خادم ونطاق (قرارات/كلف صاحب المشروع،
+  انظر docs/DEPLOYMENT.md وdocs/DATABASE.md).
+
+## النشر (المرحلة ج — تجهيز، لم يُنشر بعد)
+
+```bash
+cp .env.example .env   # عيّن DOMAIN (localhost للتجربة المحلية)
+docker compose up -d --build
+docker compose --profile backup up -d backup
+```
+
+Caddy ينهي TLS بشهادات تلقائية لنطاق حقيقي وهو المدخل العام
+الوحيد؛ التطبيق بمستخدم غير جذري وحدود موارد، و`/health` للحياة
+و`/ready` للجاهزية (قاعدة البيانات + عدم الإيقاف)، وإيقاف رشيق
+عند SIGTERM يستكمل الطلبات الجارية. النسخ الاحتياطي اليومي مع
+حذف ما زاد عن `BACKUP_KEEP` عبر `scripts/backup.mjs`
+(`npm run backup:retention`)، وفحص حمل دخاني عبر
+`npm run load:smoke`. التحجيم وأول نشر والرجوع والاستعادة
+والمراقبة وضبط الكلفة وقرارات صاحب المشروع في
+[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## مبادئ
 

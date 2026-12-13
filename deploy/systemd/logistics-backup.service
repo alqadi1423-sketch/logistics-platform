@@ -1,0 +1,19 @@
+[Unit]
+Description=Logistics platform database backup (online, with retention)
+After=network.target
+
+[Service]
+Type=oneshot
+# Adjust paths/user to the server. If running under Docker Compose,
+# prefer the compose "backup" profile instead of this unit.
+WorkingDirectory=/opt/logistics-platform
+Environment=DATABASE_PATH=/var/lib/logistics/logistics.db
+Environment=BACKUP_DIR=/var/lib/logistics/backups
+Environment=BACKUP_KEEP=14
+ExecStart=/usr/bin/node scripts/backup.mjs
+User=logistics
+Group=logistics
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/logistics
+PrivateTmp=true

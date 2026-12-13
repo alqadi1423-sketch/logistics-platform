@@ -1,0 +1,29 @@
+# Automatic HTTPS for a real DOMAIN (Let's Encrypt). With
+# DOMAIN=localhost, Caddy uses its internal CA for local trials.
+# Owner decision: register the domain and point DNS A/AAAA here
+# before first deploy, or certificate issuance will fail/rate-limit.
+{$DOMAIN:localhost} {
+	encode gzip
+
+	# Readiness-aware upstream: Caddy stops routing to the app while
+	# /ready is not 200 (e.g. during graceful shutdown drain).
+	reverse_proxy app:3000 {
+		health_uri /ready
+		health_interval 10s
+		health_timeout 5s
+	}
+
+	# The app already sends its own security headers (CSP, HSTS...).
+	# Only add what belongs to the edge:
+	header {
+		-Server
+	}
+
+	log {
+		output stdout
+		format json
+		# Access logs can contain tracking tokens in /track/<token>
+		# paths. Keep retention short / scrub before shipping logs
+		# anywhere; the app's own request log redacts them.
+	}
+}

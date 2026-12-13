@@ -318,7 +318,7 @@ test("xss: payload is stored as data, dashboard escapes every interpolation", as
 
   const htmlPath = join(
     dirname(fileURLToPath(import.meta.url)),
-    "../../web/public/index.html",
+    "../../web/public/app.js",
   );
   const html = readFileSync(htmlPath, "utf8");
   // esc() covers the five HTML-significant characters...
