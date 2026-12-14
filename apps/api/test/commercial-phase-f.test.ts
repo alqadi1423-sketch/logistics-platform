@@ -358,7 +358,10 @@ test("admin page and dashboard signup section are served", async (t) => {
   const adminJs = await call(base, "GET", "/admin.js");
   assert.equal(adminJs.status, 200);
   const dash = await call(base, "GET", "/");
-  assert.ok(dash.text.includes("signupSection"));
-  assert.ok(dash.text.includes("billingSection"));
-  assert.ok(dash.text.includes("settingsSection"));
+  assert.ok(dash.text.includes("signupForm"));
+  // Billing/settings are client-rendered views in the rebuilt UI.
+  const appJs = await call(base, "GET", "/app.js");
+  assert.equal(appJs.status, 200);
+  assert.ok(appJs.text.includes("renderBilling"));
+  assert.ok(appJs.text.includes("renderSettings"));
 });

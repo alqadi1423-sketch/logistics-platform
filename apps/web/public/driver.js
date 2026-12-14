@@ -1,68 +1,46 @@
 "use strict";
 /**
- * Driver field view (Phase D): today's assigned orders, one-tap
- * status, call/navigation, delivery by confirmation code or camera
- * photo, COD recording, failed-with-reason, opt-in location
- * sharing, and an offline action queue.
- *
- * Offline model: every mutation carries a client-generated
- * Idempotency-Key. If the network is down the action is queued in
- * localStorage and replayed in order when connectivity returns;
- * the server deduplicates by key, so a replay never double-delivers
- * or double-counts COD. A replay the server rejects (e.g. the order
- * was reassigned meanwhile) is reported as a conflict, not retried
- * forever. The last fetched task list is cached for offline viewing
- * and cleared on logout.
+ * Driver field view — thumb-first, one primary action per state.
+ * Offline model unchanged: every mutation carries a client
+ * Idempotency-Key; offline actions queue in localStorage and replay
+ * in order; server deduplication means no double delivery and no
+ * double COD. Server rejections surface as conflicts, never vanish.
+ * Last task list is cached for offline viewing, cleared on logout.
+ * Design: docs/UX.md.
  */
-const $ = (id) => document.getElementById(id);
-const STATUS_AR = { new: "جديد", assigned: "مُسند إليك", picked_up: "استلمته", in_transit: "في الطريق", delivered: "تم التسليم", failed: "تعذر التسليم", returned: "مرتجع", cancelled: "ملغي" };
+const { $, esc, icon, money, num, ago, initials, chip, api, toast,
+  emptyState, skeletonRows, busy, fieldError, clearFieldErrors } = window.UI;
+const STATUS_AR = window.UI.STATUS_AR;
 const QUEUE_KEY = "driverQueue.v1";
 const CONFLICTS_KEY = "driverConflicts.v1";
 const CACHE_KEY = "driverTodayCache.v1";
+const ACTIVE = ["assigned", "picked_up", "in_transit", "failed"];
+const FAIL_REASONS = ["العميل لا يرد", "العنوان غير واضح", "رفض العميل الاستلام",
+  "طلب العميل التأجيل", "تعذّر الوصول للعنوان"];
+const RETURN_REASONS = ["رفض العميل الاستلام", "طلب ملغي من العميل",
+  "العنوان خاطئ", "تلف أو نقص في الطلب"];
 
 let me = null;
-let today = null; // {driver, location, orders}
-let locationTimer = null;
+let today = null; // {driver, location, cod, orders}
 let watchId = null;
+let fromCache = false;
 
-function esc(s) { return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
-function money(minor) { return (minor / 100).toFixed(2) + " ر.س"; }
-function csrfToken() {
-  const m = document.cookie.match(/(?:^|; )csrf=([^;]*)/);
-  return m ? decodeURIComponent(m[1]) : "";
-}
-function showMsg(text, ok) {
-  const m = $("msg");
-  m.textContent = text;
-  m.className = "msg " + (ok ? "ok" : "err");
-  m.scrollIntoView({ behavior: "smooth", block: "nearest" });
-}
+document.querySelectorAll("[data-icon]").forEach((el) => {
+  el.innerHTML = icon(el.getAttribute("data-icon"));
+});
+$("refreshBtn").innerHTML = icon("refresh");
+$("logoutBtn").innerHTML = icon("logout");
+document.querySelector('[data-kpi-label="tasks"]').innerHTML =
+  icon("box") + "مهام متبقية اليوم";
+document.querySelector('[data-kpi-label="cash"]').innerHTML =
+  icon("cash") + "نقد بيدي الآن";
+
 function newIdempotencyKey() {
-  return crypto.randomUUID ? crypto.randomUUID() : "k-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+  return crypto.randomUUID ? crypto.randomUUID()
+    : "k-" + Date.now() + "-" + Math.random().toString(36).slice(2);
 }
 
-async function api(method, path, body, idempotencyKey) {
-  const res = await fetch(path, {
-    method,
-    credentials: "same-origin",
-    headers: {
-      "content-type": "application/json",
-      ...(method !== "GET" ? { "x-csrf-token": csrfToken() } : {}),
-      ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const error = new Error((data.error && data.error.message) || ("خطأ " + res.status));
-    error.status = res.status;
-    throw error;
-  }
-  return data;
-}
-
-// ---- offline queue -----------------------------------------------------
-
+/* ================= offline queue ================= */
 function loadJson(key, fallback) {
   try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
   catch { return fallback; }
@@ -77,70 +55,77 @@ const saveQueue = (q) => saveJson(QUEUE_KEY, q);
 function renderQueueState() {
   const queue = loadQueue();
   const conflicts = loadJson(CONFLICTS_KEY, []);
-  $("queueBanner").classList.toggle("hidden", queue.length === 0);
-  if (queue.length) {
-    $("queueBanner").textContent =
-      "عندك " + queue.length + " إجراء معلق بانتظار الاتصال: " +
-      queue.map((a) => a.label).join("، ") + ". ستتم مزامنتها تلقائيًا.";
-  }
-  $("syncBtn").classList.toggle("hidden", queue.length === 0);
-  $("conflictBanner").classList.toggle("hidden", conflicts.length === 0);
-  if (conflicts.length) {
-    $("conflictBanner").textContent =
-      "إجراءات لم تُقبل عند المزامنة (تواصل مع مديرك):\n" +
-      conflicts.map((c) => "• " + c.label + " — " + c.error).join("\n");
-  }
+  $("queueBanner").innerHTML = queue.length
+    ? '<div class="banner warn">' + icon("sync") +
+      "<div><b>" + num(queue.length) + " إجراء بانتظار المزامنة.</b> " +
+      esc(queue.map((a) => a.label).join("، ")) +
+      ". ستُرسل تلقائيًا عند عودة الاتصال.</div>" +
+      '<span class="spacer"></span>' +
+      '<button class="btn secondary sm" id="syncBtn">مزامنة الآن</button></div>'
+    : "";
+  const syncBtn = $("syncBtn");
+  if (syncBtn) syncBtn.onclick = () => syncQueue();
+  $("conflictBanner").innerHTML = conflicts.length
+    ? '<div class="banner err">' + icon("alert") +
+      "<div><b>إجراءات لم تُقبل عند المزامنة — تواصل مع مديرك:</b><br>" +
+      conflicts.map((c) => "• " + esc(c.label) + " — " + esc(c.error)).join("<br>") +
+      '</div><span class="spacer"></span>' +
+      '<button class="btn ghost sm" id="clearConflicts">فهمت</button></div>'
+    : "";
+  const clearBtn = $("clearConflicts");
+  if (clearBtn) clearBtn.onclick = () => {
+    localStorage.removeItem(CONFLICTS_KEY);
+    renderQueueState();
+  };
+  $("offlineBanner").innerHTML = fromCache
+    ? '<div class="banner warn">' + icon("wifiOff") +
+      "<div><b>أنت دون اتصال.</b> هذه آخر مهام محفوظة على جهازك؛ " +
+      "إجراءاتك تُحفظ وتُزامن لاحقًا.</div></div>"
+    : "";
 }
 
 /**
  * Sends a driver mutation now, or queues it when offline.
- * Returns "sent" | "queued". Server rejections (4xx) throw so the
- * driver sees the conflict immediately instead of queueing it.
+ * Returns "sent" | "queued". Definitive server rejections throw so
+ * the driver sees the conflict immediately instead of queueing it.
  */
 async function sendAction(label, path, body) {
-  const action = {
-    idempotencyKey: newIdempotencyKey(),
-    path,
-    body,
-    label,
-    queuedAt: new Date().toISOString(),
-  };
+  const action = { idempotencyKey: newIdempotencyKey(), path, body, label,
+    queuedAt: new Date().toISOString() };
   try {
-    await api("POST", path, body, action.idempotencyKey);
+    await api("POST", path, body, { "idempotency-key": action.idempotencyKey });
     return "sent";
   } catch (error) {
     if (error.status !== undefined && error.status < 500) throw error;
-    // Network failure or server error: queue for replay. The same
-    // idempotency key makes the replay safe even if the original
-    // request actually reached the server.
     const queue = loadQueue();
     queue.push(action);
     if (!saveQueue(queue)) {
-      throw new Error("تعذر حفظ الإجراء دون اتصال (مساحة التخزين ممتلئة، غالبًا بسبب صورة). ابقَ متصلًا وحاول مجددًا.");
+      throw new Error("تعذر حفظ الإجراء دون اتصال (مساحة الجهاز ممتلئة، " +
+        "غالبًا بسبب صورة). ابقَ متصلًا وحاول مجددًا.");
     }
     renderQueueState();
     return "queued";
   }
 }
-
 let syncing = false;
 async function syncQueue() {
-  if (syncing) return;
+  if (syncing || !me) return;
   syncing = true;
   try {
     let queue = loadQueue();
     while (queue.length) {
       const action = queue[0];
       try {
-        await api("POST", action.path, action.body, action.idempotencyKey);
+        await api("POST", action.path, action.body,
+          { "idempotency-key": action.idempotencyKey });
       } catch (error) {
         if (error.status !== undefined && error.status < 500) {
-          // Definitive rejection: report as conflict, do not retry.
           const conflicts = loadJson(CONFLICTS_KEY, []);
-          conflicts.push({ label: action.label, error: error.message, at: new Date().toISOString() });
+          conflicts.push({ label: action.label, error: error.message,
+            at: new Date().toISOString() });
           saveJson(CONFLICTS_KEY, conflicts.slice(-20));
         } else {
-          break; // Still offline / server error: keep the queue.
+          break; // still offline / server error: keep the queue
         }
       }
       queue = queue.slice(1);
@@ -154,96 +139,189 @@ async function syncQueue() {
 }
 window.addEventListener("online", () => { syncQueue(); });
 
-// ---- rendering ----------------------------------------------------------
+/* ================= sheets ================= */
+function closeSheet() { $("sheetRoot").innerHTML = ""; }
+function openSheet(html) {
+  closeSheet();
+  $("sheetRoot").innerHTML =
+    '<div class="sheet-wrap"><div class="sheet-backdrop" id="sheetBackdrop"></div>' +
+    '<div class="sheet" role="dialog" aria-modal="true">' +
+    '<div class="grab"></div>' + html + "</div></div>";
+  $("sheetBackdrop").onclick = closeSheet;
+  const onKey = (e) => {
+    if (e.key === "Escape") {
+      closeSheet();
+      document.removeEventListener("keydown", onKey);
+    }
+  };
+  document.addEventListener("keydown", onKey);
+  const first = document.querySelector(
+    ".sheet input:not([type=file]):not([type=hidden]), .sheet button.btn");
+  if (first) first.focus();
+  return document.querySelector(".sheet");
+}
+function reasonSheet({ title, sub, reasons, confirmText, danger }) {
+  return new Promise((resolve) => {
+    let selected = "";
+    const sheet = openSheet(
+      "<h2>" + esc(title) + "</h2>" +
+      '<p class="muted u28">' + esc(sub) + "</p>" +
+      '<div class="reason-grid">' +
+      reasons.map((r) => '<button type="button" data-reason="' + esc(r) +
+        '">' + esc(r) + "</button>").join("") +
+      "</div>" +
+      '<div class="field"><label for="reasonNote">سبب آخر أو ملاحظة</label>' +
+      '<input id="reasonNote" maxlength="300" placeholder="اكتب هنا إن لم يناسبك أي سبب أعلاه"></div>' +
+      '<div class="u29">' +
+      '<button class="btn lg block' + (danger ? " danger" : "") +
+      '" id="reasonConfirm" disabled>' + esc(confirmText) + "</button>" +
+      '<button class="btn ghost block" id="reasonCancel">تراجع</button></div>');
+    const confirmBtn = sheet.querySelector("#reasonConfirm");
+    const note = sheet.querySelector("#reasonNote");
+    const update = () => {
+      confirmBtn.disabled = !(selected || note.value.trim());
+    };
+    sheet.querySelectorAll("[data-reason]").forEach((b) => {
+      b.onclick = () => {
+        selected = b.getAttribute("data-reason");
+        sheet.querySelectorAll("[data-reason]").forEach((x) =>
+          x.classList.toggle("selected", x === b));
+        update();
+      };
+    });
+    note.oninput = update;
+    sheet.querySelector("#reasonCancel").onclick = () => {
+      closeSheet(); resolve(null);
+    };
+    confirmBtn.onclick = () => {
+      const reason = note.value.trim() || selected;
+      closeSheet(); resolve(reason);
+    };
+  });
+}
 
+/* ================= task cards ================= */
 function distanceText(order) {
   if (order.distanceMeters == null) return "";
   const km = order.distanceMeters / 1000;
-  return " · المسافة تقريبًا " + (km < 1 ? order.distanceMeters + " م" : km.toFixed(1) + " كم");
+  return " · على بعد " +
+    (km < 1 ? num(order.distanceMeters) + " م" : num(Math.round(km * 10) / 10) + " كم");
 }
-
-function orderCard(order) {
-  const base = "/merchants/" + encodeURIComponent(today.driver.merchantId) +
-    "/orders/" + encodeURIComponent(order.id);
-  const items = order.items.map((i) => esc(i.description) + " ×" + i.quantity).join("، ");
+function taskCard(order, isNext) {
+  const items = order.items.map((i) =>
+    esc(i.description) + " ×" + num(i.quantity)).join("، ");
+  const callBtn = '<a class="btn secondary" href="tel:' +
+    esc(order.customerPhone) + '">' + icon("phone") + "اتصال</a>";
+  const navBtn = '<a class="btn secondary" target="_blank" rel="noopener" href="' +
+    esc(order.navigationUrl) + '">' + icon("nav") + "ملاحة</a>";
+  const pickupNavBtn = '<a class="btn secondary" target="_blank" rel="noopener" href="' +
+    esc(order.pickupNavigationUrl) + '">' + icon("nav") + "ملاحة للاستلام</a>";
   let actions = "";
-  const callBtn = '<a class="big-btn" href="tel:' + esc(order.customerPhone) + '">اتصال بالعميل</a>';
-  const navBtn = '<a class="big-btn" target="_blank" rel="noopener" href="' + esc(order.navigationUrl) + '">ملاحة للعنوان</a>';
   if (order.status === "assigned") {
-    actions =
-      '<div class="btn-row">' + callBtn +
-      '<a class="big-btn" target="_blank" rel="noopener" href="' + esc(order.pickupNavigationUrl) + '">ملاحة للاستلام</a></div>' +
-      '<button class="big-btn" data-act="picked_up" data-id="' + esc(order.id) + '">استلمت الطلب</button>';
+    actions = '<div class="pair">' + callBtn + pickupNavBtn + "</div>" +
+      '<button class="btn primary-action" data-act="picked_up" data-id="' +
+      esc(order.id) + '">استلمت الطلب من المتجر</button>';
   } else if (order.status === "picked_up") {
-    actions = '<div class="btn-row">' + callBtn + navBtn + "</div>" +
-      '<button class="big-btn" data-act="in_transit" data-id="' + esc(order.id) + '">بدأت التوصيل</button>';
-  } else if (order.status === "failed") {
-    actions = '<div class="btn-row">' + callBtn + navBtn + "</div>" +
-      '<button class="big-btn" data-act="in_transit" data-id="' + esc(order.id) + '">محاولة تسليم أخرى</button>' +
-      '<button class="big-btn danger" data-act="return" data-id="' + esc(order.id) + '">إرجاع للمتجر</button>';
+    actions = '<div class="pair">' + callBtn + navBtn + "</div>" +
+      '<button class="btn primary-action" data-act="in_transit" data-id="' +
+      esc(order.id) + '">بدأت التوصيل للعميل</button>';
   } else if (order.status === "in_transit") {
-    actions =
-      '<div class="btn-row">' + callBtn + navBtn + "</div>" +
-      '<label>رمز تأكيد العميل</label>' +
-      '<input class="code-input" inputmode="numeric" dir="ltr" maxlength="32" id="code-' + esc(order.id) + '" placeholder="------">' +
-      '<label>أو صورة إثبات التسليم</label>' +
-      '<input type="file" accept="image/*" capture="environment" id="photo-' + esc(order.id) + '">' +
-      (order.codAmountMinor > 0
-        ? '<label>المبلغ المحصّل فعليًا (ريال)</label>' +
-          '<input type="number" min="0" step="0.01" id="cod-' + esc(order.id) + '" value="' + (order.codAmountMinor / 100) + '">'
-        : "") +
-      '<button class="big-btn" data-act="deliver" data-id="' + esc(order.id) + '">تأكيد التسليم</button>' +
-      '<button class="big-btn secondary" data-act="failed" data-id="' + esc(order.id) + '">تعذر التسليم</button>' +
-      '<button class="big-btn danger" data-act="return" data-id="' + esc(order.id) + '">إرجاع للمتجر</button>';
+    actions = '<div class="pair">' + callBtn + navBtn + "</div>" +
+      '<button class="btn primary-action" data-act="deliver" data-id="' +
+      esc(order.id) + '">' + icon("check") + "تأكيد التسليم</button>" +
+      '<div class="pair">' +
+      '<button class="btn secondary" data-act="failed" data-id="' +
+      esc(order.id) + '">تعذّر التسليم</button>' +
+      '<button class="btn danger-ghost" data-act="return" data-id="' +
+      esc(order.id) + '">إرجاع للمتجر</button></div>';
+  } else if (order.status === "failed") {
+    actions = '<div class="pair">' + callBtn + navBtn + "</div>" +
+      '<button class="btn primary-action" data-act="in_transit" data-id="' +
+      esc(order.id) + '">محاولة تسليم أخرى</button>' +
+      '<button class="btn danger-ghost" data-act="return" data-id="' +
+      esc(order.id) + '">إرجاع للمتجر</button>';
   }
-  return '<section class="order-card">' +
-    "<h3>" + esc(order.customerName) + ' <span class="badge">' + esc(STATUS_AR[order.status] || order.status) + "</span></h3>" +
-    '<div class="addr">' + esc(order.dropoffAddress) + esc(distanceText(order)) + "</div>" +
-    '<div class="meta">' + items + "</div>" +
+  return '<article class="task-card' + (isNext ? " next" : "") + '">' +
+    '<div class="task-head"><div>' +
+    '<h3 class="u15">' + esc(order.customerName) + "</h3>" +
+    '<div class="task-meta ltr">' + esc(order.customerPhone) + "</div></div>" +
+    '<span class="u30"></span>' + chip(order.status) + "</div>" +
+    '<div class="task-addr">' + esc(order.dropoffAddress) +
+    '<span class="muted u31">' +
+    esc(distanceText(order)) + "</span></div>" +
+    '<div class="task-meta">' + items +
+    (order.externalRef
+      ? ' · مرجع المتجر <span class="ltr">' + esc(order.externalRef) + "</span>"
+      : "") + "</div>" +
     (order.codAmountMinor > 0
-      ? '<div>التحصيل عند الاستلام: <span class="cod-amount">' + money(order.codAmountMinor) + "</span></div>"
-      : '<div class="meta">مدفوع مسبقًا — لا تحصيل</div>') +
-    actions + "</section>";
+      ? '<div class="task-cod"><span>حصّل من العميل</span>' +
+        '<span class="amount">' + money(order.codAmountMinor) + "</span></div>"
+      : '<div class="task-meta u19">مدفوع مسبقًا — لا تحصيل عند التسليم.</div>') +
+    (actions ? '<div class="task-actions">' + actions + "</div>" : "") +
+    "</article>";
 }
-
-function renderToday(fromCache) {
+function renderToday() {
   const loggedIn = !!me;
-  $("loginSection").classList.toggle("hidden", loggedIn);
-  $("shiftSection").classList.toggle("hidden", !loggedIn);
-  $("logoutBtn").classList.toggle("hidden", !loggedIn);
-  $("who").classList.toggle("hidden", !loggedIn);
-  if (loggedIn) $("who").textContent = me.name;
-  if (!today) { $("ordersList").innerHTML = ""; return; }
+  $("loginView").classList.toggle("hidden", loggedIn);
+  $("shiftView").classList.toggle("hidden", !loggedIn);
+  if (!loggedIn) return;
+  $("driverName").textContent = me.name;
+  $("driverAvatar").textContent = initials(me.name);
+  if (!today) {
+    $("ordersList").innerHTML = skeletonRows(4);
+    return;
+  }
+  const active = today.orders.filter((o) => ACTIVE.includes(o.status));
+  const done = today.orders.filter((o) => !ACTIVE.includes(o.status));
+  $("driverSub").textContent =
+    (me.merchantName ? me.merchantName + " · " : "") +
+    (active.length
+      ? num(active.length) + " مهمة متبقية"
+      : "أنجزت مهام اليوم") +
+    (done.length ? " · " + num(done.length) + " انتهت" : "");
+  $("kpiTasks").textContent = num(active.length);
+  $("kpiCash").textContent = today.cod
+    ? money(today.cod.outstandingMinor) : "—";
   $("sharingToggle").checked = today.driver.locationSharing === true;
-  $("ordersEmpty").classList.toggle("hidden", today.orders.length > 0);
-  $("ordersList").innerHTML =
-    (fromCache ? '<p class="queue-banner">أنت دون اتصال — هذه آخر مهام محفوظة على جهازك.</p>' : "") +
-    today.orders.map(orderCard).join("");
+  $("ordersList").innerHTML = active.length
+    ? active.map((o, i) => taskCard(o, i === 0)).join("")
+    : '<div class="card">' + emptyState({
+        icon: "check", title: "لا مهام متبقية",
+        body: done.length
+          ? "أنجزت كل مهامك المسندة اليوم. أحسنت."
+          : "لم تُسند إليك مهام بعد. ستظهر هنا فور إسنادها.",
+      }) + "</div>";
+  $("doneSection").innerHTML = done.length
+    ? '<h3 class="u32">انتهت اليوم (' +
+      num(done.length) + ')</h3><div class="done-list">' +
+      done.map((o) => taskCard(o, false)).join("") + "</div>"
+    : "";
   document.querySelectorAll("[data-act]").forEach((btn) => {
-    btn.onclick = () => orderAction(btn.getAttribute("data-act"), btn.getAttribute("data-id"));
+    btn.onclick = () =>
+      orderAction(btn.getAttribute("data-act"), btn.getAttribute("data-id"), btn);
   });
   renderQueueState();
 }
-
 async function refreshToday(showErrors = true) {
   try {
     today = await api("GET", "/driver/today");
+    fromCache = false;
     saveJson(CACHE_KEY, today);
-    renderToday(false);
+    renderToday();
     updateLocationSharing();
   } catch (error) {
     const cached = loadJson(CACHE_KEY, null);
     if (cached && error.status === undefined) {
       today = cached;
-      renderToday(true);
+      fromCache = true;
+      renderToday();
     } else if (showErrors) {
-      showMsg(error.message, false);
+      toast(error.message, false);
     }
   }
 }
 
-// Downscale the camera photo before upload/queueing: max 1280px,
-// JPEG. Keeps uploads small and offline queue within storage quota.
+/* ================= delivery sheet ================= */
 function photoToBase64(file) {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -256,66 +334,149 @@ function photoToBase64(file) {
       canvas.height = Math.round(img.height * scale);
       canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL("image/jpeg", 0.8);
-      resolve({ photoBase64: dataUrl.split(",")[1], photoContentType: "image/jpeg" });
+      resolve({ photoBase64: dataUrl.split(",")[1],
+        photoContentType: "image/jpeg" });
     };
-    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("تعذر قراءة الصورة")); };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("تعذّر قراءة الصورة. التقطها من جديد."));
+    };
     img.src = url;
   });
 }
+function deliverSheet(order) {
+  return new Promise((resolve) => {
+    const sheet = openSheet(
+      "<h2>تسليم طلب " + esc(order.customerName) + "</h2>" +
+      '<p class="muted u28">' + esc(order.dropoffAddress) + "</p>" +
+      '<div class="field u24">' +
+      '<label for="deliverCode">رمز تأكيد العميل</label>' +
+      '<input class="code-input" id="deliverCode" inputmode="numeric" dir="ltr" ' +
+      'maxlength="32" placeholder="------" autocomplete="one-time-code">' +
+      '<div class="hint">اطلبه من العميل عند الباب. أو صوّر إثبات التسليم بدلًا منه.</div></div>' +
+      '<label class="photo-drop" id="photoDrop">' + icon("camera") +
+      '<div class="u33" id="photoLabel">التقاط صورة إثبات</div>' +
+      '<div class="muted">باب العميل أو الطلب بيد المستلم</div>' +
+      '<input type="file" id="deliverPhoto" accept="image/*" capture="environment"></label>' +
+      (order.codAmountMinor > 0
+        ? '<div class="field u24">' +
+          '<label for="deliverCod">المبلغ المحصّل فعليًا (ريال)</label>' +
+          '<input id="deliverCod" type="number" min="0" step="0.01" value="' +
+          (order.codAmountMinor / 100) + '">' +
+          '<div class="hint">المطلوب تحصيله ' + money(order.codAmountMinor) +
+          ". إن دفع العميل أقل، عدّل المبلغ وسيُسجل الباقي مستحقًا.</div></div>" +
+          '<div id="partialWarn"></div>'
+        : "") +
+      '<div class="u34">' +
+      '<button class="btn lg block" id="deliverConfirm">' + icon("check") +
+      "تأكيد التسليم</button>" +
+      '<button class="btn ghost block" id="deliverCancel">تراجع</button></div>');
+    const photoInput = sheet.querySelector("#deliverPhoto");
+    photoInput.onchange = () => {
+      const has = photoInput.files.length > 0;
+      sheet.querySelector("#photoDrop").classList.toggle("has-photo", has);
+      sheet.querySelector("#photoLabel").textContent = has
+        ? "أُلتقطت الصورة — اضغط لاستبدالها" : "التقاط صورة إثبات";
+    };
+    const codInput = sheet.querySelector("#deliverCod");
+    const warnPartial = () => {
+      if (!codInput) return;
+      const collected = Math.round(parseFloat(codInput.value || "0") * 100);
+      sheet.querySelector("#partialWarn").innerHTML =
+        collected < order.codAmountMinor
+          ? '<div class="banner warn u35">' + icon("alert") +
+            "<div>تحصيل جزئي: سيبقى على العميل <b>" +
+            money(order.codAmountMinor - collected) +
+            "</b> مستحقًا مسجلًا. تأكد قبل المتابعة.</div></div>"
+          : "";
+    };
+    if (codInput) codInput.oninput = warnPartial;
+    sheet.querySelector("#deliverCancel").onclick = () => {
+      closeSheet(); resolve(null);
+    };
+    sheet.querySelector("#deliverConfirm").onclick = async (e) => {
+      const code = sheet.querySelector("#deliverCode").value.trim();
+      const photoFile = photoInput.files[0];
+      if (!code && !photoFile) {
+        toast("أدخل رمز تأكيد العميل أو التقط صورة إثبات.", false);
+        sheet.querySelector("#deliverCode").focus();
+        return;
+      }
+      await busy(e.currentTarget, async () => {
+        try {
+          const proof = code
+            ? { type: "confirmation_code", code }
+            : { type: "photo", ...(await photoToBase64(photoFile)) };
+          const body = { proof };
+          if (order.codAmountMinor > 0) {
+            const collected = Math.round(
+              parseFloat(codInput.value || "0") * 100);
+            body.collectedMinor = collected;
+            if (collected < order.codAmountMinor) body.allowPartial = true;
+          }
+          closeSheet();
+          resolve(body);
+        } catch (err) { toast(err.message, false); }
+      });
+    };
+  });
+}
 
-async function orderAction(act, orderId) {
+async function orderAction(act, orderId, btn) {
   const order = today.orders.find((o) => o.id === orderId);
+  if (!order) return;
   const base = "/merchants/" + encodeURIComponent(today.driver.merchantId) +
     "/orders/" + encodeURIComponent(orderId);
-  const label = (STATUS_AR[act] || act) + " — " + (order ? order.customerName : orderId.slice(0, 8));
   try {
     let result;
     if (act === "deliver") {
-      const code = ($("code-" + orderId).value || "").trim();
-      const photoFile = $("photo-" + orderId).files[0];
-      let proof;
-      if (code) proof = { type: "confirmation_code", code };
-      else if (photoFile) proof = { type: "photo", ...(await photoToBase64(photoFile)) };
-      else { showMsg("أدخل رمز تأكيد العميل أو التقط صورة إثبات.", false); return; }
-      const body = { proof };
-      if (order.codAmountMinor > 0) {
-        const collected = Math.round(parseFloat($("cod-" + orderId).value || "0") * 100);
-        body.collectedMinor = collected;
-        if (collected < order.codAmountMinor) {
-          if (!confirm("المحصّل أقل من مبلغ التحصيل. سيُسجل الباقي مستحقًا. متابعة؟")) return;
-          body.allowPartial = true;
-        }
-      }
-      result = await sendAction("تسليم — " + order.customerName, base + "/deliver", body);
+      const body = await deliverSheet(order);
+      if (!body) return;
+      result = await sendAction("تسليم — " + order.customerName,
+        base + "/deliver", body);
     } else if (act === "failed") {
-      const reason = prompt("سبب تعذر التسليم:");
+      const reason = await reasonSheet({
+        title: "تعذّر تسليم طلب " + order.customerName,
+        sub: "اختر السبب؛ سيصل مديرك فورًا ليقرر الخطوة التالية.",
+        reasons: FAIL_REASONS,
+        confirmText: "تسجيل التعذّر",
+      });
       if (!reason) return;
-      result = await sendAction("تعذر تسليم — " + order.customerName, base + "/status", { to: "failed", note: reason });
+      result = await sendAction("تعذّر تسليم — " + order.customerName,
+        base + "/status", { to: "failed", note: reason });
     } else if (act === "return") {
-      const reason = prompt("سبب الإرجاع للمتجر:");
+      const reason = await reasonSheet({
+        title: "إرجاع طلب " + order.customerName + " للمتجر",
+        sub: "أعد الطلب فعليًا للمتجر؛ سيؤكد المدير استلامه هناك.",
+        reasons: RETURN_REASONS,
+        confirmText: "تسجيل المرتجع",
+        danger: true,
+      });
       if (!reason) return;
-      result = await sendAction("إرجاع — " + order.customerName, base + "/return", { reason });
+      result = await sendAction("إرجاع — " + order.customerName,
+        base + "/return", { reason });
     } else {
-      result = await sendAction(label, base + "/status", { to: act });
+      const labels = { picked_up: "استلام", in_transit: "بدء توصيل" };
+      result = await busy(btn, () => sendAction(
+        (labels[act] || act) + " — " + order.customerName,
+        base + "/status", { to: act }));
     }
-    showMsg(result === "queued"
+    toast(result === "queued"
       ? "حُفظ الإجراء وسيُزامن عند عودة الاتصال."
-      : "تم تحديث الطلب.", true);
+      : "تم تحديث الطلب.");
     await refreshToday(false);
   } catch (error) {
-    showMsg(error.message, false);
+    toast(error.message, false);
   }
 }
 
-// ---- location sharing (opt-in) -------------------------------------------
-
+/* ================= location sharing (opt-in) ================= */
 function stopLocationWatch() {
-  if (watchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(watchId);
+  if (watchId !== null && navigator.geolocation) {
+    navigator.geolocation.clearWatch(watchId);
+  }
   watchId = null;
-  if (locationTimer) clearInterval(locationTimer);
-  locationTimer = null;
 }
-
 function updateLocationSharing() {
   const enabled = today && today.driver.locationSharing === true;
   if (!enabled) {
@@ -327,74 +488,91 @@ function updateLocationSharing() {
     $("locationState").textContent = "جهازك لا يدعم تحديد الموقع من المتصفح.";
     return;
   }
-  $("locationState").textContent = "مشاركة الموقع مفعّلة أثناء فتح هذه الصفحة.";
+  $("locationState").textContent =
+    "المشاركة مفعّلة أثناء فتح هذه الصفحة. آخر موقع فقط يُحفظ، لا سجل تنقّل.";
   let lastSent = 0;
   const send = (pos) => {
     const now = Date.now();
-    if (now - lastSent < 25000) return; // at most every ~30s
+    if (now - lastSent < 25000) return;
     lastSent = now;
     api("POST", "/driver/location", {
-      lat: pos.coords.latitude,
-      lng: pos.coords.longitude,
-    }).catch(() => { /* dropped while offline; next fix retries */ });
+      lat: pos.coords.latitude, lng: pos.coords.longitude,
+    }).catch(() => { /* dropped offline; next fix retries */ });
   };
   stopLocationWatch();
   watchId = navigator.geolocation.watchPosition(send, (error) => {
-    $("locationState").textContent = "تعذر الحصول على الموقع: " + error.message;
+    $("locationState").textContent = "تعذّر الحصول على الموقع: " + error.message;
   }, { enableHighAccuracy: false, maximumAge: 30000, timeout: 20000 });
 }
-
 $("sharingToggle").onchange = async (event) => {
   const enabled = event.target.checked;
   try {
     const data = await api("POST", "/driver/location-sharing", { enabled });
     if (today) today.driver.locationSharing = data.locationSharing;
-    showMsg(enabled ? "فُعّلت مشاركة الموقع." : "أُوقفت مشاركة الموقع.", true);
+    toast(enabled ? "فُعّلت مشاركة الموقع." : "أُوقفت مشاركة الموقع.");
     updateLocationSharing();
   } catch (error) {
     event.target.checked = !enabled;
-    showMsg(error.message, false);
+    toast(error.message, false);
   }
 };
 
-// ---- auth -----------------------------------------------------------------
-
+/* ================= auth ================= */
 async function refreshMe() {
   try { me = (await api("GET", "/me")).user; }
   catch { me = null; }
   if (me && me.role !== "driver") {
-    showMsg("هذا الحساب ليس مندوبًا. استخدم لوحة التحكم الرئيسية.", false);
+    toast("هذا الحساب ليس مندوبًا. استخدم لوحة التحكم الرئيسية.", false);
     me = null;
   }
-  renderToday(false);
+  renderToday();
   if (me) { await refreshToday(); await syncQueue(); }
 }
-
-$("passwordLoginBtn").onclick = async () => {
-  try {
-    me = (await api("POST", "/login", {
-      email: $("loginEmail").value.trim(),
-      password: $("loginPassword").value,
-    })).user;
-    showMsg("تم تسجيل الدخول.", true);
-    await refreshMe();
-  } catch (e) { showMsg(e.message, false); }
+$("loginForm").onsubmit = async (e) => {
+  e.preventDefault();
+  clearFieldErrors($("loginForm"));
+  if (!$("loginEmail").value.trim()) {
+    return fieldError("loginEmail", "أدخل بريدك الإلكتروني.");
+  }
+  if (!$("loginPassword").value) {
+    return fieldError("loginPassword", "أدخل كلمة المرور.");
+  }
+  await busy($("passwordLoginBtn"), async () => {
+    try {
+      me = (await api("POST", "/login", {
+        email: $("loginEmail").value.trim(),
+        password: $("loginPassword").value,
+      })).user;
+      toast("أهلًا " + me.name + ".");
+      await refreshMe();
+    } catch (err) { toast(err.message, false); }
+  });
 };
 $("keyLoginBtn").onclick = async () => {
-  try {
-    me = (await api("POST", "/login", { accessKey: $("accessKey").value.trim() })).user;
-    showMsg("تم تسجيل الدخول.", true);
-    await refreshMe();
-  } catch (e) { showMsg(e.message, false); }
+  if (!$("accessKey").value.trim()) {
+    return fieldError("accessKey", "الصق مفتاح الوصول.");
+  }
+  await busy($("keyLoginBtn"), async () => {
+    try {
+      me = (await api("POST", "/login",
+        { accessKey: $("accessKey").value.trim() })).user;
+      toast("أهلًا " + me.name + ".");
+      await refreshMe();
+    } catch (err) { toast(err.message, false); }
+  });
 };
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
-  me = null; today = null;
+  me = null; today = null; fromCache = false;
   stopLocationWatch();
   localStorage.removeItem(CACHE_KEY);
-  renderToday(false);
+  renderToday();
 };
-$("refreshBtn").onclick = () => refreshToday();
-$("syncBtn").onclick = () => syncQueue();
+$("refreshBtn").onclick = async (e) => {
+  await busy(e.currentTarget, async () => {
+    await refreshToday();
+    await syncQueue();
+  });
+};
 setInterval(() => { if (me && loadQueue().length) syncQueue(); }, 60000);
 refreshMe();

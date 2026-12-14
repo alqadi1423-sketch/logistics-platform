@@ -3,51 +3,92 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>مهام المندوب اليوم</title>
+<title>مهامي اليوم — منصة التوصيل</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <h1>مهامي اليوم</h1>
-  <div>
-    <span id="who" class="hidden"></span>
-    <button id="logoutBtn" class="secondary small hidden">خروج</button>
-  </div>
-</header>
-<main class="narrow-main">
-  <div id="msg" class="msg"></div>
-  <div id="queueBanner" class="queue-banner hidden"></div>
-  <div id="conflictBanner" class="conflict-banner hidden"></div>
+<div class="driver-shell">
 
-  <section id="loginSection" class="hidden">
-    <h2>دخول المندوب</h2>
-    <label for="loginEmail">البريد</label>
-    <input id="loginEmail" dir="ltr" autocomplete="username">
-    <label for="loginPassword">كلمة المرور</label>
-    <input id="loginPassword" type="password" dir="ltr" autocomplete="current-password">
-    <button id="passwordLoginBtn" class="big-btn">دخول</button>
-    <hr>
-    <label for="accessKey">أو بمفتاح الوصول</label>
-    <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
-    <button id="keyLoginBtn" class="big-btn secondary">دخول بالمفتاح</button>
-  </section>
-
-  <section id="shiftSection" class="hidden">
-    <div class="toggle-row">
-      <div>
-        <b>مشاركة موقعي مع المتجر</b>
-        <div class="muted">اختيارية. عند تفعيلها يرى مدير متجرك آخر موقع لك أثناء الوردية فقط، ويمكنك إيقافها في أي وقت.</div>
-      </div>
-      <input type="checkbox" id="sharingToggle">
+  <!-- login -->
+  <main id="loginView" class="hidden u9">
+    <div class="brand u10">
+      <span class="mark" data-icon="truck"></span>
+      <span><span class="name">منصة التوصيل</span><br>
+      <span class="sub">واجهة المندوب</span></span>
     </div>
-    <p id="locationState" class="muted"></p>
-    <button id="refreshBtn" class="big-btn secondary">تحديث المهام</button>
-    <button id="syncBtn" class="big-btn secondary hidden">مزامنة الإجراءات المعلقة</button>
-  </section>
+    <div class="card card-pad">
+      <h1 class="u11">دخول المندوب</h1>
+      <p class="muted u12">مهامك اليوم ونقدك بيدك، في شاشة واحدة.</p>
+      <form id="loginForm" novalidate>
+        <div class="field">
+          <label for="loginEmail">البريد الإلكتروني</label>
+          <input id="loginEmail" dir="ltr" autocomplete="username" inputmode="email">
+        </div>
+        <div class="field">
+          <label for="loginPassword">كلمة المرور</label>
+          <input id="loginPassword" type="password" dir="ltr" autocomplete="current-password">
+        </div>
+        <button class="btn block lg" id="passwordLoginBtn" type="submit">دخول</button>
+      </form>
+      <div class="divider">أو</div>
+      <div class="field">
+        <label for="accessKey">مفتاح الوصول</label>
+        <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
+        <div class="hint">سلّمه لك مدير متجرك عند إنشاء حسابك.</div>
+      </div>
+      <button class="btn secondary block lg" id="keyLoginBtn" type="button">دخول بالمفتاح</button>
+    </div>
+  </main>
 
-  <div id="ordersList"></div>
-  <p id="ordersEmpty" class="muted hidden">لا مهام مسندة إليك الآن.</p>
-</main>
+  <!-- shift -->
+  <div id="shiftView" class="hidden">
+    <header class="driver-top">
+      <div class="u13">
+        <span class="avatar" id="driverAvatar">؟</span>
+        <div class="u14">
+          <b id="driverName" class="u15">مهامي اليوم</b>
+          <div class="muted" id="driverSub">—</div>
+        </div>
+        <button class="icon-btn" id="refreshBtn" type="button"
+          title="تحديث المهام" aria-label="تحديث المهام"></button>
+        <button class="icon-btn" id="logoutBtn" type="button"
+          title="تسجيل الخروج" aria-label="تسجيل الخروج"></button>
+      </div>
+      <div class="driver-summary">
+        <div class="kpi"><span class="k-label" data-kpi-label="tasks"></span>
+          <span class="k-value" id="kpiTasks" class="u16">—</span></div>
+        <div class="kpi"><span class="k-label" data-kpi-label="cash"></span>
+          <span class="k-value" id="kpiCash" class="u16">—</span></div>
+      </div>
+      <div id="queueBanner"></div>
+      <div id="conflictBanner"></div>
+      <div id="offlineBanner"></div>
+    </header>
+
+    <main>
+      <div id="ordersList"></div>
+      <div id="doneSection"></div>
+
+      <section class="card card-pad u17">
+        <div class="toggle-row u18">
+          <div>
+            <div class="t-title">مشاركة موقعي مع المتجر</div>
+            <div class="t-sub">اختيارية. يرى مدير متجرك آخر موقع لك أثناء
+            الوردية فقط، ويمكنك إيقافها في أي وقت.</div>
+          </div>
+          <span class="switch">
+            <input type="checkbox" id="sharingToggle" aria-label="مشاركة الموقع">
+            <span class="track"></span>
+          </span>
+        </div>
+        <p id="locationState" class="muted u19"></p>
+      </section>
+    </main>
+  </div>
+</div>
+
+<div id="sheetRoot"></div>
+<script src="/ui.js" defer></script>
 <script src="/driver.js" defer></script>
 </body>
 </html>

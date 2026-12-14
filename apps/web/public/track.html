@@ -3,19 +3,27 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>تتبع طلبك</title>
+<title>تتبع طلبك — منصة التوصيل</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header><h1>تتبع طلبك</h1></header>
-<main class="narrow-main">
-  <section>
-    <div id="trackBody">
-      <p class="muted">جارٍ تحميل حالة طلبك…</p>
-    </div>
-  </section>
-  <p class="muted">إذا احتجت مساعدة تواصل مع المتجر مباشرة، واذكر رمز تأكيد الاستلام للمندوب فقط عند استلام طلبك.</p>
+<main class="track-wrap">
+  <div class="brand u20">
+    <span class="mark" data-icon="truck"></span>
+    <span><span class="name">منصة التوصيل</span><br>
+    <span class="sub">تتبع الطلب</span></span>
+  </div>
+  <div class="track-card" id="trackBody">
+    <div class="skeleton u21"></div>
+    <div class="skeleton u22"></div>
+    <div class="skeleton u23"></div>
+    <p class="muted u24">جارٍ تحميل حالة طلبك…</p>
+  </div>
+  <p class="muted u25">
+    تحتاج مساعدة؟ تواصل مع المتجر مباشرة.
+    واذكر رمز تأكيد الاستلام للمندوب فقط عند استلام طلبك فعليًا.</p>
 </main>
+<script src="/ui.js" defer></script>
 <script src="/track.js" defer></script>
 </body>
 </html>

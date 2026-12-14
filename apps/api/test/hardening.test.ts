@@ -316,19 +316,38 @@ test("xss: payload is stored as data, dashboard escapes every interpolation", as
   assert.equal(created.data.order.customerName, payload);
   assert.match(created.headers.get("content-type") ?? "", /application\/json/);
 
-  const htmlPath = join(
+  const publicDir = join(
     dirname(fileURLToPath(import.meta.url)),
-    "../../web/public/app.js",
+    "../../web/public",
   );
-  const html = readFileSync(htmlPath, "utf8");
-  // esc() covers the five HTML-significant characters...
-  assert.match(html, /&amp;.*&lt;.*&gt;.*&quot;.*&#39;/s);
+  const read = (name: string) => readFileSync(join(publicDir, name), "utf8");
+  const appJs = read("app.js");
+  const uiJs = read("ui.js");
+  const trackJs = read("track.js");
+  // esc() (shared in ui.js) covers the five HTML-significant chars...
+  assert.match(uiJs, /&amp;.*&lt;.*&gt;.*&quot;.*&#39;/s);
   // ...and no raw id/status interpolation remains inside HTML strings.
-  assert.ok(!/\+\s*[odr]\.id\s*\+/.test(html), "unescaped id interpolation");
-  assert.ok(!/STATUS_AR\[[a-z]\.status\] \|\| [a-z]\.status/.test(html.replaceAll("esc(STATUS_AR", "ESC(")));
-  assert.ok(html.includes("esc(o.customerName)"));
-  assert.ok(html.includes("esc(o.dropoffAddress)"));
-  assert.ok(html.includes("esc(t.merchantName)"));
+  for (const [name, src] of [["app.js", appJs], ["track.js", trackJs]] as const) {
+    assert.ok(!/\+\s*[odr]\.id\s*\+/.test(src), `unescaped id interpolation in ${name}`);
+    assert.ok(
+      !/(?<![A-Z_])STATUS_AR\[[a-z]\.status\] \|\| [a-z]\.status/.test(
+        src.replaceAll("esc(STATUS_AR", "ESC("),
+      ),
+      `unescaped status interpolation in ${name}`,
+    );
+  }
+  assert.ok(appJs.includes("esc(o.customerName)"));
+  assert.ok(appJs.includes("esc(o.dropoffAddress)"));
+  assert.ok(trackJs.includes("esc(t.merchantName)"));
+  // UX rebuild invariants: no native dialogs, no inline styles
+  // (strict CSP style-src 'self' would block them anyway).
+  for (const name of ["app.js", "driver.js", "admin.js", "track.js", "ui.js",
+    "index.html", "driver.html", "admin.html", "track.html"]) {
+    const src = read(name);
+    assert.ok(!/\b(alert|confirm|prompt)\s*\(/.test(src),
+      `native dialog in ${name}`);
+    assert.ok(!/\sstyle=/.test(src), `inline style in ${name}`);
+  }
 });
 
 test("auth: key entropy, expiry cleanup, oversized secrets rejected", async (t) => {

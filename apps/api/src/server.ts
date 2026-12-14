@@ -621,6 +621,10 @@ export function createApp(options: AppOptions = {}): any {
     string,
     { asset: { body: string; etag: string } | null; contentType: string }
   > = {
+    "/ui.js": {
+      asset: loadAsset("ui.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
     "/app.js": {
       asset: loadAsset("app.js"),
       contentType: "text/javascript; charset=utf-8",
@@ -656,10 +660,14 @@ export function createApp(options: AppOptions = {}): any {
     }
     const driver =
       user.role === "driver" ? await repo.getDriverByUserId(user.id) : null;
+    const merchant = user.merchantId
+      ? await repo.getMerchant(user.merchantId)
+      : null;
     return {
       ...user,
       emailVerified: user.emailVerified ?? false,
       driverId: driver?.id ?? null,
+      merchantName: merchant?.name ?? null,
     };
   }
 
@@ -1177,7 +1185,31 @@ export function createApp(options: AppOptions = {}): any {
         const order = apiKey
           ? await service.apiGetOrder(apiKey, params.orderId)
           : await service.getOrder(actorId, params.merchantId, params.orderId);
-        return { body: { order: publicOrder(order) } };
+        if (apiKey) return { body: { order: publicOrder(order) } };
+        // Detail drawer (UX rebuild): status timeline + proof kinds.
+        // Photo storage references stay internal.
+        const events = await service.listOrderEvents(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
+        const proofs = await service.listOrderProofs(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
+        return {
+          body: {
+            order: publicOrder(order),
+            events: events.map((e) => ({
+              fromStatus: e.fromStatus,
+              toStatus: e.toStatus,
+              note: e.note,
+              at: e.at,
+            })),
+            proofs: proofs.map((pr) => ({ type: pr.type, at: pr.at })),
+          },
+        };
       },
     },
     {
@@ -1318,6 +1350,18 @@ export function createApp(options: AppOptions = {}): any {
         );
         return { status: 201, body: { handover } };
       },
+    },
+    {
+      // Cash handover history for the settlements view (UX rebuild);
+      // domain service already enforced who may read whose.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/handovers$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          handovers: await service.listCodHandovers(actorId, params.merchantId),
+        },
+      }),
     },
     {
       method: "GET",
@@ -1539,6 +1583,11 @@ export function createApp(options: AppOptions = {}): any {
       handler: async ({ actorId }) => {
         const { driver, orders } = await service.listDriverToday(actorId);
         const location = await repo.getDriverLocation(driver.id);
+        const cod = await service.driverCodSummary(
+          actorId,
+          driver.merchantId,
+          driver.id,
+        );
         return {
           body: {
             driver: {
@@ -1548,6 +1597,7 @@ export function createApp(options: AppOptions = {}): any {
               locationSharing: driver.locationSharing === true,
             },
             location,
+            cod,
             orders: orders.map((order) => ({
               // Driver never needs the customer's tracking token.
               ...publicOrder({ ...order, trackingToken: undefined }),

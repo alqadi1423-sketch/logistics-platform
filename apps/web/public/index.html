@@ -3,206 +3,159 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>منصة التوصيل — لوحة التحكم</title>
+<title>منصة التوصيل</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <h1>منصة التوصيل — لوحة التحكم</h1>
-  <div>
-    <span id="who" class="hidden"></span>
-    <button id="logoutBtn" class="secondary small hidden">تسجيل الخروج</button>
-  </div>
-</header>
-<main>
-  <div id="msg" class="msg"></div>
 
-  <section id="authSection">
-    <h2>تسجيل الدخول</h2>
-    <div class="grid">
-      <div><label for="loginEmail">البريد</label><input id="loginEmail" dir="ltr" autocomplete="username"></div>
-      <div><label for="loginPassword">كلمة المرور</label><input id="loginPassword" type="password" dir="ltr" autocomplete="current-password"></div>
+<!-- ======== auth (logged out) ======== -->
+<div id="authView" class="auth-wrap hidden">
+  <aside class="auth-side">
+    <div class="brand">
+      <span class="mark" data-icon="truck"></span>
+      <span><span class="name">منصة التوصيل</span><br>
+      <span class="sub u1">للمتاجر وشركات التوصيل</span></span>
     </div>
-    <button id="passwordLoginBtn">دخول بالبريد وكلمة المرور</button>
-    <div class="row">
-      <div><label for="resetEmail">نسيت كلمة المرور؟ بريدك لطلب إعادة تعيين</label><input id="resetEmail" dir="ltr"></div>
-      <button id="resetBtn" class="secondary">طلب إعادة تعيين</button>
+    <div>
+      <h2>طلباتك ومناديبك ونقدك، في مكان واحد واضح.</h2>
+      <p class="u2">أسند الطلبات، تابع التسليم لحظة بلحظة،
+      واعرف بالضبط كم نقدًا بيد كل مندوب قبل نهاية اليوم.</p>
     </div>
-    <p class="muted">رابط إعادة التعيين يصل بالبريد عند توفر مزود البريد؛ حتى ذلك الحين تواصل مع مدير متجرك.</p>
-    <hr>
-    <label for="accessKey">أو بمفتاح الوصول (يُسلَّم لك مرة واحدة عند إنشاء حسابك)</label>
-    <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
-    <button id="loginBtn" class="secondary">دخول بمفتاح الوصول</button>
-    <hr>
-    <h2>أول تشغيل؟ أنشئ مشرف المنصة</h2>
-    <div class="grid">
-      <div><label for="bootName">الاسم</label><input id="bootName" maxlength="120"></div>
-      <div><label for="bootEmail">البريد</label><input id="bootEmail" dir="ltr"></div>
-      <div><label for="bootPassword">كلمة المرور (10 أحرف على الأقل)</label><input id="bootPassword" type="password" dir="ltr" autocomplete="new-password"></div>
+    <div class="auth-points">
+      <div><span data-icon="box"></span> إسناد وتتبع وإثبات تسليم</div>
+      <div><span data-icon="cash"></span> تحصيل عند الاستلام وتسوية دقيقة</div>
+      <div><span data-icon="users"></span> واجهة ميدانية للمندوب تعمل دون اتصال</div>
     </div>
-    <button id="bootstrapBtn" class="secondary">إنشاء المشرف</button>
-    <p class="muted">ينجح مرة واحدة فقط. سيظهر مفتاح الوصول — احفظه فورًا، لن يظهر مجددًا.</p>
-  </section>
+  </aside>
 
-  <section id="signupSection">
-    <h2>متجر جديد؟ سجّل بنفسك وابدأ الفترة التجريبية</h2>
-    <div id="plansOut" class="muted">جارٍ تحميل الباقات…</div>
-    <div class="grid">
-      <div><label for="suMerchant">اسم المتجر أو شركة التوصيل</label><input id="suMerchant" maxlength="160"></div>
-      <div><label for="suName">اسمك (مدير المتجر)</label><input id="suName" maxlength="120"></div>
-      <div><label for="suEmail">البريد</label><input id="suEmail" dir="ltr" autocomplete="email"></div>
-      <div><label for="suPassword">كلمة المرور (10 أحرف على الأقل)</label><input id="suPassword" type="password" dir="ltr" autocomplete="new-password"></div>
-    </div>
-    <button id="signupBtn">إنشاء الحساب وبدء التجربة</button>
-    <p class="muted">بعد التسجيل أكّد بريدك من رابط التأكيد (يصل بالبريد عند توفر مزود البريد) ثم سجّل الدخول. إنشاء الطلبات يتطلب تأكيد البريد.</p>
-  </section>
-
-  <section id="accountSection" class="hidden">
-    <h2>حسابي</h2>
-    <p id="verifyState" class="muted"></p>
-    <button id="verifyBtn" class="secondary small hidden">طلب تأكيد البريد</button>
-    <div class="grid">
-      <div><label for="curPassword">كلمة المرور الحالية</label><input id="curPassword" type="password" dir="ltr" autocomplete="current-password"></div>
-      <div><label for="newPassword">كلمة المرور الجديدة</label><input id="newPassword" type="password" dir="ltr" autocomplete="new-password"></div>
-    </div>
-    <button id="changePasswordBtn">تغيير كلمة المرور</button>
-    <button id="setPasswordBtn" class="secondary">تعيين كلمة مرور لأول مرة</button>
-    <p class="muted">تغيير كلمة المرور يلغي جلساتك الأخرى.</p>
-  </section>
-
-  <section id="adminSection" class="hidden">
-    <h2>إدارة المنصة</h2>
-    <div class="row">
-      <div><label for="merchantName">اسم متجر جديد</label><input id="merchantName" maxlength="160"></div>
-      <button id="createMerchantBtn">إنشاء متجر</button>
-    </div>
-    <div class="grid">
-      <div><label for="mgrMerchantId">معرّف المتجر</label><input id="mgrMerchantId" dir="ltr"></div>
-      <div><label for="mgrName">اسم مدير المتجر</label><input id="mgrName" maxlength="120"></div>
-      <div><label for="mgrEmail">بريد المدير</label><input id="mgrEmail" dir="ltr"></div>
-    </div>
-    <button id="createManagerBtn">إنشاء مدير المتجر</button>
-  </section>
-
-  <section id="ordersSection" class="hidden">
-    <h2>الطلبات <button id="refreshOrdersBtn" class="secondary small">تحديث</button></h2>
-    <div class="table-wrap">
-    <table>
-      <thead><tr><th>العميل</th><th>الوجهة</th><th>التحصيل</th><th>الحالة</th><th>المندوب</th><th>إجراءات</th></tr></thead>
-      <tbody id="ordersBody"></tbody>
-    </table>
-    </div>
-    <p id="ordersEmpty" class="muted hidden">لا توجد طلبات بعد.</p>
-  </section>
-
-  <section id="createOrderSection" class="hidden">
-    <h2>طلب جديد</h2>
-    <div class="grid">
-      <div><label for="coCustomer">اسم العميل</label><input id="coCustomer" maxlength="120"></div>
-      <div><label for="coPhone">جوال العميل</label><input id="coPhone" maxlength="20" dir="ltr"></div>
-      <div><label for="coPickup">عنوان الاستلام</label><input id="coPickup" maxlength="500"></div>
-      <div><label for="coDropoff">عنوان التسليم</label><input id="coDropoff" maxlength="500"></div>
-      <div><label for="coItem">وصف الأصناف</label><input id="coItem" maxlength="300" placeholder="مثال: صندوقان"></div>
-      <div><label for="coQty">الكمية</label><input id="coQty" type="number" min="1" value="1"></div>
-      <div><label for="coCod">مبلغ التحصيل عند الاستلام (ريال)</label><input id="coCod" type="number" min="0" step="0.01" value="0"></div>
-      <div><label for="coExternalRef">مرجع طلبك في متجرك (اختياري، فريد)</label><input id="coExternalRef" maxlength="120" dir="ltr" placeholder="STORE-1001"></div>
-      <div><label for="coLat">خط عرض موقع التسليم (اختياري)</label><input id="coLat" type="number" step="any" min="-90" max="90" dir="ltr" placeholder="24.7136"></div>
-      <div><label for="coLng">خط طول موقع التسليم (اختياري)</label><input id="coLng" type="number" step="any" min="-180" max="180" dir="ltr" placeholder="46.6753"></div>
-    </div>
-    <p class="muted">الإحداثيات اختيارية؛ تساعد المندوب على الملاحة وتقدير المسافة. اتركها فارغة إن لم تعرفها.</p>
-    <button id="createOrderBtn">إنشاء الطلب</button>
-  </section>
-
-  <section id="driversSection" class="hidden">
-    <h2>المناديب والتحصيل</h2>
-    <div class="table-wrap">
-    <table>
-      <thead><tr><th>المندوب</th><th>الجوال</th><th>المستحق عليه</th><th>آخر موقع</th><th>تسليم نقد للمتجر (ريال)</th></tr></thead>
-      <tbody id="driversBody"></tbody>
-    </table>
-    </div>
-    <div id="createDriverBox">
-      <h2 class="mt-18">مندوب جديد</h2>
-      <div class="grid">
-        <div><label for="drName">الاسم</label><input id="drName" maxlength="120"></div>
-        <div><label for="drEmail">البريد</label><input id="drEmail" dir="ltr"></div>
-        <div><label for="drPhone">الجوال</label><input id="drPhone" maxlength="20" dir="ltr"></div>
-        <div><label for="drVehicle">المركبة</label><input id="drVehicle" maxlength="80"></div>
+  <main class="auth-main">
+    <div class="auth-card">
+      <div class="brand auth-brand-mobile">
+        <span class="mark" data-icon="truck"></span>
+        <span><span class="name">منصة التوصيل</span><br>
+        <span class="sub">للمتاجر وشركات التوصيل</span></span>
       </div>
-      <button id="createDriverBtn">إنشاء مندوب</button>
+      <h1 id="authTitle">أهلًا بعودتك</h1>
+      <p class="muted" id="authSub">سجّل الدخول لإدارة طلبات متجرك.</p>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tabLogin" class="active" type="button">تسجيل الدخول</button>
+        <button id="tabSignup" type="button">متجر جديد</button>
+      </div>
+
+      <!-- login -->
+      <form id="loginForm" novalidate>
+        <div class="field">
+          <label for="loginEmail">البريد الإلكتروني</label>
+          <input id="loginEmail" dir="ltr" autocomplete="username" inputmode="email">
+        </div>
+        <div class="field">
+          <label for="loginPassword">كلمة المرور</label>
+          <input id="loginPassword" type="password" dir="ltr" autocomplete="current-password">
+        </div>
+        <button class="btn block lg" id="passwordLoginBtn" type="submit">دخول</button>
+        <div class="u3">
+          <button class="btn ghost sm" id="forgotBtn" type="button">نسيت كلمة المرور؟</button>
+        </div>
+        <div class="divider">أو</div>
+        <div class="field">
+          <label for="accessKey">مفتاح الوصول</label>
+          <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
+          <div class="hint">يُسلَّم لك مرة واحدة عند إنشاء حسابك من إدارة المتجر أو المنصة.</div>
+        </div>
+        <button class="btn secondary block" id="loginBtn" type="button">دخول بمفتاح الوصول</button>
+      </form>
+
+      <!-- signup -->
+      <form id="signupForm" class="hidden" novalidate>
+        <div id="plansOut" class="u4"></div>
+        <div class="field">
+          <label for="suMerchant">اسم المتجر أو شركة التوصيل</label>
+          <input id="suMerchant" maxlength="160" autocomplete="organization">
+        </div>
+        <div class="field">
+          <label for="suName">اسمك (مدير المتجر)</label>
+          <input id="suName" maxlength="120" autocomplete="name">
+        </div>
+        <div class="field">
+          <label for="suEmail">البريد الإلكتروني</label>
+          <input id="suEmail" dir="ltr" autocomplete="email" inputmode="email">
+        </div>
+        <div class="field">
+          <label for="suPassword">كلمة المرور</label>
+          <input id="suPassword" type="password" dir="ltr" autocomplete="new-password">
+          <div class="hint">١٠ أحرف على الأقل.</div>
+        </div>
+        <button class="btn block lg" id="signupBtn" type="submit">إنشاء الحساب وبدء الفترة التجريبية</button>
+        <p class="muted u2">بعد التسجيل أكّد بريدك ثم سجّل
+        الدخول. إنشاء الطلبات يتطلب تأكيد البريد.</p>
+      </form>
+
+      <hr>
+      <details>
+        <summary class="muted u5">أول تشغيل للمنصة؟ إنشاء مشرف المنصة</summary>
+        <form id="bootstrapForm" novalidate class="u6">
+          <div class="field">
+            <label for="bootName">الاسم</label>
+            <input id="bootName" maxlength="120" autocomplete="name">
+          </div>
+          <div class="field">
+            <label for="bootEmail">البريد الإلكتروني</label>
+            <input id="bootEmail" dir="ltr" autocomplete="email">
+          </div>
+          <div class="field">
+            <label for="bootPassword">كلمة المرور</label>
+            <input id="bootPassword" type="password" dir="ltr" autocomplete="new-password">
+            <div class="hint">١٠ أحرف على الأقل. ينجح الإنشاء مرة واحدة فقط.</div>
+          </div>
+          <button class="btn secondary block" id="bootstrapBtn" type="submit">إنشاء المشرف</button>
+        </form>
+      </details>
+
+      <hr>
+      <div class="field">
+        <label for="trackToken">تتبع طلبك (للعميل، دون حساب)</label>
+        <div class="u7">
+          <input id="trackToken" dir="ltr" placeholder="رمز التتبع">
+          <button class="btn secondary" id="trackBtn" type="button" class="u8">تتبع</button>
+        </div>
+      </div>
     </div>
-  </section>
+  </main>
+</div>
 
-  <section id="returnsSection" class="hidden">
-    <h2>مرتجعات بانتظار تأكيد الاستلام <button id="refreshReturnsBtn" class="secondary small">تحديث</button></h2>
-    <div id="returnsList" class="muted">—</div>
-  </section>
-
-  <section id="reportSection" class="hidden">
-    <h2>التقرير اليومي</h2>
-    <div class="row">
-      <div><label for="reportDate">التاريخ</label><input id="reportDate" type="date"></div>
-      <button id="reportBtn">عرض التقرير</button>
+<!-- ======== app shell (logged in) ======== -->
+<div id="appView" class="shell hidden">
+  <aside class="sidebar" aria-label="التنقل الرئيسي">
+    <div class="brand">
+      <span class="mark" data-icon="truck"></span>
+      <span><span class="name">منصة التوصيل</span><br>
+      <span class="sub" id="brandMerchant">—</span></span>
     </div>
-    <div id="reportOut" class="mt-12"></div>
-  </section>
+    <nav id="sideNav"></nav>
+    <div class="nav-spacer"></div>
+    <div id="sideFoot"></div>
+  </aside>
 
-  <section id="billingSection" class="hidden">
-    <h2>الاشتراك والفواتير</h2>
-    <div id="subscriptionOut" class="muted">—</div>
-    <div id="invoicesOut" class="mt-12"></div>
-  </section>
+  <div class="main-col">
+    <header class="topbar">
+      <h1 id="pageTitle">الطلبات</h1>
+      <div class="spacer"></div>
+      <div id="topActions"></div>
+      <div class="user-chip">
+        <span class="avatar" id="userAvatar">؟</span>
+        <span class="who"><b id="userName">—</b><span id="userRole">—</span></span>
+      </div>
+      <button class="icon-btn" id="logoutBtn" type="button" title="تسجيل الخروج" aria-label="تسجيل الخروج"></button>
+    </header>
+    <main class="content" id="viewRoot" tabindex="-1"></main>
+  </div>
 
-  <section id="settingsSection" class="hidden">
-    <h2>إعدادات المتجر</h2>
-    <div class="grid">
-      <div><label for="setName">اسم المتجر</label><input id="setName" maxlength="160"></div>
-      <div><label for="setPhone">جوال المتجر</label><input id="setPhone" maxlength="20" dir="ltr"></div>
-      <div><label for="setCity">المدينة</label><input id="setCity" maxlength="80"></div>
-      <div><label for="setLogo">رابط الشعار (https، اختياري)</label><input id="setLogo" dir="ltr" placeholder="https://…"></div>
-    </div>
-    <label class="toggle-row"><span>تنبيهات حالة الطلب للعميل</span><input type="checkbox" id="setNotifyCustomer"></label>
-    <label class="toggle-row"><span>تنبيهات نتائج الطلبات للمتجر</span><input type="checkbox" id="setNotifyMerchant"></label>
-    <button id="saveSettingsBtn">حفظ الإعدادات</button>
-  </section>
+  <nav class="bottom-nav" id="bottomNav" aria-label="التنقل"></nav>
+</div>
 
-  <section id="integrationsSection" class="hidden">
-    <h2>التكامل مع متجرك (API وWebhooks)</h2>
-    <p class="muted">مفاتيح API لربط متجرك الإلكتروني: إنشاء الطلبات وقراءتها والتقارير بصلاحيات محدودة. المفتاح يظهر مرة واحدة عند إنشائه — احفظه في نظامك فورًا. التفاصيل في دليل المطوّرين المرفق مع المنصة.</p>
-    <div id="apiKeysOut" class="muted">—</div>
-    <div class="grid">
-      <div><label for="akName">اسم المفتاح</label><input id="akName" maxlength="80" placeholder="مثال: متجر سلة"></div>
-    </div>
-    <label class="toggle-row"><span>قراءة الطلبات (orders:read)</span><input type="checkbox" id="akScopeRead" checked></label>
-    <label class="toggle-row"><span>إنشاء الطلبات (orders:write)</span><input type="checkbox" id="akScopeWrite"></label>
-    <label class="toggle-row"><span>قراءة التقارير (reports:read)</span><input type="checkbox" id="akScopeReports"></label>
-    <button id="createApiKeyBtn">إنشاء مفتاح API</button>
-    <hr>
-    <p class="muted">Webhooks: نرسل إشعارًا موقّعًا إلى رابط HTTPS عندك عند إنشاء طلب أو تغيّر حالته أو تسليمه أو تعذّره أو تسليم النقد. سر التوقيع يظهر مرة واحدة.</p>
-    <div id="webhooksOut" class="muted">—</div>
-    <div class="grid">
-      <div><label for="whUrl">رابط الاستقبال (https)</label><input id="whUrl" dir="ltr" placeholder="https://store.example.com/webhooks/logistics"></div>
-    </div>
-    <label class="toggle-row"><span>طلب جديد (order.created)</span><input type="checkbox" id="whEvCreated" checked></label>
-    <label class="toggle-row"><span>تغيّر الحالة (order.status_changed)</span><input type="checkbox" id="whEvStatus" checked></label>
-    <label class="toggle-row"><span>تم التسليم (order.delivered)</span><input type="checkbox" id="whEvDelivered"></label>
-    <label class="toggle-row"><span>تعذر التسليم (order.failed)</span><input type="checkbox" id="whEvFailed"></label>
-    <label class="toggle-row"><span>تسليم النقد (cod.handed_over)</span><input type="checkbox" id="whEvCod"></label>
-    <button id="createWebhookBtn">إضافة Webhook</button>
-    <h3>آخر محاولات الإرسال</h3>
-    <div id="webhookDeliveriesOut" class="muted">—</div>
-  </section>
-
-  <section>
-    <h2>تتبع طلب (للعميل، دون دخول)</h2>
-    <div class="row">
-      <div><label for="trackToken">رمز التتبع</label><input id="trackToken" dir="ltr"></div>
-      <button id="trackBtn">تتبع</button>
-    </div>
-    <div id="trackOut" class="mt-12"></div>
-  </section>
-</main>
-
+<div id="drawerRoot"></div>
+<script src="/ui.js" defer></script>
 <script src="/app.js" defer></script>
 </body>
 </html>
