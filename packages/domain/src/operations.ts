@@ -7,6 +7,12 @@
  * meters (haversine straight-line estimate, not road distance).
  */
 
+import {
+  HaversineDistanceProvider,
+  validateDistanceMatrix,
+  type DistanceMatrix,
+  type DistanceProvider,
+} from "./distance.ts";
 import { ValidationError } from "./errors.ts";
 import { haversineMeters, type GeoPoint } from "./geo.ts";
 
@@ -22,6 +28,9 @@ export interface SequencedStop extends RouteStopInput {
   sequence: number;
   legDistanceMeters: number;
   cumulativeDistanceMeters: number;
+  /** Leg travel time when the provider supplies durations, else null. */
+  legDurationSeconds: number | null;
+  cumulativeDurationSeconds: number | null;
 }
 
 export interface RouteSequence {
@@ -30,6 +39,18 @@ export interface RouteSequence {
   /** Total before 2-opt, so the improvement is explicit. */
   nearestNeighborDistanceMeters: number;
   improvementMeters: number;
+  /** Which distance provider produced the matrix (pattern 6). */
+  provider: string;
+  /** Sum of leg durations; null when any leg duration is unknown. */
+  totalDurationSeconds: number | null;
+}
+
+export interface SequenceRouteOptions {
+  /**
+   * Precomputed matrix over [start?, ...inputs] in that exact order.
+   * Default: haversine straight-line distances.
+   */
+  distanceMatrix?: DistanceMatrix;
 }
 
 function stopKey(stop: RouteStopInput): [number, string] {
@@ -42,53 +63,62 @@ function compareStops(a: RouteStopInput, b: RouteStopInput): number {
   return an !== bn ? an - bn : ai < bi ? -1 : ai > bi ? 1 : 0;
 }
 
-/** Open-path length: optional start leg + legs between stops. */
-function pathDistance(
-  stops: readonly RouteStopInput[],
-  start: GeoPoint | null,
-): number {
-  let total = 0;
-  let previous: GeoPoint | null = start;
-  for (const stop of stops) {
-    if (previous) total += haversineMeters(previous, stop.location);
-    previous = stop.location;
-  }
-  return total;
-}
-
 /**
+ * Core sequencer over a distance matrix. Matrix nodes are
+ * [start?, ...inputs] in input order; the matrix may be asymmetric
+ * (one-way streets) — every leg is read in travel direction.
  * Nearest-neighbor construction then 2-opt improvement on the open
  * path (no return to start). Deterministic: distance ties break by
  * (orderNumber, orderId), 2-opt scans in index order and accepts
  * only strict improvements, so equal inputs give equal outputs and
  * the result is never worse than nearest neighbor alone.
+ * Suggestion only: nothing here assigns or mutates an order.
  */
-export function sequenceRoute(
+function sequenceWithMatrix(
   inputs: readonly RouteStopInput[],
   start: GeoPoint | null,
+  matrix: DistanceMatrix,
 ): RouteSequence {
-  const remaining = [...inputs].sort(compareStops);
-  const route: RouteStopInput[] = [];
-  let current: GeoPoint | null = start;
+  const offset = start ? 1 : 0;
+  const nodeOf = (inputIndex: number) => inputIndex + offset;
+  const legMeters = (fromNode: number | null, inputIndex: number) =>
+    fromNode === null
+      ? 0
+      : matrix.distancesMeters[fromNode][nodeOf(inputIndex)];
+
+  // Open-path length over stop indices: optional start leg + legs.
+  const pathDistance = (route: readonly number[]): number => {
+    let total = 0;
+    let previousNode: number | null = start ? 0 : null;
+    for (const inputIndex of route) {
+      total += legMeters(previousNode, inputIndex);
+      previousNode = nodeOf(inputIndex);
+    }
+    return total;
+  };
+
+  const remaining = inputs
+    .map((stop, index) => ({ stop, index }))
+    .sort((a, b) => compareStops(a.stop, b.stop));
+  const route: number[] = [];
+  let currentNode: number | null = start ? 0 : null;
   while (remaining.length > 0) {
-    let bestIndex = 0;
+    let bestPosition = 0;
     let bestDistance = Number.POSITIVE_INFINITY;
     for (let i = 0; i < remaining.length; i += 1) {
-      const distance = current
-        ? haversineMeters(current, remaining[i].location)
-        : 0;
+      const distance = legMeters(currentNode, remaining[i].index);
       // remaining is pre-sorted, so a strict "<" keeps the
       // (orderNumber, orderId) tie-break.
       if (distance < bestDistance) {
         bestDistance = distance;
-        bestIndex = i;
+        bestPosition = i;
       }
     }
-    const [next] = remaining.splice(bestIndex, 1);
-    route.push(next);
-    current = next.location;
+    const [next] = remaining.splice(bestPosition, 1);
+    route.push(next.index);
+    currentNode = nodeOf(next.index);
   }
-  const nearestNeighborDistanceMeters = pathDistance(route, start);
+  const nearestNeighborDistanceMeters = pathDistance(route);
 
   // 2-opt: reverse any segment that strictly shortens the path.
   // Bounded passes keep worst-case work predictable for large sets.
@@ -104,7 +134,7 @@ export function sequenceRoute(
           ...route.slice(i, j + 1).reverse(),
           ...route.slice(j + 1),
         ];
-        if (pathDistance(candidate, start) < pathDistance(route, start)) {
+        if (pathDistance(candidate) < pathDistance(route)) {
           route.splice(0, route.length, ...candidate);
           improved = true;
         }
@@ -112,18 +142,30 @@ export function sequenceRoute(
     }
   }
 
-  const totalDistanceMeters = pathDistance(route, start);
+  const totalDistanceMeters = pathDistance(route);
   let cumulative = 0;
-  let previous: GeoPoint | null = start;
-  const stops = route.map((stop, index) => {
-    const leg = previous ? haversineMeters(previous, stop.location) : 0;
+  let cumulativeDuration: number | null = 0;
+  let previousNode: number | null = start ? 0 : null;
+  const stops = route.map((inputIndex, sequenceIndex) => {
+    const leg = legMeters(previousNode, inputIndex);
     cumulative += leg;
-    previous = stop.location;
+    const legDuration =
+      previousNode === null
+        ? 0
+        : (matrix.durationsSeconds?.[previousNode][nodeOf(inputIndex)] ??
+          null);
+    cumulativeDuration =
+      cumulativeDuration === null || legDuration === null
+        ? null
+        : cumulativeDuration + legDuration;
+    previousNode = nodeOf(inputIndex);
     return {
-      ...stop,
-      sequence: index + 1,
+      ...inputs[inputIndex],
+      sequence: sequenceIndex + 1,
       legDistanceMeters: leg,
       cumulativeDistanceMeters: cumulative,
+      legDurationSeconds: legDuration,
+      cumulativeDurationSeconds: cumulativeDuration,
     };
   });
   return {
@@ -132,7 +174,72 @@ export function sequenceRoute(
     nearestNeighborDistanceMeters,
     improvementMeters:
       nearestNeighborDistanceMeters - totalDistanceMeters,
+    provider: matrix.provider,
+    totalDurationSeconds: stops.length === 0 ? 0 : cumulativeDuration,
   };
+}
+
+/**
+ * Synchronous sequencing. Without options the matrix is haversine
+ * (the historical behavior, unchanged); pass a precomputed
+ * distanceMatrix to sequence over road distances.
+ */
+export function sequenceRoute(
+  inputs: readonly RouteStopInput[],
+  start: GeoPoint | null,
+  options: SequenceRouteOptions = {},
+): RouteSequence {
+  const points: GeoPoint[] = [
+    ...(start ? [start] : []),
+    ...inputs.map((stop) => stop.location),
+  ];
+  const matrix =
+    options.distanceMatrix ??
+    ({
+      provider: "haversine",
+      distancesMeters: points.map((from) =>
+        points.map((to) => haversineMeters(from, to)),
+      ),
+    } satisfies DistanceMatrix);
+  return sequenceWithMatrix(
+    inputs,
+    start,
+    validateDistanceMatrix(matrix, points.length, matrix.provider),
+  );
+}
+
+/**
+ * Sequencing over an injected DistanceProvider (pattern 6: matrix
+ * source is interchangeable, solver unchanged). Defaults to
+ * haversine; a configured HTTP provider's failures propagate —
+ * there is no silent fallback at this layer either.
+ */
+export async function sequenceRouteWithProvider(
+  inputs: readonly RouteStopInput[],
+  start: GeoPoint | null,
+  options: { distanceProvider?: DistanceProvider } = {},
+): Promise<RouteSequence> {
+  const provider = options.distanceProvider ?? new HaversineDistanceProvider();
+  const points: GeoPoint[] = [
+    ...(start ? [start] : []),
+    ...inputs.map((stop) => stop.location),
+  ];
+  if (points.length === 0) {
+    return {
+      stops: [],
+      totalDistanceMeters: 0,
+      nearestNeighborDistanceMeters: 0,
+      improvementMeters: 0,
+      provider: provider.provider,
+      totalDurationSeconds: 0,
+    };
+  }
+  const matrix = validateDistanceMatrix(
+    await provider.matrix(points),
+    points.length,
+    provider.provider,
+  );
+  return sequenceWithMatrix(inputs, start, matrix);
 }
 
 // ---- cash anomaly thresholds (proposal defaults) ---------------------

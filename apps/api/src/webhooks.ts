@@ -1,4 +1,4 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
@@ -10,8 +10,11 @@ import {
   type EncryptionKey,
 } from "./crypto-box.ts";
 import type {
+  AuditEntry,
   LogisticsService,
+  Repository,
   WebhookDelivery,
+  WebhookDeliveryStatus,
   WebhookEndpoint,
   WebhookSender,
 } from "../../../packages/domain/src/index.ts";
@@ -309,6 +312,8 @@ export interface WebhookSenderOptions {
   /** Per-delivery timeout (default 10s). */
   timeoutMs?: number;
   now?: () => number;
+  /** Monotonic clock for attempt latency (tests inject); ms. */
+  monotonicNow?: () => number;
   /** Decrypts endpoint.secret when stored encrypted (G-26). */
   secretEncryptionKey?: EncryptionKey | null;
 }
@@ -369,7 +374,30 @@ export function createWebhookSender(
 ): WebhookSender {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const now = options.now ?? Date.now;
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
   return async (delivery: WebhookDelivery, endpoint: WebhookEndpoint) => {
+    // Wave 8 observability: time the whole attempt (SSRF check +
+    // request) and record it on the delivery object. The domain
+    // dispatcher persists that same object after the sender
+    // returns/throws, so latency survives without a domain change.
+    const startedMs = monotonicNow();
+    try {
+      return await sendOnce(delivery, endpoint);
+    } finally {
+      const latencyMs = Math.max(0, Math.round(monotonicNow() - startedMs));
+      delivery.lastLatencyMs = latencyMs;
+      delivery.lastAttemptAt = new Date(now()).toISOString();
+      delivery.attemptLatenciesMs = [
+        ...(delivery.attemptLatenciesMs ?? []),
+        latencyMs,
+      ].slice(-20);
+    }
+  };
+
+  async function sendOnce(
+    delivery: WebhookDelivery,
+    endpoint: WebhookEndpoint,
+  ): Promise<number> {
     const { url, addresses } = await resolveWebhookUrl(endpoint.url, {
       allowHttp: options.allowHttp,
       resolver: options.resolver,
@@ -402,7 +430,7 @@ export function createWebhookSender(
       return response.status;
     }
     return pinnedPost(url, addresses, headers, rawBody, timeoutMs);
-  };
+  }
 }
 
 export interface WebhookWorkerOptions {
@@ -474,4 +502,323 @@ export function createWebhookWorker(
       }
     },
   };
+}
+
+// ---- Wave 8: delivery observability + manual replay -----------------
+// Pattern 14 (docs/LEARNING-NOTES.md): the merchant sees their own
+// delivery log and can replay a delivery by hand. Implemented in the
+// API layer over the existing repository/dispatcher (no domain
+// service change): the manager-only gate is the domain's own
+// listWebhookEndpoints (requireMerchantManager + tenant check), the
+// replayed delivery is a brand-new pending row the existing worker
+// sends through the same SSRF-checked sender, and the replay is
+// written to the same hash-chained audit log the domain appends to.
+
+/** Delivery shape safe for the manager's log: never the payload. */
+export interface WebhookDeliveryView {
+  id: string;
+  endpointId: string;
+  event: WebhookDelivery["event"];
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  lastLatencyMs: number | null;
+  attemptLatenciesMs: number[];
+  lastAttemptAt: string | null;
+  nextAttemptAt: string | null;
+  lastError: string | null;
+  lastStatusCode: number | null;
+  replayOfDeliveryId: string | null;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
+export function webhookDeliveryView(
+  delivery: WebhookDelivery,
+): WebhookDeliveryView {
+  return {
+    id: delivery.id,
+    endpointId: delivery.endpointId,
+    event: delivery.event,
+    status: delivery.status,
+    attempts: delivery.attempts,
+    lastLatencyMs: delivery.lastLatencyMs ?? null,
+    attemptLatenciesMs: [...(delivery.attemptLatenciesMs ?? [])],
+    lastAttemptAt: delivery.lastAttemptAt ?? null,
+    nextAttemptAt: delivery.nextAttemptAt,
+    lastError: delivery.lastError,
+    lastStatusCode: delivery.lastStatusCode,
+    replayOfDeliveryId: delivery.replayOfDeliveryId ?? null,
+    createdAt: delivery.createdAt,
+    deliveredAt: delivery.deliveredAt,
+  };
+}
+
+export interface WebhookDeliverySummary {
+  total: number;
+  delivered: number;
+  failed: number;
+  pending: number;
+  /** Mean of lastLatencyMs over attempted deliveries; null if none. */
+  avgLatencyMs: number | null;
+}
+
+export function summarizeWebhookDeliveries(
+  deliveries: WebhookDelivery[],
+): WebhookDeliverySummary {
+  const latencies = deliveries
+    .map((delivery) => delivery.lastLatencyMs)
+    .filter((value): value is number => typeof value === "number");
+  return {
+    total: deliveries.length,
+    delivered: deliveries.filter((d) => d.status === "delivered").length,
+    failed: deliveries.filter((d) => d.status === "failed").length,
+    pending: deliveries.filter((d) => d.status === "pending").length,
+    avgLatencyMs:
+      latencies.length === 0
+        ? null
+        : Math.round(
+            latencies.reduce((sum, value) => sum + value, 0) /
+              latencies.length,
+          ),
+  };
+}
+
+export interface WebhookObservabilityDeps {
+  service: LogisticsService;
+  repo: Repository;
+}
+
+/**
+ * Manager-only delivery log, newest first. `status`/`endpointId`
+ * filter the set; the summary describes the filtered set before the
+ * (already validated, capped) limit is applied to the page.
+ */
+export async function listWebhookDeliveryObservability(
+  deps: WebhookObservabilityDeps,
+  actorId: string,
+  merchantId: string,
+  filters: {
+    status?: WebhookDeliveryStatus;
+    endpointId?: string;
+    limit: number;
+  },
+): Promise<{
+  deliveries: WebhookDeliveryView[];
+  summary: WebhookDeliverySummary;
+}> {
+  // Domain gate: merchant manager of this merchant only.
+  await deps.service.listWebhookEndpoints(actorId, merchantId);
+  const mine = (await deps.repo.listWebhookDeliveries())
+    .map((delivery, index) => ({ delivery, index }))
+    .filter(({ delivery }) => delivery.merchantId === merchantId)
+    .filter(
+      ({ delivery }) =>
+        filters.status === undefined || delivery.status === filters.status,
+    )
+    .filter(
+      ({ delivery }) =>
+        filters.endpointId === undefined ||
+        delivery.endpointId === filters.endpointId,
+    )
+    // Newest first; insertion order breaks same-millisecond ties.
+    .sort(
+      (a, b) =>
+        b.delivery.createdAt.localeCompare(a.delivery.createdAt) ||
+        b.index - a.index,
+    )
+    .map(({ delivery }) => delivery);
+  return {
+    deliveries: mine.slice(0, filters.limit).map(webhookDeliveryView),
+    summary: summarizeWebhookDeliveries(mine),
+  };
+}
+
+/** Replay rejection the route maps straight to an HTTP error. */
+export class WebhookReplayError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "WebhookReplayError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+// Serialize replay+audit appends within this process so two parallel
+// replays cannot fork the audit hash chain between themselves.
+let replayQueue: Promise<unknown> = Promise.resolve();
+function withReplayLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = replayQueue.then(fn, fn);
+  replayQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+/** Stable JSON (sorted keys), matching the domain audit digest. */
+function canonicalAuditJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalAuditJson).join(",")}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalAuditJson(v)}`)
+    .join(",")}}`;
+}
+
+function auditDigest(entry: AuditEntry): string {
+  const { hash: _hash, ...rest } = entry;
+  return createHash("sha256").update(canonicalAuditJson(rest)).digest("hex");
+}
+
+/**
+ * Appends to the domain's hash-chained audit log exactly as the
+ * domain's recordAudit does (prevHash = previous entry's hash, or a
+ * legacy digest anchor). There is no dedicated "webhook_replayed"
+ * AuditAction yet, so the entry uses "webhook_updated" with an
+ * explicit replay note naming both delivery ids.
+ */
+async function appendReplayAudit(
+  repo: Repository,
+  input: {
+    merchantId: string;
+    actorId: string;
+    original: WebhookDelivery;
+    replay: WebhookDelivery;
+    at: string;
+  },
+): Promise<void> {
+  const entries = await repo.listAuditEntries();
+  const last = entries[entries.length - 1];
+  const entry: AuditEntry = {
+    id: randomUUID(),
+    merchantId: input.merchantId,
+    actorId: input.actorId,
+    action: "webhook_updated",
+    orderId: null,
+    driverId: null,
+    amountMinor: null,
+    note:
+      `Webhook delivery replayed: original=${input.original.id} ` +
+      `replay=${input.replay.id} event=${input.original.event} ` +
+      `endpoint=${input.original.endpointId}`,
+    beforeSummary: `delivery=${input.original.id} status=${input.original.status} attempts=${input.original.attempts}`,
+    afterSummary: `delivery=${input.replay.id} status=pending replayOf=${input.original.id}`,
+    prevHash: !last ? null : (last.hash ?? `legacy:${auditDigest(last)}`),
+    at: input.at,
+  };
+  entry.hash = auditDigest(entry);
+  await repo.insertAuditEntry(entry);
+}
+
+/**
+ * Manual replay: creates a NEW pending delivery copying the
+ * original's endpoint, event, and payload (payload.id re-pointed at
+ * the new delivery so receiver deduplication keys on it, exactly
+ * like a fresh enqueue). The original row is never modified. The
+ * caller drains the existing worker, so SSRF checks, signing,
+ * backoff, and auto-disable all apply unchanged. A disabled (or
+ * deleted) endpoint rejects clearly instead of queueing a delivery
+ * that would send to an endpoint the merchant turned off.
+ */
+export async function replayWebhookDelivery(
+  deps: WebhookObservabilityDeps,
+  actorId: string,
+  merchantId: string,
+  deliveryId: string,
+  options: { now?: () => string; idGen?: () => string } = {},
+): Promise<WebhookDelivery> {
+  return withReplayLock(async () => {
+    // Domain gate: merchant manager of this merchant only; also the
+    // tenant-scoped endpoint list the replay must target.
+    const endpoints = await deps.service.listWebhookEndpoints(
+      actorId,
+      merchantId,
+    );
+    const original = (await deps.repo.listWebhookDeliveries()).find(
+      (delivery) =>
+        delivery.id === deliveryId && delivery.merchantId === merchantId,
+    );
+    if (!original) {
+      // Cross-tenant ids land here too: existence is not leaked.
+      throw new WebhookReplayError(
+        404,
+        "NOT_FOUND",
+        `Webhook delivery ${deliveryId} not found`,
+      );
+    }
+    const endpoint = endpoints.find(
+      (candidate) => candidate.id === original.endpointId,
+    );
+    if (!endpoint) {
+      throw new WebhookReplayError(
+        409,
+        "CONFLICT",
+        "Webhook endpoint for this delivery no longer exists; " +
+          "create a new endpoint instead of replaying",
+      );
+    }
+    if (!endpoint.enabled) {
+      throw new WebhookReplayError(
+        409,
+        "CONFLICT",
+        "Webhook endpoint is disabled" +
+          (endpoint.disabledReason ? ` (${endpoint.disabledReason})` : "") +
+          "; re-enable it before replaying a delivery",
+      );
+    }
+    const at = (options.now ?? (() => new Date().toISOString()))();
+    const id = (options.idGen ?? randomUUID)();
+    const payload = JSON.parse(
+      JSON.stringify(original.payload),
+    ) as Record<string, unknown>;
+    payload.id = id;
+    const replay: WebhookDelivery = {
+      id,
+      merchantId,
+      endpointId: original.endpointId,
+      event: original.event,
+      payload,
+      status: "pending",
+      attempts: 0,
+      lastError: null,
+      lastStatusCode: null,
+      nextAttemptAt: null,
+      createdAt: at,
+      deliveredAt: null,
+      lastLatencyMs: null,
+      lastAttemptAt: null,
+      attemptLatenciesMs: [],
+      replayOfDeliveryId: original.id,
+    };
+    await deps.repo.insertWebhookDelivery(replay);
+    await appendReplayAudit(deps.repo, {
+      merchantId,
+      actorId,
+      original,
+      replay,
+      at,
+    });
+    return replay;
+  });
+}
+
+/** Fresh view of one delivery after a drain (replay/test response). */
+export async function webhookDeliveryViewById(
+  repo: Repository,
+  merchantId: string,
+  deliveryId: string,
+): Promise<WebhookDeliveryView | null> {
+  const delivery = (await repo.listWebhookDeliveries()).find(
+    (candidate) =>
+      candidate.id === deliveryId && candidate.merchantId === merchantId,
+  );
+  return delivery ? webhookDeliveryView(delivery) : null;
 }

@@ -110,6 +110,10 @@ export interface AppConfig {
   /** Platform seller identity for invoice tax snapshots (G-31). */
   sellerName: string | null;
   sellerVatNumber: string | null;
+  /** Wave 8 distance-matrix provider (pattern 6): off unless URL set. */
+  distanceProviderUrl: string | null;
+  distanceProviderStyle: "osrm" | "graphhopper";
+  distanceProviderApiKey: string | null;
 }
 
 export class ConfigError extends Error {
@@ -428,6 +432,19 @@ export function loadConfig(
       "SELLER_VAT_NUMBER must be 15 digits starting and ending with 3",
     );
   }
+  const distanceProviderUrl = env.DISTANCE_PROVIDER_URL?.trim()
+    ? env.DISTANCE_PROVIDER_URL.trim() : null;
+  if (distanceProviderUrl !== null) {
+    try { const u = new URL(distanceProviderUrl);
+      if (u.protocol !== "https:" && !(u.protocol === "http:" && nodeEnv !== "production"))
+        problems.push("DISTANCE_PROVIDER_URL must be https (http only outside production)");
+    } catch { problems.push("DISTANCE_PROVIDER_URL must be a valid URL"); }
+  }
+  const distanceProviderStyleRaw = env.DISTANCE_PROVIDER_STYLE?.trim() || "osrm";
+  if (!["osrm","graphhopper"].includes(distanceProviderStyleRaw))
+    problems.push("DISTANCE_PROVIDER_STYLE must be osrm or graphhopper");
+  const distanceProviderStyle = distanceProviderStyleRaw as "osrm"|"graphhopper";
+  const distanceProviderApiKey = env.DISTANCE_PROVIDER_API_KEY ? env.DISTANCE_PROVIDER_API_KEY : null;
   const rateLimitPerMerchantPerMinute = parseIntInRange(
     env,
     "RATE_LIMIT_PER_MERCHANT_PER_MINUTE",
@@ -487,5 +504,8 @@ export function loadConfig(
     paymentWebhookSecret,
     sellerName,
     sellerVatNumber,
+    distanceProviderUrl,
+    distanceProviderStyle,
+    distanceProviderApiKey,
   };
 }

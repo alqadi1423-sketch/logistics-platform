@@ -1,6 +1,7 @@
 export * from "./entities.ts";
 export * from "./csv.ts";
 export * from "./geo.ts";
+export * from "./distance.ts";
 export * from "./barcode.ts";
 export * from "./operations.ts";
 export * from "./errors.ts";

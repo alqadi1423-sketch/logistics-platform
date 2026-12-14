@@ -74,6 +74,12 @@ import type {
   Vehicle,
   InboxAlert,
   SavedFilter,
+  SyncConflict,
+  SyncConflictAction,
+  SyncConflictResolution,
+  UsageEvent,
+  UsageEventType,
+  UsageResource,
 } from "./entities.ts";
 import {
   API_KEY_SCOPES,
@@ -93,10 +99,17 @@ import {
   REASON_CODES_BY_STATUS,
   RETURN_DISPOSITIONS,
   RETURN_INSPECTION_OUTCOMES,
+  effectiveMoneySourceKey,
+  moneySourceKey,
+  usageFromEvents,
   userActive,
   WEBHOOK_EVENT_TYPES,
   webhookEndpointView,
 } from "./entities.ts";
+import {
+  HaversineDistanceProvider,
+  type DistanceProvider,
+} from "./distance.ts";
 import {
   DomainError,
   ForbiddenError,
@@ -136,7 +149,7 @@ import { code128Svg } from "./barcode.ts";
 import {
   buildJournal,
   resolveCashAnomalyThresholds,
-  sequenceRoute,
+  sequenceRouteWithProvider,
   type CashAnomalyThresholds,
   type JournalEntry,
   type JournalEntryInput,
@@ -248,6 +261,14 @@ export interface ServiceOptions {
    * `userIds` scopes a merchant purge (null = platform-wide).
    */
   authTokenRetention?: AuthTokenRetentionPurger;
+  /**
+   * Wave 8 (pattern 6): distance-matrix source for route
+   * suggestions. Default haversine (straight-line). Inject a
+   * configured HttpMatrixDistanceProvider to sequence over road
+   * distances; provider choice is an owner decision, so nothing
+   * here enables a network provider by itself.
+   */
+  distanceProvider?: DistanceProvider;
 }
 
 /** Injected by the API layer (auth store) for retention purges. */
@@ -367,6 +388,19 @@ export interface DeliverOrderInput {
   /** Must be true to accept collecting less than the COD amount. */
   allowPartial?: boolean;
   note?: string | null;
+  /**
+   * Wave 8 (pattern 12): offline-sync guard. When the driver's
+   * device believed the order was in `expectedStatus` and the
+   * server has since moved on, the delivery is rejected AND a
+   * merchant-visible SyncConflict is recorded (never silent).
+   * clientActionId/clientActionAt identify the queued offline
+   * action for that conflict record.
+   */
+  expectedStatus?: OrderStatus;
+  clientActionId?: string | null;
+  clientActionAt?: string | null;
+  /** Wave 8: caller-supplied money source key for the COD collection. */
+  sourceKey?: string;
 }
 
 export interface DeliveryResult {
@@ -529,6 +563,8 @@ export interface RouteSuggestionStop {
   branchId: string | null;
   legDistanceMeters: number;
   cumulativeDistanceMeters: number;
+  /** Leg travel time when the distance provider supplies it. */
+  legDurationSeconds: number | null;
 }
 
 export interface RouteSuggestion {
@@ -539,7 +575,11 @@ export interface RouteSuggestion {
   suggestionOnly: true;
   startLocation: GeoPoint | null;
   stops: RouteSuggestionStop[];
+  /** Distance provider that produced the matrix (pattern 6). */
+  distanceProvider: string;
   totalDistanceMeters: number;
+  /** Sum of leg durations; null when any leg duration is unknown. */
+  totalDurationSeconds: number | null;
   nearestNeighborDistanceMeters: number;
   improvementMeters: number;
   /** Eligible orders with no dropoff coordinates, never guessed. */
@@ -1047,6 +1087,65 @@ export interface UsageSummary {
   staffSeats: number;
 }
 
+/** Wave 8 (pattern 5): outcome of an idempotent usage backfill. */
+export interface UsageBackfillResult {
+  merchantId: string;
+  /** Events inserted by this call (0 when already backfilled). */
+  inserted: number;
+  /** Total usage events for the merchant after the call. */
+  totalEvents: number;
+}
+
+/** Wave 8: usage recomputed from the event ledger for a period. */
+export interface RecomputedUsage extends UsageSummary {
+  source: "usage_events" | "entity_fallback";
+  eventCount: number;
+}
+
+/** Wave 8 (patterns 11/9): derived-balance verification result. */
+export interface MoneyLedgerVerification {
+  merchantId: string;
+  checkedAt: string;
+  /** No outstanding discrepancies and no duplicate source keys. */
+  healthy: boolean;
+  drivers: {
+    driverId: string;
+    /** Outstanding recomputed counting each source key once. */
+    derivedOutstandingMinor: number;
+    /** Outstanding as summaries/reports compute it (raw row sums). */
+    reportedOutstandingMinor: number;
+    differenceMinor: number;
+  }[];
+  /** Drivers whose derived and reported outstanding disagree. */
+  discrepancies: {
+    driverId: string;
+    derivedOutstandingMinor: number;
+    reportedOutstandingMinor: number;
+    differenceMinor: number;
+  }[];
+  duplicateSourceKeys: {
+    sourceKey: string;
+    count: number;
+    movements: { type: string; id: string }[];
+  }[];
+  /**
+   * Movement totals vs audit-entry totals per type. A mismatch
+   * means a movement row was altered/added outside the service
+   * (or predates audit coverage); informational next to the
+   * outstanding discrepancies, never silently ignored.
+   */
+  auditChecks: {
+    type: string;
+    movementsMinor: number;
+    auditMinor: number;
+    differenceMinor: number;
+    ok: boolean;
+  }[];
+  movementCounts: Record<string, number>;
+  /** Legacy rows whose source key is derived, not stored. */
+  legacyDerivedSourceKeys: number;
+}
+
 export interface MerchantSubscriptionView {
   merchantId: string;
   /** Null for admin-onboarded merchants with no plan assigned yet. */
@@ -1163,6 +1262,7 @@ export class LogisticsService {
   sellerVatNumber: string | null;
   paymentProvider: string | null;
   authTokenRetention: AuthTokenRetentionPurger | null;
+  distanceProvider: DistanceProvider;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
@@ -1201,6 +1301,8 @@ export class LogisticsService {
     this.sellerVatNumber = options.sellerVatNumber?.trim() || null;
     this.paymentProvider = options.paymentProvider?.trim() || null;
     this.authTokenRetention = options.authTokenRetention ?? null;
+    this.distanceProvider =
+      options.distanceProvider ?? new HaversineDistanceProvider();
     // Serialize mutating operations within this process so concurrent
     // calls cannot interleave check-then-write sequences (bootstrap
     // twice, double delivery, parallel handovers exceeding cash).
@@ -1220,7 +1322,6 @@ export class LogisticsService {
       "createMerchant",
       "assignOrder",
       "unassignOrder",
-      "advanceOrderStatus",
       "rotateOrderTrackingToken",
       "resetOrderConfirmationCode",
       "editOrder",
@@ -1314,6 +1415,10 @@ export class LogisticsService {
       "createSavedFilter",
       "deleteSavedFilter",
       "importMerchantConfig",
+      // Wave 8 mutations.
+      "resolveSyncConflict",
+      "recordSyncConflict",
+      "backfillUsageEvents",
     ] as const;
     const queueOnly = [
       // deliverOrder manages its own transactions (G-08): a failed
@@ -1321,6 +1426,11 @@ export class LogisticsService {
       // even though delivery is rejected, while a successful
       // delivery commits proof + COD + status atomically.
       "deliverOrder",
+      // advanceOrderStatus manages its own transaction (Wave 8): a
+      // sync-conflict record must COMMIT even though the stale
+      // driver action is then rejected; the successful path still
+      // runs in one transaction inside the method.
+      "advanceOrderStatus",
       "createUser",
       "createDriver",
       "createOrder",
@@ -1464,6 +1574,15 @@ export class LogisticsService {
     };
     await this.repo.transaction(async () => {
       await this.repo.insertUser(user);
+      await this.recordUsageEvent({
+        merchantId,
+        type: "staff_seat_created",
+        resource: "staffSeats",
+        entityId: user.id,
+        quantity: 1,
+        at: user.createdAt,
+        sourceKey: `staff_seat_created:${user.id}`,
+      });
     });
     return user;
   }
@@ -1528,6 +1647,15 @@ export class LogisticsService {
     await this.repo.transaction(async () => {
       await this.repo.insertUser(user);
       await this.repo.insertDriver(driver);
+      await this.recordUsageEvent({
+        merchantId,
+        type: "driver_activated",
+        resource: "drivers",
+        entityId: driver.id,
+        quantity: 1,
+        at,
+        sourceKey: `driver_activated:${driver.id}:initial`,
+      });
     });
     return driver;
   }
@@ -1663,6 +1791,7 @@ export class LogisticsService {
     if (target.role === "driver") {
       const driver = await this.repo.getDriverByUserId(target.id);
       if (driver) {
+        const wasActive = driver.active;
         await this.repo.updateDriver({
           ...driver,
           active: false,
@@ -1674,7 +1803,38 @@ export class LogisticsService {
           locationSharing: false,
         });
         await this.repo.deleteDriverLocation(driver.id);
+        if (wasActive) {
+          await this.recordUsageEvent({
+            merchantId,
+            type: "driver_deactivated",
+            resource: "drivers",
+            entityId: driver.id,
+            quantity: -1,
+            at,
+            sourceKey: this.usageOccurrenceKey(
+              "driver_deactivated",
+              driver.id,
+            ),
+          });
+        }
       }
+    }
+    if (
+      target.role === "merchant_manager" ||
+      target.role === "merchant_staff"
+    ) {
+      await this.recordUsageEvent({
+        merchantId,
+        type: "staff_seat_deactivated",
+        resource: "staffSeats",
+        entityId: target.id,
+        quantity: -1,
+        at,
+        sourceKey: this.usageOccurrenceKey(
+          "staff_seat_deactivated",
+          target.id,
+        ),
+      });
     }
     await this.recordAudit({
       merchantId,
@@ -1711,6 +1871,23 @@ export class LogisticsService {
       disabledReason: null,
     };
     await this.repo.updateUser(updated);
+    if (
+      target.role === "merchant_manager" ||
+      target.role === "merchant_staff"
+    ) {
+      await this.recordUsageEvent({
+        merchantId,
+        type: "staff_seat_reactivated",
+        resource: "staffSeats",
+        entityId: target.id,
+        quantity: 1,
+        at,
+        sourceKey: this.usageOccurrenceKey(
+          "staff_seat_reactivated",
+          target.id,
+        ),
+      });
+    }
     await this.recordAudit({
       merchantId,
       actorId: actor.id,
@@ -1827,6 +2004,18 @@ export class LogisticsService {
         });
       }
     }
+    await this.recordUsageEvent({
+      merchantId,
+      type: active ? "driver_activated" : "driver_deactivated",
+      resource: "drivers",
+      entityId: driver.id,
+      quantity: active ? 1 : -1,
+      at,
+      sourceKey: this.usageOccurrenceKey(
+        active ? "driver_activated" : "driver_deactivated",
+        driver.id,
+      ),
+    });
     await this.recordAudit({
       merchantId,
       actorId: actor.id,
@@ -2129,6 +2318,15 @@ export class LogisticsService {
       updatedAt: at,
     };
     await this.repo.insertOrder(order);
+    await this.recordUsageEvent({
+      merchantId,
+      type: "order_created",
+      resource: "orders",
+      entityId: order.id,
+      quantity: 1,
+      at,
+      sourceKey: `order_created:${order.id}`,
+    });
     // The customer notification carries the tracking token and the
     // confirmation code: that message is how the customer receives
     // both. The dispatcher scrubs them from the stored payload after
@@ -3205,7 +3403,131 @@ export class LogisticsService {
    * (approveDeliveryRetry), and cancelling from failed is only
    * possible as that manager decision once the cap is exhausted.
    */
+  /**
+   * Wave 8 (pattern 12) wrapper: a driver action that conflicts
+   * with newer server state is rejected AND recorded as a
+   * merchant-visible SyncConflict — never silently dropped or
+   * last-write-wins. Two signals count as a conflict:
+   * - the caller supplied expectedStatus (the status the offline
+   *   device believed current) and the server has moved on;
+   * - the assigned driver attempts a transition that is invalid
+   *   from the current server status (classic offline replay
+   *   arriving after delivery/cancellation/return).
+   * The conflict row commits in its own transaction before the
+   * rejection is thrown; the successful path runs in one
+   * transaction exactly as before.
+   */
   async advanceOrderStatus(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    to: OrderStatus,
+    note?:
+      | string
+      | null
+      | { reasonCode?: OrderReasonCode; note?: string | null },
+    options?: {
+      reasonCode?: OrderReasonCode;
+      expectedStatus?: OrderStatus;
+      clientActionId?: string | null;
+      clientActionAt?: string | null;
+    },
+  ): Promise<Order> {
+    if (!ORDER_STATUSES.includes(to)) {
+      throw new ValidationError(`Unknown order status: ${String(to)}`);
+    }
+    if (
+      options?.expectedStatus !== undefined &&
+      !ORDER_STATUSES.includes(options.expectedStatus)
+    ) {
+      throw new ValidationError(
+        `Unknown expectedStatus: ${String(options.expectedStatus)}`,
+      );
+    }
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (
+      options?.expectedStatus !== undefined &&
+      options.expectedStatus !== order.status
+    ) {
+      const conflict = await this.recordSyncConflictInternal({
+        merchantId,
+        actor,
+        order,
+        action: "advance_status",
+        attemptedStatus: to,
+        expectedStatus: options.expectedStatus,
+        clientActionId: options.clientActionId ?? null,
+        clientActionAt: options.clientActionAt ?? null,
+        detail:
+          `Offline action expected order status ${options.expectedStatus} ` +
+          `but server status is ${order.status}; attempted ${to} rejected`,
+      });
+      throw new DomainError(
+        "SYNC_CONFLICT",
+        `Stale offline action: expected order status ` +
+          `${options.expectedStatus} but server status is ` +
+          `${order.status}; conflict ${conflict.id} recorded for ` +
+          "merchant review",
+        {
+          messageAr:
+            "تعارض مزامنة: تغيّرت حالة الطلب على الخادم؛ سُجّل التعارض لمراجعة المتجر.",
+          details: {
+            conflictId: conflict.id,
+            expectedStatus: options.expectedStatus,
+            serverStatus: order.status,
+            attemptedStatus: to,
+          },
+        },
+      );
+    }
+    if (to !== "assigned" && to !== "new") {
+      try {
+        assertTransition(order.status, to);
+      } catch (error) {
+        if (actor.role === "driver") {
+          const driver = await this.repo.getDriverByUserId(actor.id);
+          if (driver && order.driverId === driver.id) {
+            const conflict = await this.recordSyncConflictInternal({
+              merchantId,
+              actor,
+              order,
+              action: "advance_status",
+              attemptedStatus: to,
+              expectedStatus: options?.expectedStatus ?? null,
+              clientActionId: options?.clientActionId ?? null,
+              clientActionAt: options?.clientActionAt ?? null,
+              detail:
+                `Driver action ${to} is invalid from server status ` +
+                `${order.status} (offline replay against newer state)`,
+            });
+            const rejection = new ValidationError(
+              `Invalid order transition: ${order.status} -> ${to}`,
+            );
+            rejection.details = {
+              conflictId: conflict.id,
+              serverStatus: order.status,
+              attemptedStatus: to,
+            };
+            throw rejection;
+          }
+        }
+        throw error;
+      }
+    }
+    return this.repo.transaction(() =>
+      this.advanceOrderStatusInternal(
+        actorId,
+        merchantId,
+        orderId,
+        to,
+        note,
+        options,
+      ),
+    );
+  }
+
+  private async advanceOrderStatusInternal(
     actorId: string,
     merchantId: string,
     orderId: string,
@@ -3673,7 +3995,79 @@ export class LogisticsService {
     if (!driver.active) {
       throw new ForbiddenError("Driver is not active");
     }
-    assertTransition(order.status, "delivered");
+    // Wave 8 (pattern 12): stale offline delivery vs newer server
+    // state is surfaced as a merchant-visible conflict, and the
+    // cash/proof in the queued action is never applied silently.
+    if (
+      input.expectedStatus !== undefined &&
+      !ORDER_STATUSES.includes(input.expectedStatus)
+    ) {
+      throw new ValidationError(
+        `Unknown expectedStatus: ${String(input.expectedStatus)}`,
+      );
+    }
+    if (
+      input.expectedStatus !== undefined &&
+      input.expectedStatus !== order.status
+    ) {
+      const conflict = await this.recordSyncConflictInternal({
+        merchantId,
+        actor,
+        order,
+        action: "deliver_order",
+        attemptedStatus: "delivered",
+        expectedStatus: input.expectedStatus,
+        clientActionId: input.clientActionId ?? null,
+        clientActionAt: input.clientActionAt ?? null,
+        detail:
+          `Offline delivery expected order status ` +
+          `${input.expectedStatus} but server status is ` +
+          `${order.status}; delivery and COD collection rejected`,
+      });
+      throw new DomainError(
+        "SYNC_CONFLICT",
+        `Stale offline delivery: expected order status ` +
+          `${input.expectedStatus} but server status is ` +
+          `${order.status}; conflict ${conflict.id} recorded for ` +
+          "merchant review",
+        {
+          messageAr:
+            "تعارض مزامنة: تغيّرت حالة الطلب على الخادم؛ سُجّل التعارض لمراجعة المتجر.",
+          details: {
+            conflictId: conflict.id,
+            expectedStatus: input.expectedStatus,
+            serverStatus: order.status,
+            attemptedStatus: "delivered",
+          },
+        },
+      );
+    }
+    try {
+      assertTransition(order.status, "delivered");
+    } catch (error) {
+      const conflict = await this.recordSyncConflictInternal({
+        merchantId,
+        actor,
+        order,
+        action: "deliver_order",
+        attemptedStatus: "delivered",
+        expectedStatus: input.expectedStatus ?? null,
+        clientActionId: input.clientActionId ?? null,
+        clientActionAt: input.clientActionAt ?? null,
+        detail:
+          `Driver delivery is invalid from server status ` +
+          `${order.status} (offline replay against newer state)`,
+      });
+      const rejection = new ValidationError(
+        `Invalid order transition: ${order.status} -> delivered`,
+      );
+      rejection.details = {
+        conflictId: conflict.id,
+        serverStatus: order.status,
+        attemptedStatus: "delivered",
+      };
+      throw rejection;
+    }
     if (order.status !== "in_transit") {
       throw new ValidationError(
         `Order must be in_transit to deliver, currently ${order.status}`,
@@ -3902,6 +4296,11 @@ export class LogisticsService {
             : 0,
         deliveredItems: deliveredItems ?? undefined,
       };
+      cod.sourceKey = this.requireMoneySourceKey(
+        input.sourceKey,
+        "cod_collection",
+        cod.id,
+      );
       await this.repo.insertCodCollection(cod);
       await this.recordAudit({
         merchantId,
@@ -4384,6 +4783,243 @@ export class LogisticsService {
     };
   }
 
+  /**
+   * Wave 8 (patterns 11/9): every money movement carries a source
+   * key unique per merchant. Callers may supply one (their own
+   * idempotency key for the cash event, so a retry through any
+   * path is rejected as DUPLICATE_SOURCE_KEY by the repository);
+   * otherwise it derives deterministically from type + entity id.
+   */
+  private requireMoneySourceKey(
+    supplied: string | undefined,
+    type: Parameters<typeof moneySourceKey>[0],
+    entityId: string,
+  ): string {
+    if (supplied === undefined) {
+      return moneySourceKey(type, entityId);
+    }
+    const key = requireText(supplied, "sourceKey", 128);
+    if (!/^[A-Za-z0-9][A-Za-z0-9:_.-]*$/.test(key)) {
+      throw new ValidationError(
+        "sourceKey must match [A-Za-z0-9][A-Za-z0-9:_.-]*",
+      );
+    }
+    return key;
+  }
+
+  /**
+   * Derived-balance verification (patterns 11/9): recomputes each
+   * driver's cash outstanding from the money movements counting
+   * every source key ONCE, and compares it with the reported
+   * outstanding (raw row sums, as summaries compute them). A
+   * duplicated movement therefore shows up as a discrepancy plus
+   * its duplicate source key; altered amounts show up in the
+   * audit-total checks. Empty discrepancies + no duplicates =
+   * healthy. Read-only; manager or platform admin.
+   */
+  async verifyMoneyLedger(
+    actorId: string,
+    merchantId: string,
+  ): Promise<MoneyLedgerVerification> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    const [
+      collections,
+      handovers,
+      adjustments,
+      debtCollections,
+      writeOffs,
+      earnings,
+      drivers,
+      audit,
+    ] = await Promise.all([
+      this.repo.listCodCollectionsByMerchant(merchantId),
+      this.repo.listCodHandoversByMerchant(merchantId),
+      this.repo.listCashAdjustmentsByMerchant(merchantId),
+      this.repo.listDebtCollectionsByMerchant(merchantId),
+      this.repo.listDebtWriteOffsByMerchant(merchantId),
+      this.repo.listDriverEarningsByMerchant(merchantId),
+      this.repo.listDriversByMerchant(merchantId),
+      this.repo.listAuditEntriesByMerchant(merchantId),
+    ]);
+
+    interface Movement {
+      type: string;
+      id: string;
+      sourceKey: string;
+      storedSourceKey: boolean;
+      driverId: string | null;
+      /** Signed effect on driver cash outstanding; null = none. */
+      outstandingEffectMinor: number | null;
+      /** Amount compared against the audit total for its type. */
+      auditAmountMinor: number;
+    }
+    const movements: Movement[] = [
+      ...collections.map((row) => ({
+        type: "cod_collection",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("cod_collection", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: row.driverId,
+        outstandingEffectMinor: row.collectedMinor,
+        auditAmountMinor: row.collectedMinor,
+      })),
+      ...handovers.map((row) => ({
+        type: "cod_handover",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("cod_handover", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: row.driverId,
+        outstandingEffectMinor: -row.amountMinor,
+        auditAmountMinor: row.amountMinor,
+      })),
+      ...adjustments.map((row) => ({
+        type: "cash_adjustment",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("cash_adjustment", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: row.driverId,
+        outstandingEffectMinor: row.amountMinor,
+        auditAmountMinor: row.amountMinor,
+      })),
+      ...debtCollections.map((row) => ({
+        type: "debt_collection",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("debt_collection", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: row.collectedBy === "driver" ? row.driverId : null,
+        outstandingEffectMinor:
+          row.collectedBy === "driver" ? row.amountMinor : null,
+        auditAmountMinor: row.amountMinor,
+      })),
+      ...writeOffs.map((row) => ({
+        type: "debt_write_off",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("debt_write_off", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: null,
+        outstandingEffectMinor: null,
+        auditAmountMinor: row.amountMinor,
+      })),
+      ...earnings.map((row) => ({
+        type: "driver_earning",
+        id: row.id,
+        sourceKey: effectiveMoneySourceKey("driver_earning", row),
+        storedSourceKey: Boolean(row.sourceKey?.trim()),
+        driverId: row.driverId,
+        // Earnings are pay payable, not cash in hand.
+        outstandingEffectMinor: null,
+        auditAmountMinor: row.amountMinor,
+      })),
+    ];
+
+    const bySourceKey = new Map<string, Movement[]>();
+    for (const movement of movements) {
+      const group = bySourceKey.get(movement.sourceKey) ?? [];
+      group.push(movement);
+      bySourceKey.set(movement.sourceKey, group);
+    }
+    const duplicateSourceKeys = [...bySourceKey.entries()]
+      .filter(([, group]) => group.length > 1)
+      .map(([sourceKey, group]) => ({
+        sourceKey,
+        count: group.length,
+        movements: group.map((movement) => ({
+          type: movement.type,
+          id: movement.id,
+        })),
+      }))
+      .sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
+
+    const driverIds = new Set<string>(drivers.map((driver) => driver.id));
+    for (const movement of movements) {
+      if (movement.driverId !== null) driverIds.add(movement.driverId);
+    }
+    const seenSourceKeys = new Set<string>();
+    const derived = new Map<string, number>();
+    const reported = new Map<string, number>();
+    for (const movement of movements) {
+      if (
+        movement.driverId === null ||
+        movement.outstandingEffectMinor === null
+      ) {
+        continue;
+      }
+      reported.set(
+        movement.driverId,
+        (reported.get(movement.driverId) ?? 0) +
+          movement.outstandingEffectMinor,
+      );
+      if (!seenSourceKeys.has(movement.sourceKey)) {
+        seenSourceKeys.add(movement.sourceKey);
+        derived.set(
+          movement.driverId,
+          (derived.get(movement.driverId) ?? 0) +
+            movement.outstandingEffectMinor,
+        );
+      }
+    }
+    const driverRows = [...driverIds].sort().map((driverId) => {
+      const derivedOutstandingMinor = derived.get(driverId) ?? 0;
+      const reportedOutstandingMinor = reported.get(driverId) ?? 0;
+      return {
+        driverId,
+        derivedOutstandingMinor,
+        reportedOutstandingMinor,
+        differenceMinor:
+          derivedOutstandingMinor - reportedOutstandingMinor,
+      };
+    });
+    const discrepancies = driverRows.filter(
+      (row) => row.differenceMinor !== 0,
+    );
+
+    const auditActionByType: Record<string, string> = {
+      cod_collection: "cod_collected",
+      cod_handover: "cod_handed_over",
+      cash_adjustment: "cash_adjustment_recorded",
+      debt_collection: "debt_collected",
+      debt_write_off: "debt_written_off",
+      driver_earning: "driver_pay_recorded",
+    };
+    const auditChecks = Object.entries(auditActionByType).map(
+      ([type, action]) => {
+        const movementsMinor = movements
+          .filter((movement) => movement.type === type)
+          .reduce((sum, movement) => sum + movement.auditAmountMinor, 0);
+        const auditMinor = audit
+          .filter((entry) => entry.action === action)
+          .reduce((sum, entry) => sum + (entry.amountMinor ?? 0), 0);
+        return {
+          type,
+          movementsMinor,
+          auditMinor,
+          differenceMinor: movementsMinor - auditMinor,
+          ok: movementsMinor === auditMinor,
+        };
+      },
+    );
+
+    const movementCounts: Record<string, number> = {};
+    for (const movement of movements) {
+      movementCounts[movement.type] =
+        (movementCounts[movement.type] ?? 0) + 1;
+    }
+    return {
+      merchantId,
+      checkedAt: this.now(),
+      healthy:
+        discrepancies.length === 0 && duplicateSourceKeys.length === 0,
+      drivers: driverRows,
+      discrepancies,
+      duplicateSourceKeys,
+      auditChecks,
+      movementCounts,
+      legacyDerivedSourceKeys: movements.filter(
+        (movement) => !movement.storedSourceKey,
+      ).length,
+    };
+  }
+
   /** Records the driver's own last known location. */
   async recordDriverLocation(
     actorId: string,
@@ -4591,7 +5227,12 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     driverId: string,
-    input: { amountMinor: number; note?: string | null },
+    input: {
+      amountMinor: number;
+      note?: string | null;
+      /** Wave 8: caller-supplied money source key (idempotency). */
+      sourceKey?: string;
+    },
   ): Promise<CodHandover> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     if (actor.role !== "merchant_manager") {
@@ -4634,6 +5275,11 @@ export class LogisticsService {
       disputeResolvedAt: null,
       disputeResolvedBy: null,
     };
+    handover.sourceKey = this.requireMoneySourceKey(
+      input.sourceKey,
+      "cod_handover",
+      handover.id,
+    );
     await this.repo.insertCodHandover(handover);
     await this.recordAudit({
       merchantId,
@@ -4897,6 +5543,8 @@ export class LogisticsService {
       note?: string | null;
       handoverId?: string | null;
       collectionId?: string | null;
+      /** Wave 8: caller-supplied money source key (idempotency). */
+      sourceKey?: string;
     },
   ): Promise<CashAdjustment> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
@@ -4916,6 +5564,8 @@ export class LogisticsService {
       note?: string | null;
       handoverId?: string | null;
       collectionId?: string | null;
+      /** Wave 8: caller-supplied money source key (idempotency). */
+      sourceKey?: string;
     },
   ): Promise<CashAdjustment> {
     const kinds: readonly CashAdjustmentKind[] = [
@@ -5037,6 +5687,11 @@ export class LogisticsService {
       status: "approved",
       at,
     };
+    adjustment.sourceKey = this.requireMoneySourceKey(
+      input.sourceKey,
+      "cash_adjustment",
+      adjustment.id,
+    );
     await this.repo.insertCashAdjustment(adjustment);
     await this.recordAudit({
       merchantId,
@@ -5078,7 +5733,12 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     handoverId: string,
-    input: { amountMinor?: number; reason: string; note?: string | null },
+    input: {
+      amountMinor?: number;
+      reason: string;
+      note?: string | null;
+      sourceKey?: string;
+    },
   ): Promise<CashAdjustment> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
     const handover = await this.requireHandoverInMerchant(
@@ -5113,6 +5773,7 @@ export class LogisticsService {
       reason: input.reason,
       note: input.note,
       handoverId: handover.id,
+      sourceKey: input.sourceKey,
     });
   }
 
@@ -5269,6 +5930,8 @@ export class LogisticsService {
       collectedBy: "driver" | "manager";
       driverId?: string | null;
       note?: string | null;
+      /** Wave 8: caller-supplied money source key (idempotency). */
+      sourceKey?: string;
     },
   ): Promise<DebtCollection> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
@@ -5316,6 +5979,11 @@ export class LogisticsService {
       note: optionalText(input.note, "note", LIMITS.note),
       at,
     };
+    collection.sourceKey = this.requireMoneySourceKey(
+      input.sourceKey,
+      "debt_collection",
+      collection.id,
+    );
     await this.repo.insertDebtCollection(collection);
     await this.recordAudit({
       merchantId,
@@ -5358,7 +6026,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     orderId: string,
-    input: { amountMinor: number; reason: string },
+    input: { amountMinor: number; reason: string; sourceKey?: string },
   ): Promise<DebtWriteOff> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
     await this.assertFinancialPeriodOpen(merchantId, this.now());
@@ -5380,6 +6048,11 @@ export class LogisticsService {
       recordedBy: actor.id,
       at,
     };
+    writeOff.sourceKey = this.requireMoneySourceKey(
+      input.sourceKey,
+      "debt_write_off",
+      writeOff.id,
+    );
     await this.repo.insertDebtWriteOff(writeOff);
     await this.recordAudit({
       merchantId,
@@ -5608,6 +6281,238 @@ export class LogisticsService {
       throw new ForbiddenError("Only a merchant manager can read the audit log");
     }
     return this.repo.listAuditEntriesByMerchant(merchantId);
+  }
+
+  // ---- Wave 8: offline sync conflicts (pattern 12) -------------------
+
+  /**
+   * Records a conflict row + audit entry atomically. Idempotent on
+   * (merchant, actor, clientActionId): replaying the same queued
+   * offline action returns the existing conflict instead of
+   * flooding the merchant with duplicates.
+   */
+  private async recordSyncConflictInternal(input: {
+    merchantId: string;
+    actor: User;
+    order: Order | null;
+    driverId?: string | null;
+    action: SyncConflictAction;
+    attemptedStatus: OrderStatus | null;
+    expectedStatus: OrderStatus | null;
+    clientActionId: string | null;
+    clientActionAt: string | null;
+    detail: string;
+  }): Promise<SyncConflict> {
+    const clientActionId = optionalText(
+      input.clientActionId,
+      "clientActionId",
+      128,
+    );
+    const clientActionAt = optionalTimestamp(
+      input.clientActionAt,
+      "clientActionAt",
+    );
+    if (clientActionId !== null) {
+      const existing = (
+        await this.repo.listSyncConflictsByMerchant(input.merchantId)
+      ).find(
+        (candidate) =>
+          candidate.actorId === input.actor.id &&
+          candidate.clientActionId === clientActionId,
+      );
+      if (existing) return existing;
+    }
+    const driverId =
+      input.driverId ??
+      (input.actor.role === "driver"
+        ? ((await this.repo.getDriverByUserId(input.actor.id))?.id ?? null)
+        : (input.order?.driverId ?? null));
+    const at = this.now();
+    const conflict: SyncConflict = {
+      id: this.idGen(),
+      merchantId: input.merchantId,
+      driverId,
+      actorId: input.actor.id,
+      orderId: input.order?.id ?? null,
+      action: input.action,
+      attemptedStatus: input.attemptedStatus,
+      expectedStatus: input.expectedStatus,
+      serverStatus: input.order?.status ?? null,
+      clientActionId,
+      clientActionAt,
+      detail: requireText(input.detail, "detail", LIMITS.reason),
+      status: "open",
+      resolution: null,
+      resolutionNote: null,
+      resolvedBy: null,
+      resolvedAt: null,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.repo.transaction(async () => {
+      await this.repo.insertSyncConflict(conflict);
+      await this.recordAudit({
+        merchantId: input.merchantId,
+        actorId: input.actor.id,
+        action: "sync_conflict_recorded",
+        orderId: conflict.orderId,
+        driverId: conflict.driverId,
+        amountMinor: null,
+        note: conflict.detail,
+        at,
+      });
+    });
+    return conflict;
+  }
+
+  /**
+   * Explicit conflict report for conflicts detected outside the
+   * domain transitions (e.g. the API idempotency layer seeing a
+   * replayed key with a different request). The reporting actor
+   * must belong to the merchant; a driver can only report their
+   * own actions/orders.
+   */
+  async recordSyncConflict(
+    actorId: string,
+    merchantId: string,
+    input: {
+      orderId?: string | null;
+      action?: SyncConflictAction;
+      attemptedStatus?: OrderStatus | null;
+      expectedStatus?: OrderStatus | null;
+      clientActionId?: string | null;
+      clientActionAt?: string | null;
+      detail: string;
+    },
+  ): Promise<SyncConflict> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const action = input.action ?? "offline_action";
+    if (
+      action !== "advance_status" &&
+      action !== "deliver_order" &&
+      action !== "offline_action"
+    ) {
+      throw new ValidationError(`Unknown sync conflict action: ${String(action)}`);
+    }
+    for (const [field, value] of [
+      ["attemptedStatus", input.attemptedStatus],
+      ["expectedStatus", input.expectedStatus],
+    ] as const) {
+      if (value != null && !ORDER_STATUSES.includes(value)) {
+        throw new ValidationError(`Unknown ${field}: ${String(value)}`);
+      }
+    }
+    let order: Order | null = null;
+    if (input.orderId != null) {
+      order = await this.requireOrderInMerchant(merchantId, input.orderId);
+      await this.requireOrderVisibility(actor, order);
+    }
+    return this.recordSyncConflictInternal({
+      merchantId,
+      actor,
+      order,
+      action,
+      attemptedStatus: input.attemptedStatus ?? null,
+      expectedStatus: input.expectedStatus ?? null,
+      clientActionId: input.clientActionId ?? null,
+      clientActionAt: input.clientActionAt ?? null,
+      detail: input.detail,
+    });
+  }
+
+  /** Merchant-visible conflict queue (manager or platform admin). */
+  async listSyncConflicts(
+    actorId: string,
+    merchantId: string,
+    options: { status?: SyncConflict["status"] } = {},
+  ): Promise<SyncConflict[]> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    if (
+      options.status !== undefined &&
+      options.status !== "open" &&
+      options.status !== "resolved"
+    ) {
+      throw new ValidationError('status must be "open" or "resolved"');
+    }
+    const conflicts =
+      await this.repo.listSyncConflictsByMerchant(merchantId);
+    return conflicts
+      .filter(
+        (conflict) =>
+          options.status === undefined ||
+          conflict.status === options.status,
+      )
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  /**
+   * Human resolution of a sync conflict (manager or platform
+   * admin), audited. Resolutions:
+   * - accept_server: server state stands; the offline action is
+   *   abandoned (cash/proof in it must be handled out of band if
+   *   the driver physically collected — the note should say how).
+   * - retry_action: guidance for the driver to redo the action
+   *   against current server state; nothing is replayed here.
+   * - dismiss: not a real conflict; a note is required.
+   */
+  async resolveSyncConflict(
+    actorId: string,
+    merchantId: string,
+    conflictId: string,
+    input: { resolution: SyncConflictResolution; note?: string | null },
+  ): Promise<SyncConflict> {
+    const actor = await this.requireManagerOrPlatformAdmin(
+      actorId,
+      merchantId,
+    );
+    const resolutions: readonly SyncConflictResolution[] = [
+      "accept_server",
+      "retry_action",
+      "dismiss",
+    ];
+    if (!resolutions.includes(input.resolution)) {
+      throw new ValidationError(
+        `resolution must be one of ${resolutions.join(", ")}`,
+      );
+    }
+    const note = optionalText(input.note, "note", LIMITS.note);
+    if (input.resolution === "dismiss" && note === null) {
+      throw new ValidationError("Dismissing a sync conflict requires a note");
+    }
+    const conflict = await this.repo.getSyncConflict(conflictId);
+    if (!conflict) {
+      throw new NotFoundError(`Sync conflict ${conflictId} not found`);
+    }
+    if (conflict.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Sync conflict belongs to a different merchant",
+      );
+    }
+    if (conflict.status === "resolved") {
+      throw new ValidationError("Sync conflict is already resolved");
+    }
+    const at = this.now();
+    const updated: SyncConflict = {
+      ...conflict,
+      status: "resolved",
+      resolution: input.resolution,
+      resolutionNote: note,
+      resolvedBy: actor.id,
+      resolvedAt: at,
+      updatedAt: at,
+    };
+    await this.repo.updateSyncConflict(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "sync_conflict_resolved",
+      orderId: conflict.orderId,
+      driverId: conflict.driverId,
+      amountMinor: null,
+      note: `${input.resolution}${note ? `: ${note}` : ""}`,
+      at,
+    });
+    return updated;
   }
 
   /**
@@ -6824,6 +7729,15 @@ export class LogisticsService {
       await this.repo.insertMerchant(merchant);
       await this.repo.insertUser(manager);
       await this.repo.insertSubscription(subscription);
+      await this.recordUsageEvent({
+        merchantId: merchant.id,
+        type: "staff_seat_created",
+        resource: "staffSeats",
+        entityId: manager.id,
+        quantity: 1,
+        at,
+        sourceKey: `staff_seat_created:${manager.id}`,
+      });
     });
     return { merchant, manager, subscription };
   }
@@ -6962,23 +7876,343 @@ export class LogisticsService {
     return { checked: subscriptions.length, changed };
   }
 
-  private async usageInternal(
+  /**
+   * Wave 8 (pattern 5): appends one usage event. Live events are
+   * recorded in the same transaction as the entity change they
+   * measure, so the ledger can never count an order/driver/seat
+   * that rolled back (or miss one that committed).
+   */
+  private async recordUsageEvent(input: {
+    merchantId: string;
+    type: UsageEventType;
+    resource: UsageResource;
+    entityId: string;
+    quantity: number;
+    at: string;
+    sourceKey: string;
+    origin?: "live" | "backfill";
+  }): Promise<void> {
+    await this.repo.insertUsageEvent({
+      id: this.idGen(),
+      merchantId: input.merchantId,
+      type: input.type,
+      resource: input.resource,
+      entityId: input.entityId,
+      quantity: input.quantity,
+      sourceKey: input.sourceKey,
+      origin: input.origin ?? "live",
+      at: input.at,
+      recordedAt: this.now(),
+    });
+  }
+
+  /** Unique source key for a repeatable toggle (activate/deactivate). */
+  private usageOccurrenceKey(type: UsageEventType, entityId: string): string {
+    return `${type}:${entityId}:${this.idGen()}`;
+  }
+
+  /**
+   * Idempotent backfill of the usage ledger from existing entities
+   * (pattern 5). Orders get one order_created event each; drivers
+   * and staff seats get creation (+1) and, when currently inactive,
+   * deactivation (-1) so the net equals today's active count.
+   * Entities that already have events are reconciled by net delta
+   * instead (a legacy driver deactivated after Wave 8 has a -1 with
+   * no +1; backfill adds the missing +1 at creation time). Running
+   * it again inserts nothing: deterministic source keys plus the
+   * repository uniqueness check make repeats no-ops.
+   * Historical toggle sequences before Wave 8 are not recoverable;
+   * backfill preserves current counts and order history exactly,
+   * and driver/seat history as creation + current state.
+   */
+  private async backfillUsageEventsInternal(
     merchantId: string,
-    subscription: Subscription | null,
-  ): Promise<UsageSummary> {
-    const now = this.now();
-    let periodStart: string;
-    let periodEnd: string;
-    if (subscription) {
-      periodStart = subscription.currentPeriodStart;
-      periodEnd = subscription.currentPeriodEnd;
-    } else {
-      const date = new Date(now);
-      periodStart = new Date(
-        Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
-      ).toISOString();
-      periodEnd = addMonths(periodStart, 1);
+  ): Promise<UsageBackfillResult> {
+    const [orders, drivers, users, existing] = await Promise.all([
+      this.repo.listOrdersByMerchant(merchantId),
+      this.repo.listDriversByMerchant(merchantId),
+      this.repo.listUsersByMerchant(merchantId),
+      this.repo.listUsageEventsByMerchant(merchantId),
+    ]);
+    const knownKeys = new Set(existing.map((event) => event.sourceKey));
+    let inserted = 0;
+    const insert = async (input: {
+      type: UsageEventType;
+      resource: UsageResource;
+      entityId: string;
+      quantity: number;
+      at: string;
+      sourceKey: string;
+    }): Promise<void> => {
+      if (knownKeys.has(input.sourceKey)) return;
+      try {
+        await this.recordUsageEvent({
+          merchantId,
+          ...input,
+          origin: "backfill",
+        });
+        knownKeys.add(input.sourceKey);
+        inserted += 1;
+      } catch (error) {
+        // A concurrent backfill inserted it first; that is the
+        // idempotency working, not a failure.
+        if (
+          error instanceof DomainError &&
+          error.code === "DUPLICATE_SOURCE_KEY"
+        ) {
+          knownKeys.add(input.sourceKey);
+          return;
+        }
+        throw error;
+      }
+    };
+
+    for (const order of orders) {
+      await insert({
+        type: "order_created",
+        resource: "orders",
+        entityId: order.id,
+        quantity: 1,
+        at: order.createdAt,
+        sourceKey: `order_created:${order.id}`,
+      });
     }
+
+    const reconcile = async (input: {
+      resource: "drivers" | "staffSeats";
+      entityId: string;
+      createdAt: string;
+      active: boolean;
+      disabledAt: string | null;
+      createdType: UsageEventType;
+      createdKey: string;
+      deactivatedType: UsageEventType;
+      reactivatedType: UsageEventType;
+    }): Promise<void> => {
+      const entityEvents = existing.filter(
+        (event) =>
+          event.resource === input.resource &&
+          event.entityId === input.entityId,
+      );
+      const desired = input.active ? 1 : 0;
+      if (entityEvents.length === 0) {
+        await insert({
+          type: input.createdType,
+          resource: input.resource,
+          entityId: input.entityId,
+          quantity: 1,
+          at: input.createdAt,
+          sourceKey: input.createdKey,
+        });
+        if (!input.active) {
+          await insert({
+            type: input.deactivatedType,
+            resource: input.resource,
+            entityId: input.entityId,
+            quantity: -1,
+            at: input.disabledAt ?? input.createdAt,
+            sourceKey: `${input.deactivatedType}:${input.entityId}:backfill`,
+          });
+        }
+        return;
+      }
+      const net = entityEvents.reduce(
+        (sum, event) => sum + event.quantity,
+        0,
+      );
+      const diff = desired - net;
+      if (diff === 0) return;
+      await insert({
+        type: diff > 0 ? input.reactivatedType : input.deactivatedType,
+        resource: input.resource,
+        entityId: input.entityId,
+        quantity: diff,
+        at:
+          diff > 0
+            ? input.createdAt
+            : (input.disabledAt ?? this.now()),
+        sourceKey:
+          `backfill:${input.resource}:${input.entityId}:` +
+          `net${net}-to-${desired}`,
+      });
+    };
+
+    for (const driver of drivers) {
+      await reconcile({
+        resource: "drivers",
+        entityId: driver.id,
+        createdAt: driver.createdAt,
+        active: driver.active,
+        disabledAt: driver.disabledAt ?? null,
+        createdType: "driver_activated",
+        createdKey: `driver_activated:${driver.id}:initial`,
+        deactivatedType: "driver_deactivated",
+        reactivatedType: "driver_activated",
+      });
+    }
+    for (const user of users) {
+      if (user.role !== "merchant_manager" && user.role !== "merchant_staff") {
+        continue;
+      }
+      await reconcile({
+        resource: "staffSeats",
+        entityId: user.id,
+        createdAt: user.createdAt,
+        active: userActive(user),
+        disabledAt: user.disabledAt ?? null,
+        createdType: "staff_seat_created",
+        createdKey: `staff_seat_created:${user.id}`,
+        deactivatedType: "staff_seat_deactivated",
+        reactivatedType: "staff_seat_reactivated",
+      });
+    }
+
+    const totalEvents = (
+      await this.repo.listUsageEventsByMerchant(merchantId)
+    ).length;
+    return { merchantId, inserted, totalEvents };
+  }
+
+  /**
+   * Explicit usage backfill (manager or platform admin), audited
+   * when it inserts. Also runs on demand inside plan-limit checks
+   * and usage reads, so pre-Wave-8 merchants are covered without a
+   * migration step; this method exists so operators can run and
+   * see it deliberately.
+   */
+  async backfillUsageEvents(
+    actorId: string,
+    merchantId: string,
+  ): Promise<UsageBackfillResult> {
+    const actor = await this.requireManagerOrPlatformAdmin(
+      actorId,
+      merchantId,
+    );
+    const result = await this.backfillUsageEventsInternal(merchantId);
+    if (result.inserted > 0) {
+      await this.recordAudit({
+        merchantId,
+        actorId: actor.id,
+        action: "usage_events_backfilled",
+        orderId: null,
+        driverId: null,
+        amountMinor: null,
+        note: `${result.inserted} usage events backfilled`,
+        at: this.now(),
+      });
+    }
+    return result;
+  }
+
+  /** Usage ledger rows for a merchant (manager or platform admin). */
+  async getUsageEvents(
+    actorId: string,
+    merchantId: string,
+    options: {
+      from?: string;
+      to?: string;
+      resource?: UsageResource;
+      type?: UsageEventType;
+    } = {},
+  ): Promise<UsageEvent[]> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    const fromMs =
+      options.from !== undefined ? Date.parse(options.from) : null;
+    const toMs = options.to !== undefined ? Date.parse(options.to) : null;
+    if (fromMs !== null && !Number.isFinite(fromMs)) {
+      throw new ValidationError("from must be an ISO-8601 timestamp");
+    }
+    if (toMs !== null && !Number.isFinite(toMs)) {
+      throw new ValidationError("to must be an ISO-8601 timestamp");
+    }
+    const events = await this.repo.listUsageEventsByMerchant(merchantId);
+    return events.filter((event) => {
+      const atMs = Date.parse(event.at);
+      return (
+        (fromMs === null || atMs >= fromMs) &&
+        (toMs === null || atMs < toMs) &&
+        (options.resource === undefined ||
+          event.resource === options.resource) &&
+        (options.type === undefined || event.type === options.type)
+      );
+    });
+  }
+
+  /**
+   * Recomputes usage from the event ledger for a period (default:
+   * the current subscription period, or calendar month without a
+   * subscription — the same window plan limits use). Backfills on
+   * demand first, so the answer is event-derived whenever the
+   * merchant has any countable entity.
+   */
+  async recomputeUsage(
+    actorId: string,
+    merchantId: string,
+    input: { periodStart?: string; periodEnd?: string } = {},
+  ): Promise<RecomputedUsage> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.backfillUsageEventsInternal(merchantId);
+    const events = await this.repo.listUsageEventsByMerchant(merchantId);
+    let periodStart = input.periodStart;
+    let periodEnd = input.periodEnd;
+    if (periodStart === undefined || periodEnd === undefined) {
+      const stored = await this.repo.getSubscriptionByMerchant(merchantId);
+      const subscription = stored
+        ? this.effectiveSubscription(stored, this.now())
+        : null;
+      const window = this.usagePeriodWindow(subscription);
+      periodStart = periodStart ?? window.periodStart;
+      periodEnd = periodEnd ?? window.periodEnd;
+    }
+    if (
+      !Number.isFinite(Date.parse(periodStart)) ||
+      !Number.isFinite(Date.parse(periodEnd)) ||
+      Date.parse(periodStart) >= Date.parse(periodEnd)
+    ) {
+      throw new ValidationError(
+        "periodStart must be before periodEnd (ISO-8601 timestamps)",
+      );
+    }
+    if (events.length === 0) {
+      const usage = await this.usageFromEntities(
+        merchantId,
+        periodStart,
+        periodEnd,
+      );
+      return { ...usage, source: "entity_fallback", eventCount: 0 };
+    }
+    return {
+      periodStart,
+      periodEnd,
+      ...usageFromEvents(events, periodStart, periodEnd),
+      source: "usage_events",
+      eventCount: events.length,
+    };
+  }
+
+  private usagePeriodWindow(subscription: Subscription | null): {
+    periodStart: string;
+    periodEnd: string;
+  } {
+    if (subscription) {
+      return {
+        periodStart: subscription.currentPeriodStart,
+        periodEnd: subscription.currentPeriodEnd,
+      };
+    }
+    const date = new Date(this.now());
+    const periodStart = new Date(
+      Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
+    ).toISOString();
+    return { periodStart, periodEnd: addMonths(periodStart, 1) };
+  }
+
+  /** Pre-Wave-8 entity counting; fallback + equivalence oracle. */
+  private async usageFromEntities(
+    merchantId: string,
+    periodStart: string,
+    periodEnd: string,
+  ): Promise<UsageSummary> {
     const orders = await this.repo.listOrdersByMerchant(merchantId);
     const drivers = await this.repo.listDriversByMerchant(merchantId);
     const users = await this.repo.listUsersByMerchant(merchantId);
@@ -6998,6 +8232,31 @@ export class LogisticsService {
             user.role === "merchant_staff") &&
           userActive(user),
       ).length,
+    };
+  }
+
+  /**
+   * Plan-limit usage (pattern 5): backfills the ledger on demand,
+   * then reads usage FROM EVENTS. Merchants with no countable
+   * entities (hence no events) fall back to entity counting, which
+   * is the identical zero. Equivalence with entity counting is
+   * covered by tests, including legacy merchants with no events.
+   */
+  private async usageInternal(
+    merchantId: string,
+    subscription: Subscription | null,
+  ): Promise<UsageSummary> {
+    const { periodStart, periodEnd } =
+      this.usagePeriodWindow(subscription);
+    await this.backfillUsageEventsInternal(merchantId);
+    const events = await this.repo.listUsageEventsByMerchant(merchantId);
+    if (events.length === 0) {
+      return this.usageFromEntities(merchantId, periodStart, periodEnd);
+    }
+    return {
+      periodStart,
+      periodEnd,
+      ...usageFromEvents(events, periodStart, periodEnd),
     };
   }
 
@@ -10154,6 +11413,7 @@ export class LogisticsService {
       policyVersion: policy.version,
       at,
     };
+    earning.sourceKey = moneySourceKey("driver_earning", earning.id);
     await this.repo.insertDriverEarning(earning);
     await this.recordAudit({
       merchantId: order.merchantId,
@@ -11175,6 +12435,12 @@ export class LogisticsService {
       orderIds?: string[];
       startLocation?: GeoPoint | null;
       maxStops?: number;
+      /**
+       * Wave 8 (pattern 6): per-call distance provider override.
+       * Default is the service-level provider (haversine unless a
+       * routing table service was configured at construction).
+       */
+      distanceProvider?: DistanceProvider;
     } = {},
   ): Promise<RouteSuggestion> {
     await this.requireMerchantManager(actorId, merchantId);
@@ -11307,13 +12573,16 @@ export class LogisticsService {
                   : null,
               )
           : null;
-    const sequenced = sequenceRoute(
+    const sequenced = await sequenceRouteWithProvider(
       routable.map((order) => ({
         orderId: order.id,
         orderNumber: order.orderNumber ?? null,
         location: order.dropoffLocation as GeoPoint,
       })),
       startLocation,
+      {
+        distanceProvider: input.distanceProvider ?? this.distanceProvider,
+      },
     );
     const orderById = new Map(routable.map((order) => [order.id, order]));
     const kept =
@@ -11328,11 +12597,16 @@ export class LogisticsService {
       kept.length === 0
         ? 0
         : kept[kept.length - 1].cumulativeDistanceMeters;
+    const totalDurationSeconds =
+      kept.length === 0
+        ? 0
+        : kept[kept.length - 1].cumulativeDurationSeconds;
     return {
       merchantId,
       driverId: driver?.id ?? null,
       source,
       suggestionOnly: true,
+      distanceProvider: sequenced.provider,
       startLocation,
       stops: kept.map((stop) => ({
         sequence: stop.sequence,
@@ -11343,8 +12617,10 @@ export class LogisticsService {
         branchId: orderById.get(stop.orderId)?.branchId ?? null,
         legDistanceMeters: stop.legDistanceMeters,
         cumulativeDistanceMeters: stop.cumulativeDistanceMeters,
+        legDurationSeconds: stop.legDurationSeconds,
       })),
       totalDistanceMeters,
+      totalDurationSeconds,
       nearestNeighborDistanceMeters:
         sequenced.nearestNeighborDistanceMeters,
       improvementMeters: sequenced.improvementMeters,

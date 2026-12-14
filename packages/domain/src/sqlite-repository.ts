@@ -41,8 +41,15 @@ import type {
   Vehicle,
   InboxAlert,
   SavedFilter,
+  SyncConflict,
+  UsageEvent,
 } from "./entities.ts";
 import {
+  effectiveMoneySourceKey,
+  type MoneyMovementType,
+} from "./entities.ts";
+import {
+  duplicateSourceKeyError,
   RepositoryTransactionRunner,
   type ReportWindowData,
   type Repository,
@@ -419,6 +426,25 @@ CREATE TABLE IF NOT EXISTS saved_filters (
   payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_saved_filters_merchant ON saved_filters (merchant_id);
+CREATE TABLE IF NOT EXISTS usage_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_events_merchant_source
+  ON usage_events (merchant_id, source_key);
+CREATE INDEX IF NOT EXISTS idx_usage_events_merchant_seq
+  ON usage_events (merchant_id, seq);
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_merchant_seq
+  ON sync_conflicts (merchant_id, seq);
 `;
 
 
@@ -476,6 +502,14 @@ const GENERATED_COLUMNS: Array<[string, string, string]> = [
   ["debt_collections", "driver_id", "json_extract(payload, '$.driverId')"],
   ["debt_write_offs", "writeoff_at", "json_extract(payload, '$.at')"],
   ["order_returns", "received_back_at", "json_extract(payload, '$.receivedBackAt')"],
+  // Wave 8 (patterns 11/9): money source key; legacy payloads
+  // without one derive `<type>:<id>`, so uniqueness covers them too.
+  ["cod_collections", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'cod_collection:' || id)"],
+  ["cod_handovers", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'cod_handover:' || id)"],
+  ["cash_adjustments", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'cash_adjustment:' || id)"],
+  ["debt_collections", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'debt_collection:' || id)"],
+  ["debt_write_offs", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'debt_write_off:' || id)"],
+  ["driver_earnings", "source_key", "COALESCE(json_extract(payload, '$.sourceKey'), 'driver_earning:' || id)"],
 ];
 
 const WAVE6_INDEXES = `
@@ -700,6 +734,23 @@ export class SqliteRepository implements Repository {
     );
     // Wave 6: generated columns + hot-path composite indexes.
     applyWave6Indexes(this.db);
+    // Wave 8: per-merchant money source-key uniqueness at the
+    // database layer too (cross-table uniqueness is checked in
+    // assertSourceKeyFree before insert).
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cod_collections_merchant_source
+        ON cod_collections (merchant_id, source_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cod_handovers_merchant_source
+        ON cod_handovers (merchant_id, source_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_adjustments_merchant_source
+        ON cash_adjustments (merchant_id, source_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_debt_collections_merchant_source
+        ON debt_collections (merchant_id, source_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_debt_write_offs_merchant_source
+        ON debt_write_offs (merchant_id, source_key);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_driver_earnings_merchant_source
+        ON driver_earnings (merchant_id, source_key);
+    `);
   }
 
   close(): void {
@@ -1448,6 +1499,7 @@ export class SqliteRepository implements Repository {
   }
 
   async insertCodCollection(collection: CodCollection): Promise<void> {
+    this.assertSourceKeyFree("cod_collection", collection);
     this.db
       .prepare(
         `INSERT INTO cod_collections
@@ -1574,6 +1626,7 @@ export class SqliteRepository implements Repository {
   }
 
   async insertCodHandover(handover: CodHandover): Promise<void> {
+    this.assertSourceKeyFree("cod_handover", handover);
     this.db
       .prepare(
         `INSERT INTO cod_handovers (id, merchant_id, driver_id, payload)
@@ -1638,6 +1691,7 @@ export class SqliteRepository implements Repository {
   }
 
   async insertCashAdjustment(adjustment: CashAdjustment): Promise<void> {
+    this.assertSourceKeyFree("cash_adjustment", adjustment);
     this.db
       .prepare(
         `INSERT INTO cash_adjustments (id, merchant_id, driver_id, payload)
@@ -1679,6 +1733,7 @@ export class SqliteRepository implements Repository {
   }
 
   async insertDebtCollection(collection: DebtCollection): Promise<void> {
+    this.assertSourceKeyFree("debt_collection", collection);
     this.db
       .prepare(
         `INSERT INTO debt_collections (id, merchant_id, order_id, payload)
@@ -1706,6 +1761,7 @@ export class SqliteRepository implements Repository {
   }
 
   async insertDebtWriteOff(writeOff: DebtWriteOff): Promise<void> {
+    this.assertSourceKeyFree("debt_write_off", writeOff);
     this.db
       .prepare(
         `INSERT INTO debt_write_offs (id, merchant_id, order_id, payload)
@@ -2200,6 +2256,7 @@ export class SqliteRepository implements Repository {
     );
   }
   async insertDriverEarning(earning: DriverEarning): Promise<void> {
+    this.assertSourceKeyFree("driver_earning", earning);
     this.db
       .prepare(
         `INSERT INTO driver_earnings
@@ -2511,6 +2568,102 @@ export class SqliteRepository implements Repository {
   }
   async listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]> {
     return parseAll<SavedFilter>(this.db.prepare("SELECT payload FROM saved_filters WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  /**
+   * Wave 8 (patterns 11/9): a money source key must be unique per
+   * merchant across ALL movement tables. The per-table unique
+   * indexes are the backstop; this check produces the domain error
+   * and covers the cross-table case.
+   */
+  private assertSourceKeyFree(
+    type: MoneyMovementType,
+    movement: { id: string; merchantId: string; sourceKey?: string | null },
+  ): void {
+    const sourceKey = effectiveMoneySourceKey(type, movement);
+    const tables = [
+      "cod_collections",
+      "cod_handovers",
+      "cash_adjustments",
+      "debt_collections",
+      "debt_write_offs",
+      "driver_earnings",
+    ] as const;
+    for (const table of tables) {
+      // security-check: allow sql-interpolation table is a static literal list, never user input
+      const existing = this.db
+        .prepare(
+          `SELECT id FROM ${table} WHERE merchant_id = ? AND source_key = ? LIMIT 1`,
+        )
+        .get(movement.merchantId, sourceKey);
+      if (existing) {
+        throw duplicateSourceKeyError(movement.merchantId, sourceKey);
+      }
+    }
+  }
+
+  async insertUsageEvent(event: UsageEvent): Promise<void> {
+    const existing = this.db
+      .prepare(
+        "SELECT id FROM usage_events WHERE merchant_id = ? AND source_key = ? LIMIT 1",
+      )
+      .get(event.merchantId, event.sourceKey);
+    if (existing) {
+      throw duplicateSourceKeyError(event.merchantId, event.sourceKey);
+    }
+    this.db
+      .prepare(
+        `INSERT INTO usage_events (id, merchant_id, source_key, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(event.id, event.merchantId, event.sourceKey, payloadOf(event));
+  }
+  async listUsageEventsByMerchant(
+    merchantId: string,
+  ): Promise<UsageEvent[]> {
+    return parseAll<UsageEvent>(
+      this.db
+        .prepare(
+          "SELECT payload FROM usage_events WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async insertSyncConflict(conflict: SyncConflict): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO sync_conflicts (id, merchant_id, payload)
+         VALUES (?, ?, ?)`,
+      )
+      .run(conflict.id, conflict.merchantId, payloadOf(conflict));
+  }
+  async updateSyncConflict(conflict: SyncConflict): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO sync_conflicts (id, merchant_id, payload)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           payload = excluded.payload`,
+      )
+      .run(conflict.id, conflict.merchantId, payloadOf(conflict));
+  }
+  async getSyncConflict(id: string): Promise<SyncConflict | null> {
+    return parse<SyncConflict>(
+      this.db
+        .prepare("SELECT payload FROM sync_conflicts WHERE id = ?")
+        .get(id),
+    );
+  }
+  async listSyncConflictsByMerchant(
+    merchantId: string,
+  ): Promise<SyncConflict[]> {
+    return parseAll<SyncConflict>(
+      this.db
+        .prepare(
+          "SELECT payload FROM sync_conflicts WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
   }
   private upsertCustomerAddress(entity: { id: string; merchantId: string }): void {
     this.db.prepare(

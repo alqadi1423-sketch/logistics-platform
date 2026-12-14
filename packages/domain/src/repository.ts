@@ -41,7 +41,14 @@ import type {
   Vehicle,
   InboxAlert,
   SavedFilter,
+  SyncConflict,
+  UsageEvent,
 } from "./entities.ts";
+import {
+  effectiveMoneySourceKey,
+  type MoneyMovementType,
+} from "./entities.ts";
+import { DomainError } from "./errors.ts";
 
 /**
  * Persistence boundary for the domain core. All methods are async so a
@@ -327,6 +334,22 @@ export interface Repository {
   deleteSavedFilter(id: string): Promise<void>;
   getSavedFilter(id: string): Promise<SavedFilter | null>;
   listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]>;
+
+  // Wave 8 (pattern 5): append-only usage events. Insert rejects a
+  // duplicate (merchantId, sourceKey) — that uniqueness is what
+  // makes backfill idempotent. No update/delete: corrections are
+  // new signed events.
+  insertUsageEvent(event: UsageEvent): Promise<void>;
+  listUsageEventsByMerchant(merchantId: string): Promise<UsageEvent[]>;
+
+  // Wave 8 (pattern 12): offline sync conflicts, merchant-visible
+  // until a human resolves them. Update writes resolution fields.
+  insertSyncConflict(conflict: SyncConflict): Promise<void>;
+  updateSyncConflict(conflict: SyncConflict): Promise<void>;
+  getSyncConflict(id: string): Promise<SyncConflict | null>;
+  listSyncConflictsByMerchant(
+    merchantId: string,
+  ): Promise<SyncConflict[]>;
 
   /**
    * Wave 7 report window (closes the Wave 6 documented limit):
@@ -627,6 +650,45 @@ function clone<T>(value: T): T {
 }
 
 /**
+ * Wave 8 (patterns 11/9): money movements carry a source key that
+ * is unique per merchant across ALL movement types, so the same
+ * cash event arriving through two paths cannot be recorded twice.
+ * Repository inserts enforce it; the error is a DomainError with
+ * code DUPLICATE_SOURCE_KEY. Legacy rows without a stored key
+ * participate through their derived `<type>:<id>` key.
+ */
+export function duplicateSourceKeyError(
+  merchantId: string,
+  sourceKey: string,
+): DomainError {
+  return new DomainError(
+    "DUPLICATE_SOURCE_KEY",
+    `Money movement sourceKey already exists for this merchant: ${sourceKey}`,
+    { details: { merchantId, sourceKey } },
+  );
+}
+
+export function assertMoneySourceKeyAvailable(
+  existing: Iterable<{
+    type: MoneyMovementType;
+    merchantId: string;
+    id: string;
+    sourceKey?: string | null;
+  }>,
+  merchantId: string,
+  sourceKey: string,
+): void {
+  for (const movement of existing) {
+    if (
+      movement.merchantId === merchantId &&
+      effectiveMoneySourceKey(movement.type, movement) === sourceKey
+    ) {
+      throw duplicateSourceKeyError(merchantId, sourceKey);
+    }
+  }
+}
+
+/**
  * Shared transaction plumbing for repository implementations:
  * nested calls join the outer transaction (detected through
  * AsyncLocalStorage, so concurrent top-level transactions are not
@@ -713,6 +775,8 @@ export class InMemoryRepository implements Repository {
   vehicles: Map<string, Vehicle>;
   inboxAlerts: Map<string, InboxAlert>;
   savedFilters: Map<string, SavedFilter>;
+  usageEvents: UsageEvent[];
+  syncConflicts: Map<string, SyncConflict>;
 
   private transactions = new RepositoryTransactionRunner();
 
@@ -756,6 +820,8 @@ export class InMemoryRepository implements Repository {
     this.vehicles = new Map();
     this.inboxAlerts = new Map();
     this.savedFilters = new Map();
+    this.usageEvents = [];
+    this.syncConflicts = new Map();
 
   }
 
@@ -806,6 +872,8 @@ export class InMemoryRepository implements Repository {
       "vehicles",
       "inboxAlerts",
       "savedFilters",
+      "usageEvents",
+      "syncConflicts",
     ] as const;
     return this.transactions.run(
       {
@@ -1014,6 +1082,7 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertCodCollection(collection: CodCollection): Promise<void> {
+    this.assertSourceKeyFree("cod_collection", collection);
     this.codCollections.push(clone(collection));
   }
 
@@ -1075,6 +1144,7 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertCodHandover(handover: CodHandover): Promise<void> {
+    this.assertSourceKeyFree("cod_handover", handover);
     this.codHandovers.push(clone(handover));
   }
 
@@ -1117,6 +1187,7 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertCashAdjustment(adjustment: CashAdjustment): Promise<void> {
+    this.assertSourceKeyFree("cash_adjustment", adjustment);
     this.cashAdjustments.push(clone(adjustment));
   }
 
@@ -1142,6 +1213,7 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertDebtCollection(collection: DebtCollection): Promise<void> {
+    this.assertSourceKeyFree("debt_collection", collection);
     this.debtCollections.push(clone(collection));
   }
 
@@ -1154,6 +1226,7 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertDebtWriteOff(writeOff: DebtWriteOff): Promise<void> {
+    this.assertSourceKeyFree("debt_write_off", writeOff);
     this.debtWriteOffs.push(clone(writeOff));
   }
 
@@ -1428,6 +1501,7 @@ export class InMemoryRepository implements Repository {
     return policy ? clone(policy) : null;
   }
   async insertDriverEarning(earning: DriverEarning): Promise<void> {
+    this.assertSourceKeyFree("driver_earning", earning);
     this.driverEarnings.push(clone(earning));
   }
   async listDriverEarningsByMerchant(
@@ -1603,6 +1677,66 @@ export class InMemoryRepository implements Repository {
   async getSavedFilter(id: string): Promise<SavedFilter | null> { const v = this.savedFilters.get(id); return v ? clone(v) : null; }
   async listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]> {
     return [...this.savedFilters.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  /** Wave 8: cross-type source-key uniqueness for money inserts. */
+  private assertSourceKeyFree(
+    type: MoneyMovementType,
+    movement: { id: string; merchantId: string; sourceKey?: string | null },
+  ): void {
+    const sourceKey = effectiveMoneySourceKey(type, movement);
+    const tag = <T extends { id: string; merchantId: string; sourceKey?: string | null }>(
+      rows: T[],
+      rowType: MoneyMovementType,
+    ) => rows.map((row) => ({ ...row, type: rowType }));
+    assertMoneySourceKeyAvailable(
+      [
+        ...tag(this.codCollections, "cod_collection"),
+        ...tag(this.codHandovers, "cod_handover"),
+        ...tag(this.cashAdjustments, "cash_adjustment"),
+        ...tag(this.debtCollections, "debt_collection"),
+        ...tag(this.debtWriteOffs, "debt_write_off"),
+        ...tag(this.driverEarnings, "driver_earning"),
+      ],
+      movement.merchantId,
+      sourceKey,
+    );
+  }
+
+  async insertUsageEvent(event: UsageEvent): Promise<void> {
+    if (
+      this.usageEvents.some(
+        (candidate) =>
+          candidate.merchantId === event.merchantId &&
+          candidate.sourceKey === event.sourceKey,
+      )
+    ) {
+      throw duplicateSourceKeyError(event.merchantId, event.sourceKey);
+    }
+    this.usageEvents.push(clone(event));
+  }
+  async listUsageEventsByMerchant(
+    merchantId: string,
+  ): Promise<UsageEvent[]> {
+    return this.usageEvents
+      .filter((event) => event.merchantId === merchantId)
+      .map(clone);
+  }
+  async insertSyncConflict(conflict: SyncConflict): Promise<void> {
+    this.syncConflicts.set(conflict.id, clone(conflict));
+  }
+  async updateSyncConflict(conflict: SyncConflict): Promise<void> {
+    this.syncConflicts.set(conflict.id, clone(conflict));
+  }
+  async getSyncConflict(id: string): Promise<SyncConflict | null> {
+    const conflict = this.syncConflicts.get(id);
+    return conflict ? clone(conflict) : null;
+  }
+  async listSyncConflictsByMerchant(
+    merchantId: string,
+  ): Promise<SyncConflict[]> {
+    return [...this.syncConflicts.values()]
+      .filter((conflict) => conflict.merchantId === merchantId)
+      .map(clone);
   }
   async getReportWindowData(
     merchantId: string,

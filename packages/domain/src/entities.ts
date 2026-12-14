@@ -738,6 +738,8 @@ export interface ProofOfDelivery {
 export interface CodCollection {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   orderId: string;
   driverId: string;
   /** COD expected for what was actually delivered (Wave 7: after
@@ -809,6 +811,8 @@ export type HandoverAckStatus = "pending" | "acknowledged" | "disputed";
 export interface CodHandover {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   driverId: string;
   amountMinor: number;
   recordedBy: string;
@@ -861,6 +865,8 @@ export type CashAdjustmentKind =
 export interface CashAdjustment {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   driverId: string;
   kind: CashAdjustmentKind;
   /** Signed effect on driver outstanding, integer minor units. */
@@ -892,6 +898,8 @@ export interface CashAdjustment {
 export interface DebtCollection {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   orderId: string;
   /** Original partial CodCollection this debt came from. */
   collectionId: string;
@@ -912,6 +920,8 @@ export interface DebtCollection {
 export interface DebtWriteOff {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   orderId: string;
   collectionId: string;
   amountMinor: number;
@@ -1102,7 +1112,11 @@ export type AuditAction =
   | "return_pickup_assigned"
   | "return_pickup_collected"
   | "return_pickup_cancelled"
-  | "return_inspected";
+  | "return_inspected"
+  // Wave 8: offline sync conflicts surfaced, never silently resolved.
+  | "sync_conflict_recorded"
+  | "sync_conflict_resolved"
+  | "usage_events_backfilled";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -1423,6 +1437,19 @@ export interface WebhookDelivery {
   nextAttemptAt: string | null;
   createdAt: string;
   deliveredAt: string | null;
+  /**
+   * Wave 8 observability (optional; absent on pre-Wave-8 rows).
+   * The API-layer sender records each attempt's wall-clock latency
+   * (SSRF check + request) on the delivery object the dispatcher
+   * then persists: `lastLatencyMs`/`lastAttemptAt` describe the
+   * most recent attempt, `attemptLatenciesMs` the recent series
+   * (oldest first, capped). `replayOfDeliveryId` links a manually
+   * replayed delivery back to the original it was copied from.
+   */
+  lastLatencyMs?: number | null;
+  lastAttemptAt?: string | null;
+  attemptLatenciesMs?: number[];
+  replayOfDeliveryId?: string | null;
 }
 
 // ---- Wave 3: pricing & driver pay (G-33) ------------------------------
@@ -1479,6 +1506,8 @@ export type DriverEarningKind = "delivery" | "failed_attempt" | "return";
 export interface DriverEarning {
   id: string;
   merchantId: string;
+  /** Wave 8 (patterns 11/9): unique source key per merchant; absent on legacy rows = derived `<type>:<id>` (see effectiveMoneySourceKey). */
+  sourceKey?: string;
   driverId: string;
   orderId: string;
   kind: DriverEarningKind;
@@ -1850,6 +1879,164 @@ export interface SavedFilter {
   name: string;
   query: string;
   filters: Record<string, string>;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---- Wave 8: money source keys, usage events, sync conflicts --------
+// Learning patterns 11/9 (idempotency key inside the money model,
+// derived balances), 5 (plan limits as recomputable usage events),
+// 12 (offline conflicts surfaced to a human). Learning only.
+
+export type MoneyMovementType =
+  | "cod_collection"
+  | "cod_handover"
+  | "cash_adjustment"
+  | "debt_collection"
+  | "debt_write_off"
+  | "driver_earning";
+
+/** Deterministic source key for a money movement: `<type>:<entityId>`. */
+export function moneySourceKey(
+  type: MoneyMovementType,
+  entityId: string,
+): string {
+  return `${type}:${entityId}`;
+}
+
+/**
+ * The source key a movement carries: its stored key, or the derived
+ * `<type>:<id>` for legacy rows written before Wave 8 (backfill by
+ * derivation — the key is a pure function of type + id, so legacy
+ * rows need no rewrite to participate in uniqueness/verification).
+ */
+export function effectiveMoneySourceKey(
+  type: MoneyMovementType,
+  movement: { id: string; sourceKey?: string | null },
+): string {
+  const stored = movement.sourceKey?.trim();
+  return stored ? stored : moneySourceKey(type, movement.id);
+}
+
+export type UsageResource = "orders" | "drivers" | "staffSeats";
+
+export type UsageEventType =
+  | "order_created"
+  | "driver_activated"
+  | "driver_deactivated"
+  | "staff_seat_created"
+  | "staff_seat_reactivated"
+  | "staff_seat_deactivated";
+
+/**
+ * Append-only usage event (pattern 5): plan-limit consumption as
+ * dated, signed deltas that can be recomputed for any period and
+ * audited in a billing dispute, instead of only counting whatever
+ * entities happen to exist now. `quantity` is the signed delta
+ * (+1 creation/activation, -1 deactivation). `sourceKey` is unique
+ * per merchant, which is what makes backfill idempotent.
+ */
+export interface UsageEvent {
+  id: string;
+  merchantId: string;
+  type: UsageEventType;
+  resource: UsageResource;
+  /** Order / driver / user the event is about. */
+  entityId: string;
+  quantity: number;
+  sourceKey: string;
+  /** "live" = recorded as it happened; "backfill" = reconstructed. */
+  origin: "live" | "backfill";
+  /** When the usage happened (entity creation/activation time). */
+  at: string;
+  /** When this row was written (backfill rows are written later). */
+  recordedAt: string;
+}
+
+export interface UsageFromEvents {
+  ordersThisPeriod: number;
+  activeDrivers: number;
+  staffSeats: number;
+}
+
+/**
+ * Recomputes usage for [periodStart, periodEnd) from events alone:
+ * orders are the order_created deltas inside the window; drivers
+ * and seats are the net signed deltas before periodEnd (the active
+ * count as of period end). Pure and total: a tampered/partial ledger
+ * yields its raw sums, never a clamped guess.
+ */
+export function usageFromEvents(
+  events: readonly UsageEvent[],
+  periodStart: string,
+  periodEnd: string,
+): UsageFromEvents {
+  const startMs = Date.parse(periodStart);
+  const endMs = Date.parse(periodEnd);
+  let ordersThisPeriod = 0;
+  let activeDrivers = 0;
+  let staffSeats = 0;
+  for (const event of events) {
+    const atMs = Date.parse(event.at);
+    if (!Number.isFinite(atMs) || atMs >= endMs) continue;
+    if (event.resource === "orders") {
+      if (atMs >= startMs) ordersThisPeriod += event.quantity;
+    } else if (event.resource === "drivers") {
+      activeDrivers += event.quantity;
+    } else if (event.resource === "staffSeats") {
+      staffSeats += event.quantity;
+    }
+  }
+  return { ordersThisPeriod, activeDrivers, staffSeats };
+}
+
+export type SyncConflictAction =
+  | "advance_status"
+  | "deliver_order"
+  | "offline_action";
+
+export type SyncConflictStatus = "open" | "resolved";
+
+export type SyncConflictResolution =
+  | "accept_server"
+  | "retry_action"
+  | "dismiss";
+
+/**
+ * An offline driver action that conflicted with newer server state
+ * (pattern 12). The action was REJECTED (server state wins by
+ * default) and this row is how a human sees and closes it — never
+ * a silent last-write-wins, especially around cash/delivery.
+ * Resolution records the human decision; `retry_action` is guidance
+ * for the driver to redo the action against current state, it does
+ * not replay anything by itself.
+ */
+export interface SyncConflict {
+  id: string;
+  merchantId: string;
+  /** Driver profile behind the action, when known. */
+  driverId: string | null;
+  /** Login user who attempted the action. */
+  actorId: string;
+  orderId: string | null;
+  action: SyncConflictAction;
+  /** Status the driver tried to move the order to, when applicable. */
+  attemptedStatus: OrderStatus | null;
+  /** Status the driver's device believed current, when supplied. */
+  expectedStatus: OrderStatus | null;
+  /** Authoritative server status at rejection time. */
+  serverStatus: OrderStatus | null;
+  /** Client-generated offline action id (idempotency key), when supplied. */
+  clientActionId: string | null;
+  /** When the driver performed the action offline, when supplied. */
+  clientActionAt: string | null;
+  /** Human-readable rejection detail. */
+  detail: string;
+  status: SyncConflictStatus;
+  resolution: SyncConflictResolution | null;
+  resolutionNote: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }

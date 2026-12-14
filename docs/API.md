@@ -348,4 +348,14 @@ const { order } = await client.postMerchantsByMerchantIdOrders({
   assign/collect/cancel/inspect على المرتجع؛ حقول طرد
   `parcel` وبنود مسعّرة `unitAmountMinor` و`itemOutcomes`
   للتسليم الجزئي وحد نقد مندوب `codCashLimitMinor` (معطل
-  افتراضيًا). التفاصيل في openapi.yaml (207 عملية).
+  افتراضيًا). التفاصيل في openapi.yaml (214 عملية).
+- **موجة 8**: مراقبة webhook `GET /merchants/{id}/webhook-deliveries`
+  (زمن محاولة/ملخص/فلاتر) وإعادة يدوية
+  `POST .../webhook-deliveries/{deliveryId}/replay` (تسليم جديد
+  مدقق، 409 لنقطة معطلة)؛ تعارضات مزامنة
+  `GET /merchants/{id}/sync-conflicts` وحسمها، وحقول
+  `expectedStatus/clientActionId/clientActionAt` على تقدم/تسليم؛
+  تحقق دفتر مال `GET /merchants/{id}/money-ledger/verify`
+  ومفتاح `sourceKey` اختياري على حركات النقد (ازدواج 409)؛
+  أحداث استخدام `GET /merchants/{id}/usage-events` و
+  `usage/recompute` و`usage-events/backfill`.

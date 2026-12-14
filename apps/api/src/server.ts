@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DomainError,
   haversineMeters,
+  HttpMatrixDistanceProvider,
   isOrderReasonCode,
   LogisticsService,
   navigationUrl,
@@ -52,6 +53,11 @@ import {
   assertWebhookUrlAllowed,
   createWebhookSender,
   createWebhookWorker,
+  listWebhookDeliveryObservability,
+  replayWebhookDelivery,
+  webhookDeliveryView,
+  webhookDeliveryViewById,
+  WebhookReplayError,
   WebhookUrlError,
   type WebhookResolver,
   type WebhookWorker,
@@ -197,6 +203,11 @@ const ERROR_STATUS: Record<string, number> = {
   DRIVER_CASH_LIMIT: 409,
   DRIVER_ZONE_MISMATCH: 409,
   DRIVER_AT_CAPACITY: 409,
+  // Wave 8: sync conflict + duplicate money source key.
+  SYNC_CONFLICT: 409,
+  DUPLICATE_SOURCE_KEY: 409,
+  DISTANCE_PROVIDER_NOT_CONFIGURED: 503,
+  DISTANCE_PROVIDER_ERROR: 502,
 };
 
 class HttpError extends Error {
@@ -711,6 +722,13 @@ export function createApp(options: AppOptions = {}): any {
     // the auth store; the domain purge calls this hook (scoped).
     authTokenRetention: ({ dryRun, nowMs, userIds }) =>
       auth.purgeExpiredOneTimeTokens({ dryRun, nowMs, userIds }),
+    ...(config?.distanceProviderUrl
+      ? { distanceProvider: new HttpMatrixDistanceProvider({
+          baseUrl: config.distanceProviderUrl,
+          style: config.distanceProviderStyle,
+          apiKey: config.distanceProviderApiKey ?? undefined,
+        }) }
+      : {}),
     ...(options.serviceOptions ?? {}),
   });
   const paymentProvider =
@@ -1870,7 +1888,7 @@ export function createApp(options: AppOptions = {}): any {
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/status$/,
       auth: true,
-      bodyFields: ["to", "note", "reasonCode"],
+      bodyFields: ["to", "note", "reasonCode", "expectedStatus", "clientActionId", "clientActionAt"],
       handler: async ({ actorId, params, body }) => {
         // Canonical reason codes are required at HTTP for outcome
         // transitions (G-10); the domain validates the same rule
@@ -1897,6 +1915,7 @@ export function createApp(options: AppOptions = {}): any {
           params.orderId,
           body.to,
           { reasonCode: body.reasonCode, note: body.note ?? null },
+          { expectedStatus: body.expectedStatus, clientActionId: body.clientActionId, clientActionAt: body.clientActionAt },
         );
         return {
           body: {
@@ -1915,7 +1934,7 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       rateLimit: "deliver",
       maxBodyBytes: MAX_DELIVER_BODY_BYTES,
-      bodyFields: ["proof", "collectedMinor", "allowPartial", "note", "itemOutcomes"],
+      bodyFields: ["proof", "collectedMinor", "allowPartial", "note", "itemOutcomes", "expectedStatus", "clientActionId", "clientActionAt", "sourceKey"],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(
           body.itemOutcomes,
@@ -1953,6 +1972,10 @@ export function createApp(options: AppOptions = {}): any {
             allowPartial: body.allowPartial,
             note: body.note ?? null,
             itemOutcomes: body.itemOutcomes,
+            expectedStatus: body.expectedStatus,
+            clientActionId: body.clientActionId,
+            clientActionAt: body.clientActionAt,
+            sourceKey: body.sourceKey,
           },
         );
         return {
@@ -2119,13 +2142,13 @@ export function createApp(options: AppOptions = {}): any {
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/handovers$/,
       auth: true,
-      bodyFields: ["amountMinor", "note"],
+      bodyFields: ["amountMinor", "note", "sourceKey"],
       handler: async ({ actorId, params, body }) => {
         const handover = await service.recordCodHandover(
           actorId,
           params.merchantId,
           params.driverId,
-          { amountMinor: body.amountMinor, note: body.note ?? null },
+          { amountMinor: body.amountMinor, note: body.note ?? null, sourceKey: body.sourceKey },
         );
         return { status: 201, body: { handover } };
       },
@@ -2231,7 +2254,7 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       bodyFields: [
         "kind", "amountMinor", "reason", "note",
-        "handoverId", "collectionId",
+        "handoverId", "collectionId", "sourceKey",
       ],
       handler: async ({ actorId, params, body }) => ({
         status: 201,
@@ -2247,6 +2270,7 @@ export function createApp(options: AppOptions = {}): any {
               note: body.note ?? null,
               handoverId: body.handoverId ?? null,
               collectionId: body.collectionId ?? null,
+              sourceKey: body.sourceKey,
             },
           ),
         },
@@ -3045,23 +3069,152 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Wave 8 observability (manager only, tenant isolated):
+      // newest-first delivery log without payloads, optional
+      // ?status=pending|delivered|failed and ?endpointId= filters,
+      // limit capped at 200, plus summary over the filtered set.
       method: "GET",
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/webhook-deliveries$/,
       auth: true,
       handler: async ({ actorId, params, query }) => {
         const rawLimit = query.get("limit");
-        const limit = rawLimit === null ? 50 : Number(rawLimit);
+        const parsedLimit = rawLimit === null ? 50 : Number(rawLimit);
+        if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            "limit must be a positive integer (capped at 200)",
+          );
+        }
+        const rawStatus = query.get("status");
+        if (
+          rawStatus !== null &&
+          rawStatus !== "pending" &&
+          rawStatus !== "delivered" &&
+          rawStatus !== "failed"
+        ) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            "status must be one of pending, delivered, failed",
+          );
+        }
+        const endpointId = query.get("endpointId");
         return {
-          body: {
-            deliveries: await service.listWebhookDeliveries(
-              actorId,
-              params.merchantId,
-              limit,
-            ),
-          },
+          body: await listWebhookDeliveryObservability(
+            { service, repo },
+            actorId,
+            params.merchantId,
+            {
+              status: rawStatus ?? undefined,
+              endpointId: endpointId ?? undefined,
+              limit: Math.min(parsedLimit, 200),
+            },
+          ),
         };
       },
+    },
+    {
+      // Wave 8 manual replay (manager only): a NEW delivery copying
+      // the original's endpoint/event/payload (original preserved,
+      // replay audited), sent immediately through the existing
+      // SSRF-checked dispatcher like the test ping. Disabled or
+      // deleted endpoints reject 409. The generic Idempotency-Key
+      // middleware covers this POST /merchants/... route, so a
+      // duplicate request with the same key returns the stored
+      // response without creating or sending a second replay.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/webhook-deliveries\/(?<deliveryId>[^/]+)\/replay$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => {
+        let replay;
+        try {
+          replay = await replayWebhookDelivery(
+            { service, repo },
+            actorId,
+            params.merchantId,
+            params.deliveryId,
+          );
+        } catch (error) {
+          if (error instanceof WebhookReplayError) {
+            throw new HttpError(error.status, error.code, error.message);
+          }
+          throw error;
+        }
+        await webhookWorker.drainOnce();
+        const delivery =
+          (await webhookDeliveryViewById(
+            repo,
+            params.merchantId,
+            replay.id,
+          )) ?? webhookDeliveryView(replay);
+        return { status: 202, body: { delivery } };
+      },
+    },
+    {
+      // Wave 8 (pattern 12): offline sync conflicts, merchant-visible.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/sync-conflicts$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        const status = query.get("status") ?? undefined;
+        if (status !== undefined && status !== "open" && status !== "resolved")
+          throw new HttpError(400, "VALIDATION", "status must be open or resolved");
+        return { body: { conflicts: await service.listSyncConflicts(actorId, params.merchantId, { status }) } };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/sync-conflicts\/(?<conflictId>[^/]+)\/resolve$/,
+      auth: true,
+      bodyFields: ["resolution", "note"],
+      handler: async ({ actorId, params, body }) => ({
+        body: { conflict: await service.resolveSyncConflict(actorId, params.merchantId, params.conflictId, { resolution: body.resolution, note: body.note ?? null }) },
+      }),
+    },
+    {
+      // Wave 8 (patterns 9/11): derived-balance verification.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/money-ledger\/verify$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: { verification: await service.verifyMoneyLedger(actorId, params.merchantId) },
+      }),
+    },
+    {
+      // Wave 8 (pattern 5): usage events ledger + recompute.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/usage-events$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: { events: await service.getUsageEvents(actorId, params.merchantId, {
+          from: query.get("from") ?? undefined, to: query.get("to") ?? undefined,
+          resource: query.get("resource") ?? undefined, type: query.get("type") ?? undefined,
+        }) },
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/usage\/recompute$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: { usage: await service.recomputeUsage(actorId, params.merchantId, {
+          periodStart: query.get("periodStart") ?? undefined,
+          periodEnd: query.get("periodEnd") ?? undefined,
+        }) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/usage-events\/backfill$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: await service.backfillUsageEvents(actorId, params.merchantId),
+      }),
     },
     {
       method: "GET",

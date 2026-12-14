@@ -22,6 +22,11 @@ let orderFilter = "all";
 let orderSearch = "";
 const selectedOrders = new Set();
 let inboxUnread = 0;
+let customerRequestPending = 0;
+let aftersalesReqFilter = "pending";
+let aftersalesReturnFilter = "all";
+let webhookDeliveryFilter = "all";
+let webhookEndpoints = [];
 let onboardingProgress = null; // manager only; null = not loaded
 
 const isManager = () => me && me.role === "merchant_manager";
@@ -205,6 +210,8 @@ const NAV = [
     show: () => inMerchant() && me.role !== "driver" },
   { id: "platform", label: "إعداد المنصة", icon: "building", main: true,
     show: () => me && me.role === "platform_admin" },
+  { id: "aftersales", label: "طلبات ومرتجعات", icon: "undo",
+    show: () => inMerchant() },
   { id: "billing", label: "الاشتراك والفواتير", icon: "card",
     show: () => isManager() },
   { id: "integrations", label: "التكامل", icon: "plug",
@@ -231,7 +238,8 @@ function renderNav() {
   const main = items.filter((n) => n.main);
   const secondary = items.filter((n) => !n.main);
   const badgeOf = (n) => n.id === "orders" ? attentionCount()
-    : n.id === "inbox" ? inboxUnread : 0;
+    : n.id === "inbox" ? inboxUnread
+    : n.id === "aftersales" ? customerRequestPending : 0;
   const itemHtml = (n) =>
     '<button class="nav-item' + (currentView === n.id ? " active" : "") +
     '" data-nav="' + n.id + '"' +
@@ -296,7 +304,7 @@ function go(view) {
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
   me = null; orders = []; drivers = []; pendingReturns = []; handovers = [];
-  inboxUnread = 0; onboardingProgress = null;
+  inboxUnread = 0; customerRequestPending = 0; onboardingProgress = null;
   selectedOrders.clear();
   boot();
 };
@@ -338,6 +346,10 @@ async function loadCore() {
     try {
       inboxUnread = (await api("GET", mp("/inbox"))).unread || 0;
     } catch { /* badge only; the inbox view surfaces the error */ }
+    try {
+      customerRequestPending = (await api("GET",
+        mp("/customer-requests?status=pending"))).customerRequests.length;
+    } catch { /* badge only; the aftersales view surfaces the error */ }
   }
   if (isManager()) {
     try {
@@ -664,6 +676,89 @@ async function openOrderDrawer(orderId) {
   }
   renderDrawer(detail);
 }
+
+/* Wave 8: parcel measurements + partial item delivery (drawer). */
+const ITEM_STATUS_AR = { pending: "بانتظار التسليم", delivered: "سُلّم",
+  partially_delivered: "سُلّم جزئيًا", returned: "أُرجع", rejected: "رفضه العميل" };
+const ITEM_STATUS_CLASS = { pending: "neutral", delivered: "done",
+  partially_delivered: "new", returned: "problem", rejected: "problem" };
+function parcelHtml(o) {
+  const parcel = o.parcel || null;
+  if (!parcel && !o.weightGrams) return "";
+  const dims = parcel && [parcel.lengthCm, parcel.widthCm, parcel.heightCm]
+    .some((v) => v !== null && v !== undefined)
+    ? [parcel.lengthCm, parcel.widthCm, parcel.heightCm]
+        .map((v) => v === null || v === undefined ? "؟" : num(v)).join(" × ") + " سم"
+    : null;
+  const rows = [
+    dims ? ["الأبعاد (طول × عرض × ارتفاع)", dims] : null,
+    o.weightGrams ? ["الوزن الفعلي", num(o.weightGrams) + " غرام"] : null,
+    parcel && parcel.volumetricWeightGrams
+      ? ["الوزن الحجمي", num(parcel.volumetricWeightGrams) + " غرام"] : null,
+    parcel && parcel.declaredValueMinor !== null &&
+      parcel.declaredValueMinor !== undefined
+      ? ["القيمة المعلنة", money(parcel.declaredValueMinor)] : null,
+    parcel && parcel.fragile ? ["قابل للكسر", "نعم — يُعامل بحذر"] : null,
+  ].filter(Boolean);
+  if (!rows.length) return "";
+  return '<div class="w8-section"><h3 class="u41">بيانات الطرد</h3>' +
+    '<dl class="kv">' + rows.map(([k, v]) =>
+      "<dt>" + esc(k) + "</dt><dd>" + esc(v) + "</dd>").join("") +
+    "</dl></div>";
+}
+function partialDeliveryHtml(o) {
+  const items = Array.isArray(o.items) ? o.items : [];
+  if (!items.length) return "";
+  const priced = items.every((i) =>
+    i.unitAmountMinor !== null && i.unitAmountMinor !== undefined);
+  const deliveredOf = (i) => Math.min(i.quantity,
+    Math.max(0, i.deliveredQuantity || 0));
+  const anyDelivered = items.some((i) => deliveredOf(i) > 0 || i.status);
+  const isPartial = items.some((i) => deliveredOf(i) < i.quantity) &&
+    anyDelivered;
+  if (!anyDelivered && !priced) return "";
+  const adjustedCod = priced
+    ? items.reduce((sum, i) => sum + deliveredOf(i) * i.unitAmountMinor, 0)
+    : null;
+  return '<div class="w8-section"><h3 class="u41">الأصناف والتسليم' +
+    (isPartial ? " الجزئي" : "") + "</h3>" +
+    (isPartial
+      ? '<div class="banner warn u35">' + icon("alert") +
+        "<div><b>سُلّم هذا الطلب جزئيًا.</b> الكميات المتبقية أدناه " +
+        "لم تُسلَّم، والتحصيل المعدَّل يحسب المُسلَّم فقط.</div></div>"
+      : "") +
+    '<div class="table-wrap"><table><thead><tr><th>الصنف</th>' +
+    "<th>المطلوب</th><th>المُسلَّم</th><th>المتبقي</th>" +
+    (priced ? "<th>سعر الوحدة</th><th>قيمة المُسلَّم</th>" : "") +
+    "<th>الحالة</th></tr></thead><tbody>" +
+    items.map((i) => {
+      const delivered = deliveredOf(i);
+      const status = i.status || (delivered >= i.quantity ? "delivered"
+        : delivered > 0 ? "partially_delivered" : "pending");
+      return "<tr><td>" + esc(i.description) + "</td>" +
+        "<td>" + num(i.quantity) + "</td>" +
+        "<td>" + num(delivered) + "</td>" +
+        "<td>" + num(i.quantity - delivered) + "</td>" +
+        (priced
+          ? '<td class="num">' + money(i.unitAmountMinor) + "</td>" +
+            '<td class="num">' + money(delivered * i.unitAmountMinor) + "</td>"
+          : "") +
+        '<td><span class="chip plain ' +
+        (ITEM_STATUS_CLASS[status] || "neutral") + '">' +
+        esc(ITEM_STATUS_AR[status] || status) + "</span></td></tr>";
+    }).join("") + "</tbody></table></div>" +
+    (priced && anyDelivered
+      ? '<dl class="kv w8-cod"><dt>التحصيل الأصلي</dt><dd class="money">' +
+        money(o.codAmountMinor) + "</dd>" +
+        "<dt>التحصيل المعدَّل</dt><dd class=\"money\">" +
+        money(adjustedCod) + " (للمُسلَّم فقط)</dd>" +
+        (adjustedCod !== o.codAmountMinor
+          ? "<dt>قيمة غير المُسلَّم</dt><dd class=\"money\">" +
+            money(o.codAmountMinor - adjustedCod) + "</dd>" : "") +
+        "</dl>"
+      : "") +
+    "</div>";
+}
 function renderDrawer({ order: o, events, proofs }) {
   const pending = pendingReturns.find((r) => r.orderId === o.id);
   const actions = [];
@@ -701,6 +796,10 @@ function renderDrawer({ order: o, events, proofs }) {
   }
   if (isManager() && ["new", "assigned"].includes(o.status)) {
     actions.push('<button class="btn danger-ghost block" id="drawerCancel">إلغاء الطلب</button>');
+  }
+  if (me.role !== "driver" && o.status === "delivered") {
+    actions.push('<button class="btn secondary block" id="drawerReturnPickup">' +
+      icon("undo") + "جدولة استلام مرتجع من العميل</button>");
   }
   const timeline = events.length
     ? '<ul class="timeline">' + events.map((e, i) =>
@@ -743,6 +842,7 @@ function renderDrawer({ order: o, events, proofs }) {
       ? "<dt>مرجع متجرك</dt><dd class='ltr'>" + esc(o.externalRef) + "</dd>" : "") +
     "<dt>إثبات التسليم</dt><dd>" + esc(proofText) + "</dd>" +
     "</dl>" +
+    parcelHtml(o) + partialDeliveryHtml(o) +
     '<div class="u29">' + actions.join("") + "</div>" +
     '<div><h3 class="u41">سجل الحالة</h3>' + timeline + "</div>" +
     (o.trackingToken
@@ -816,6 +916,8 @@ function renderDrawer({ order: o, events, proofs }) {
     act(() => api("POST",
       mp("/returns/" + encodeURIComponent(pending.id) + "/confirm"), {}),
       "تأكد استلام المرتجع."));
+  const pickupBtn = $("drawerReturnPickup");
+  if (pickupBtn) pickupBtn.onclick = () => openCreateReturnPickup(o.id);
   const labelBtn = $("drawerLabel");
   if (labelBtn) labelBtn.onclick = () => openLabelsSheet([o.id]);
   const proofBtn = $("drawerProof");
@@ -952,6 +1054,504 @@ async function renderInbox() {
   });
 }
 
+/* ================= aftersales: customer requests + return pickups ==
+   Wave 8. Customer requests: GET /customer-requests?status= (manager/
+   staff read; manager decides). Return pickups: GET /returns,
+   POST /orders/:id/return-pickup, /returns/:id/assign-pickup|
+   collect-pickup|cancel-pickup|inspect|confirm. Permissions mirror
+   the domain: decide/cancel/inspect/confirm are manager-only,
+   create/assign manager+staff, collect is the assigned driver only. */
+const CUSTOMER_REQUEST_TYPE_AR = { reschedule: "إعادة جدولة التسليم",
+  address_note: "ملاحظة على العنوان",
+  delivery_instructions: "تعليمات تسليم" };
+const CUSTOMER_REQUEST_STATUS_AR = { pending: "بانتظار قرارك",
+  approved: "اعتُمد", rejected: "رُفض" };
+const CUSTOMER_REQUEST_STATUS_CLASS = { pending: "new",
+  approved: "done", rejected: "problem" };
+const PICKUP_STATUS_AR = { scheduled: "مجدول — بانتظار مندوب",
+  assigned: "أُسند لمندوب", picked_up: "استلمه المندوب من العميل",
+  received: "وصل المتجر", inspected: "فُحص وأُقفل", cancelled: "أُلغي" };
+const PICKUP_STATUS_CLASS = { scheduled: "new", assigned: "progress",
+  picked_up: "progress", received: "done", inspected: "done",
+  cancelled: "neutral" };
+const INSPECTION_OUTCOME_AR = { restock: "سليم — يعود للمخزون",
+  damaged: "تالف", dispose: "يُتلف", missing_items: "أصناف ناقصة",
+  wrong_item: "صنف خاطئ" };
+const RETURN_REASON_AR = { customer_refused: "رفض العميل / إرجاع منه",
+  wrong_item: "صنف خاطئ", damaged_goods: "بضاعة تالفة",
+  duplicate_order: "طلب مكرر", customer_cancelled: "ألغى العميل",
+  merchant_recall: "استدعاء من المتجر", other: "سبب آخر" };
+const orderLabel = (orderId, orderNumber) => {
+  const order = orders.find((o) => o.id === orderId);
+  const number = orderNumber ?? (order ? order.orderNumber : null);
+  return (number ? "طلب #" + num(number) : "طلب") +
+    (order ? " — " + order.customerName : "");
+};
+function renderAftersales() {
+  const root = $("viewRoot");
+  const reqTabs = [["pending", "بانتظار القرار"], ["approved", "معتمدة"],
+    ["rejected", "مرفوضة"], ["all", "الكل"]];
+  const returnTabs = [["all", "الكل"], ["scheduled", "مجدولة"],
+    ["assigned", "مسندة"], ["picked_up", "بيد المندوب"],
+    ["received", "وصلت المتجر"], ["inspected", "مفحوصة"],
+    ["cancelled", "ملغاة"]];
+  root.innerHTML =
+    '<div class="page-head"><div><h2>طلبات العملاء ومرتجعات الاستلام</h2>' +
+    "<p>طلبات يرسلها العميل من صفحة التتبع، واستلام بضاعة مرتجعة " +
+    "من العميل بعد التسليم وفحصها عند وصولها.</p></div>" +
+    '<span class="spacer"></span>' +
+    '<button class="btn secondary" id="aftersalesRefresh">' +
+    icon("refresh") + "تحديث</button></div>" +
+    (me.role !== "driver"
+      ? '<div class="card card-pad"><div class="toolbar">' +
+        "<h3>طلبات العملاء</h3><span class='spacer'></span>" +
+        '<div class="filter-tabs" role="group" aria-label="تصفية طلبات العملاء">' +
+        reqTabs.map(([id, label]) =>
+          '<button type="button" data-req-filter="' + id + '"' +
+          (aftersalesReqFilter === id ? ' class="active"' : "") + ">" +
+          esc(label) + "</button>").join("") + "</div></div>" +
+        (isManager() ? ""
+          : '<p class="muted u41">الاعتماد والرفض لمدير المتجر؛ ' +
+            "يمكنك الاطلاع على الطلبات هنا.</p>") +
+        '<div id="customerRequestsBody">' + skeletonRows(3) + "</div></div>"
+      : "") +
+    '<div class="card card-pad u6"><div class="toolbar">' +
+    "<h3>مرتجعات الاستلام من العميل</h3><span class='spacer'></span>" +
+    (me.role !== "driver"
+      ? '<button class="btn secondary sm" id="newReturnPickupBtn">' +
+        icon("plus") + "جدولة استلام مرتجع</button>" : "") +
+    '<div class="filter-tabs" role="group" aria-label="تصفية المرتجعات">' +
+    returnTabs.map(([id, label]) =>
+      '<button type="button" data-return-filter="' + id + '"' +
+      (aftersalesReturnFilter === id ? ' class="active"' : "") + ">" +
+      esc(label) + "</button>").join("") + "</div></div>" +
+    '<div id="returnPickupsBody">' + skeletonRows(3) + "</div></div>";
+  $("aftersalesRefresh").onclick = () => renderAftersales();
+  root.querySelectorAll("[data-req-filter]").forEach((b) => {
+    b.onclick = () => {
+      aftersalesReqFilter = b.getAttribute("data-req-filter");
+      renderAftersales();
+    };
+  });
+  root.querySelectorAll("[data-return-filter]").forEach((b) => {
+    b.onclick = () => {
+      aftersalesReturnFilter = b.getAttribute("data-return-filter");
+      renderAftersales();
+    };
+  });
+  const newBtn = $("newReturnPickupBtn");
+  if (newBtn) newBtn.onclick = () => openCreateReturnPickup(null);
+  if (me.role !== "driver") loadCustomerRequests();
+  loadReturnPickups();
+}
+async function loadCustomerRequests() {
+  const el = $("customerRequestsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const query = aftersalesReqFilter === "all"
+      ? "" : "?status=" + encodeURIComponent(aftersalesReqFilter);
+    const { customerRequests } = await api("GET",
+      mp("/customer-requests" + query));
+    if (aftersalesReqFilter === "pending") {
+      customerRequestPending = customerRequests.length;
+      renderNav();
+    }
+    el.innerHTML = customerRequests.length
+      ? '<div class="w8-list">' + customerRequests.map((row, i) => {
+          const r = row.request;
+          return '<article class="alert-card"><div class="alert-head">' +
+            '<h3 class="alert-title">' +
+            esc(CUSTOMER_REQUEST_TYPE_AR[r.type] || r.type) + "</h3>" +
+            '<span class="spacer"></span>' +
+            '<span class="chip plain ' +
+            (CUSTOMER_REQUEST_STATUS_CLASS[r.status] || "neutral") + '">' +
+            esc(CUSTOMER_REQUEST_STATUS_AR[r.status] || r.status) +
+            "</span></div>" +
+            '<div class="w8-meta"><span>' +
+            esc(orderLabel(row.orderId, row.orderNumber)) + "</span>" +
+            "<span>وصل " + esc(ago(r.createdAt)) + " · " +
+            esc(when(r.createdAt)) + "</span>" +
+            (r.requestedWindowStart
+              ? "<span>الموعد المطلوب: " + esc(when(r.requestedWindowStart)) +
+                (r.requestedWindowEnd
+                  ? " — " + esc(when(r.requestedWindowEnd)) : "") + "</span>"
+              : "") + "</div>" +
+            (r.note ? '<p class="alert-body">' + esc(r.note) + "</p>" : "") +
+            (r.decisionNote
+              ? '<p class="muted">ملاحظة القرار: ' + esc(r.decisionNote) +
+                (r.decidedAt ? " · " + esc(when(r.decidedAt)) : "") + "</p>"
+              : "") +
+            '<div class="alert-actions">' +
+            (orders.some((o) => o.id === row.orderId)
+              ? '<button class="btn secondary sm" data-req-order="' + i +
+                '">' + icon("box") + "فتح الطلب</button>" : "") +
+            (isManager() && r.status === "pending"
+              ? '<button class="btn sm" data-req-approve="' + i + '">' +
+                icon("check") + "اعتماد</button>" +
+                '<button class="btn danger-ghost sm" data-req-reject="' + i +
+                '">رفض</button>' : "") +
+            "</div></article>";
+        }).join("") + "</div>"
+      : emptyState({ icon: "bell", title: "لا طلبات عملاء هنا",
+          body: "حين يطلب عميل إعادة جدولة أو يضيف ملاحظة من صفحة " +
+            "التتبع، يظهر طلبه هنا بانتظار قرارك." });
+    el.querySelectorAll("[data-req-order]").forEach((b) => {
+      b.onclick = () => openOrderDrawer(
+        customerRequests[Number(b.getAttribute("data-req-order"))].orderId);
+    });
+    el.querySelectorAll("[data-req-approve]").forEach((b) => {
+      b.onclick = () => openDecideCustomerRequest(
+        customerRequests[Number(b.getAttribute("data-req-approve"))],
+        "approved");
+    });
+    el.querySelectorAll("[data-req-reject]").forEach((b) => {
+      b.onclick = () => openDecideCustomerRequest(
+        customerRequests[Number(b.getAttribute("data-req-reject"))],
+        "rejected");
+    });
+  } catch (err) { sectionError(el, err, loadCustomerRequests); }
+}
+function openDecideCustomerRequest(row, decision) {
+  const r = row.request;
+  const approve = decision === "approved";
+  const wrap = openModal(
+    "<h2>" + (approve ? "اعتماد طلب العميل" : "رفض طلب العميل") + "</h2>" +
+    '<p class="muted u45">' +
+    esc(CUSTOMER_REQUEST_TYPE_AR[r.type] || r.type) + " · " +
+    esc(orderLabel(row.orderId, row.orderNumber)) +
+    (approve
+      ? ". الاعتماد يطبّق الطلب على الطلب فورًا ويُسجَّل في سجله."
+      : ". الرفض لا يغيّر الطلب، ويُسجَّل القرار في سجله.") + "</p>" +
+    (r.note ? '<p class="alert-body">' + esc(r.note) + "</p>" : "") +
+    '<form id="decideRequestForm" novalidate>' +
+    '<div class="field"><label for="decideNote">ملاحظة القرار (اختيارية)</label>' +
+    '<textarea id="decideNote" maxlength="500" rows="3" ' +
+    'placeholder="مثال: سنتصل بالعميل للتأكيد"></textarea></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg' + (approve ? "" : " danger") +
+    '" type="submit" id="decideSubmit">' +
+    (approve ? "اعتماد الطلب" : "رفض الطلب") + "</button>" +
+    '<button class="btn secondary lg" type="button" id="decideCancel">' +
+    "إلغاء</button></div></form>");
+  wrap.querySelector("#decideCancel").onclick = closeModal;
+  wrap.querySelector("#decideRequestForm").onsubmit = async (e) => {
+    e.preventDefault();
+    await busy($("decideSubmit"), async () => {
+      try {
+        await api("POST", mp("/orders/" + encodeURIComponent(row.orderId) +
+          "/customer-requests/" + encodeURIComponent(r.id) + "/decide"),
+          { decision, note: $("decideNote").value.trim() || null });
+        closeModal();
+        toast(approve ? "اعتُمد طلب العميل وطُبّق على الطلب."
+          : "رُفض طلب العميل.");
+        await reload(false);
+        renderAftersales();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+async function loadReturnPickups() {
+  const el = $("returnPickupsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { returns } = await api("GET", mp("/returns"));
+    const pickups = returns.filter((r) => r.kind === "pickup_return");
+    const visible = aftersalesReturnFilter === "all" ? pickups
+      : pickups.filter((r) => r.pickupStatus === aftersalesReturnFilter);
+    el.innerHTML = visible.length
+      ? '<div class="table-wrap"><table><thead><tr><th>الطلب</th>' +
+        "<th>الحالة</th><th>السبب</th><th>موعد الاستلام</th>" +
+        "<th>المندوب</th><th>أُنشئ</th><th></th></tr></thead><tbody>" +
+        visible.map((r) => {
+          const i = returns.indexOf(r);
+          const canAssign = me.role !== "driver" &&
+            ["scheduled", "assigned"].includes(r.pickupStatus);
+          const canCollect = me.role === "driver" &&
+            r.pickupStatus === "assigned" && r.pickupDriverId === me.driverId;
+          const canCancel = isManager() &&
+            ["scheduled", "assigned"].includes(r.pickupStatus);
+          const canConfirm = isManager() && r.status === "pending" &&
+            r.pickupStatus === "picked_up";
+          const canInspect = isManager() && r.status === "confirmed" &&
+            !r.inspection;
+          return "<tr><td><span class='cell-main'>" +
+            esc(orderLabel(r.orderId, null)) + "</span>" +
+            (r.inspection
+              ? '<div class="cell-sub">الفحص: ' +
+                esc(INSPECTION_OUTCOME_AR[r.inspection.outcome] ||
+                  r.inspection.outcome) + "</div>" : "") +
+            (r.cancelReason
+              ? '<div class="cell-sub">سبب الإلغاء: ' +
+                esc(r.cancelReason) + "</div>" : "") + "</td>" +
+            '<td><span class="chip plain ' +
+            (PICKUP_STATUS_CLASS[r.pickupStatus] || "neutral") + '">' +
+            esc(PICKUP_STATUS_AR[r.pickupStatus] || r.pickupStatus || "—") +
+            "</span></td>" +
+            "<td>" + esc(RETURN_REASON_AR[r.reasonCode] || r.reason || "—") +
+            (r.reason && RETURN_REASON_AR[r.reasonCode] &&
+              r.reason !== r.reasonCode
+              ? '<div class="cell-sub">' + esc(r.reason) + "</div>" : "") +
+            "</td>" +
+            "<td>" + (r.pickupWindowStart
+              ? esc(when(r.pickupWindowStart)) +
+                (r.pickupWindowEnd
+                  ? '<div class="cell-sub">حتى ' +
+                    esc(when(r.pickupWindowEnd)) + "</div>" : "")
+              : "غير محدد") + "</td>" +
+            "<td>" + esc(r.pickupDriverId
+              ? driverName(r.pickupDriverId) : "غير مُسند") + "</td>" +
+            "<td>" + esc(ago(r.createdAt)) + "</td>" +
+            '<td><span class="row-actions">' +
+            (canAssign
+              ? '<button class="btn secondary sm" data-pickup-assign="' + i +
+                '">' + (r.pickupStatus === "assigned"
+                  ? "تغيير المندوب" : "إسناد مندوب") + "</button>" : "") +
+            (canCollect
+              ? '<button class="btn sm" data-pickup-collect="' + i + '">' +
+                icon("check") + "استلمت البضاعة من العميل</button>" : "") +
+            (canConfirm
+              ? '<button class="btn sm" data-pickup-confirm="' + i + '">' +
+                "تأكيد وصولها المتجر</button>" : "") +
+            (canInspect
+              ? '<button class="btn sm" data-pickup-inspect="' + i + '">' +
+                "فحص البضاعة</button>" : "") +
+            (canCancel
+              ? '<button class="btn danger-ghost sm" data-pickup-cancel="' +
+                i + '">إلغاء الاستلام</button>' : "") +
+            "</span></td></tr>";
+        }).join("") + "</tbody></table></div>"
+      : emptyState({ icon: "undo", title: "لا مرتجعات استلام هنا",
+          body: me.role === "driver"
+            ? "حين يُسند إليك استلام بضاعة مرتجعة من عميل يظهر هنا."
+            : "لطلب مُسلَّم يريد العميل إرجاع بضاعته، جدوِل استلامًا " +
+              "من هنا أو من تفاصيل الطلب." });
+    const wire = (attr, fn) => el.querySelectorAll("[" + attr + "]")
+      .forEach((b) => b.onclick = () =>
+        fn(returns[Number(b.getAttribute(attr))], b));
+    wire("data-pickup-assign", (r) => openAssignReturnPickup(r));
+    wire("data-pickup-collect", (r) => openCollectReturnPickup(r));
+    wire("data-pickup-inspect", (r) => openInspectReturn(r));
+    wire("data-pickup-cancel", async (r) => {
+      const reason = await promptDialog({
+        title: "إلغاء استلام المرتجع",
+        label: "سبب الإلغاء *",
+        placeholder: "مثال: غيّر العميل رأيه",
+        confirmText: "إلغاء الاستلام",
+      });
+      if (!reason) return;
+      try {
+        await api("POST", mp("/returns/" + encodeURIComponent(r.id) +
+          "/cancel-pickup"), { reason });
+        toast("أُلغي استلام المرتجع.");
+        await reload(false);
+        renderAftersales();
+      } catch (err) { toast(err.message, false); }
+    });
+    wire("data-pickup-confirm", async (r, b) => {
+      if (!await confirmDialog({
+        title: "تأكيد وصول البضاعة إلى المتجر؟",
+        body: "يُقفل الاستلام ويصبح المرتجع جاهزًا لفحص المخزون.",
+        confirmText: "تأكيد الوصول",
+      })) return;
+      await busy(b, async () => {
+        try {
+          await api("POST", mp("/returns/" + encodeURIComponent(r.id) +
+            "/confirm"), {});
+          toast("تأكد وصول المرتجع. افحصه الآن لتسجيل حالته.");
+          await reload(false);
+          renderAftersales();
+        } catch (err) { toast(err.message, false); }
+      });
+    });
+  } catch (err) { sectionError(el, err, loadReturnPickups); }
+}
+function openCreateReturnPickup(preselectedOrderId) {
+  const delivered = orders.filter((o) => o.status === "delivered");
+  if (!delivered.length) {
+    toast("لا طلبات مُسلَّمة لجدولة استلام مرتجع منها.", false);
+    return;
+  }
+  const wrap = openModal(
+    "<h2>جدولة استلام مرتجع من العميل</h2>" +
+    '<p class="muted u45">لطلب سبق تسليمه. يبقى الطلب «مُسلَّمًا»؛ ' +
+    "الاستلام والفحص يُسجَّلان على المرتجع.</p>" +
+    '<form id="returnPickupForm" novalidate>' +
+    '<div class="field"><label for="rpOrder">الطلب المُسلَّم *</label>' +
+    '<select id="rpOrder">' + delivered.map((o) =>
+      '<option value="' + esc(o.id) + '"' +
+      (o.id === preselectedOrderId ? " selected" : "") + ">" +
+      esc(orderLabel(o.id, o.orderNumber)) + " · " +
+      esc(o.dropoffAddress) + "</option>").join("") + "</select></div>" +
+    '<div class="form-grid">' +
+    '<div class="field"><label for="rpReasonCode">سبب الإرجاع *</label>' +
+    '<select id="rpReasonCode">' +
+    Object.entries(RETURN_REASON_AR).map(([code, label]) =>
+      '<option value="' + code + '">' + esc(label) + "</option>").join("") +
+    "</select></div>" +
+    '<div class="field"><label for="rpDriver">المندوب</label>' +
+    '<select id="rpDriver"><option value="">يُسند لاحقًا</option>' +
+    drivers.map((d) => '<option value="' + esc(d.id) + '">' +
+      esc(d.name) + "</option>").join("") + "</select></div>" +
+    '<div class="field"><label for="rpWindowStart">بداية موعد الاستلام</label>' +
+    '<input id="rpWindowStart" type="datetime-local"></div>' +
+    '<div class="field"><label for="rpWindowEnd">نهاية موعد الاستلام</label>' +
+    '<input id="rpWindowEnd" type="datetime-local"></div></div>' +
+    '<div class="field"><label for="rpNote">ملاحظة</label>' +
+    '<textarea id="rpNote" maxlength="500" rows="2" ' +
+    'placeholder="مثال: البضاعة في علبتها الأصلية"></textarea></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="rpSubmit">جدولة الاستلام</button>' +
+    '<button class="btn secondary lg" type="button" id="rpCancel">إلغاء</button>' +
+    "</div></form>", { wide: true });
+  wrap.querySelector("#rpCancel").onclick = closeModal;
+  wrap.querySelector("#returnPickupForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const start = $("rpWindowStart").value;
+    const end = $("rpWindowEnd").value;
+    if (start && end && new Date(end) <= new Date(start)) {
+      return fieldError("rpWindowEnd", "نهاية الموعد بعد بدايته.");
+    }
+    await busy($("rpSubmit"), async () => {
+      try {
+        await api("POST", mp("/orders/" +
+          encodeURIComponent($("rpOrder").value) + "/return-pickup"), {
+          reasonCode: $("rpReasonCode").value,
+          note: $("rpNote").value.trim() || null,
+          pickupWindowStart: start ? new Date(start).toISOString() : null,
+          pickupWindowEnd: end ? new Date(end).toISOString() : null,
+          driverId: $("rpDriver").value || null,
+        });
+        closeModal();
+        closeDrawer();
+        toast("جُدول استلام المرتجع.");
+        await reload(false);
+        if (currentView === "aftersales") renderAftersales();
+        else go("aftersales");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function openAssignReturnPickup(r) {
+  const wrap = openModal(
+    "<h2>إسناد استلام المرتجع</h2>" +
+    '<p class="muted u45">' + esc(orderLabel(r.orderId, null)) + "</p>" +
+    '<form id="assignPickupForm" novalidate>' +
+    '<div class="field"><label for="apDriver">المندوب *</label>' +
+    '<select id="apDriver">' + drivers.map((d) =>
+      '<option value="' + esc(d.id) + '"' +
+      (r.pickupDriverId === d.id ? " selected" : "") + ">" +
+      esc(d.name) + "</option>").join("") + "</select></div>" +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="apSubmit">إسناد</button>' +
+    '<button class="btn secondary lg" type="button" id="apCancel">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#apCancel").onclick = closeModal;
+  wrap.querySelector("#assignPickupForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("apDriver").value) return fieldError("apDriver", "اختر مندوبًا.");
+    await busy($("apSubmit"), async () => {
+      try {
+        await api("POST", mp("/returns/" + encodeURIComponent(r.id) +
+          "/assign-pickup"), { driverId: $("apDriver").value });
+        closeModal();
+        toast("أُسند الاستلام إلى " + driverName($("apDriver").value) + ".");
+        await reload(false);
+        renderAftersales();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function openCollectReturnPickup(r) {
+  const wrap = openModal(
+    "<h2>استلام البضاعة من العميل</h2>" +
+    '<p class="muted u45">' + esc(orderLabel(r.orderId, null)) +
+    ". سجّل حالة البضاعة كما استلمتها.</p>" +
+    '<form id="collectPickupForm" novalidate>' +
+    '<div class="field"><label for="cpCondition">حالة البضاعة (اختيارية)</label>' +
+    '<textarea id="cpCondition" maxlength="500" rows="3" ' +
+    'placeholder="مثال: العلبة مفتوحة، الصنف سليم ظاهريًا"></textarea></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="cpSubmit">' +
+    "تأكيد الاستلام من العميل</button>" +
+    '<button class="btn secondary lg" type="button" id="cpCancel">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#cpCancel").onclick = closeModal;
+  wrap.querySelector("#collectPickupForm").onsubmit = async (e) => {
+    e.preventDefault();
+    await busy($("cpSubmit"), async () => {
+      try {
+        await api("POST", mp("/returns/" + encodeURIComponent(r.id) +
+          "/collect-pickup"),
+          { conditionNote: $("cpCondition").value.trim() || null });
+        closeModal();
+        toast("سُجل استلامك البضاعة. سلّمها للمتجر ليؤكد وصولها.");
+        await reload(false);
+        renderAftersales();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function openInspectReturn(r) {
+  const order = orders.find((o) => o.id === r.orderId);
+  const items = order && Array.isArray(order.items) ? order.items : [];
+  const wrap = openModal(
+    "<h2>فحص البضاعة المرتجعة</h2>" +
+    '<p class="muted u45">' + esc(orderLabel(r.orderId, null)) +
+    ". الفحص يُسجَّل مرة واحدة ولا يُعدَّل.</p>" +
+    '<form id="inspectReturnForm" novalidate>' +
+    '<div class="field"><label for="irOutcome">نتيجة الفحص *</label>' +
+    '<select id="irOutcome">' +
+    Object.entries(INSPECTION_OUTCOME_AR).map(([code, label]) =>
+      '<option value="' + code + '">' + esc(label) + "</option>").join("") +
+    "</select></div>" +
+    (items.length
+      ? '<div class="field"><label>الكميات المستلمة فعليًا</label>' +
+        items.map((item, i) =>
+          '<div class="w8-inspect-row"><span>' + esc(item.description) +
+          " (من " + num(item.quantity) + ')</span>' +
+          '<input id="irQty' + i + '" type="number" min="0" max="' +
+          item.quantity + '" value="' + item.quantity +
+          '" aria-label="الكمية المستلمة من ' + esc(item.description) +
+          '"></div>').join("") + "</div>"
+      : "") +
+    '<div class="field"><label for="irNote">ملاحظة الفحص (اختيارية)</label>' +
+    '<textarea id="irNote" maxlength="500" rows="2"></textarea></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="irSubmit">تسجيل الفحص</button>' +
+    '<button class="btn secondary lg" type="button" id="irCancel">إلغاء</button>' +
+    "</div></form>", { wide: true });
+  wrap.querySelector("#irCancel").onclick = closeModal;
+  wrap.querySelector("#inspectReturnForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const itemsReceived = [];
+    for (let i = 0; i < items.length; i++) {
+      const quantity = parseInt($("irQty" + i).value, 10);
+      if (!Number.isInteger(quantity) || quantity < 0 ||
+          quantity > items[i].quantity) {
+        return fieldError("irQty" + i,
+          "كمية بين صفر و" + num(items[i].quantity) + ".");
+      }
+      if (quantity > 0) {
+        itemsReceived.push({ itemId: items[i].id || "item-" + (i + 1),
+          quantity });
+      }
+    }
+    await busy($("irSubmit"), async () => {
+      try {
+        await api("POST", mp("/returns/" + encodeURIComponent(r.id) +
+          "/inspect"), { outcome: $("irOutcome").value,
+            note: $("irNote").value.trim() || null, itemsReceived });
+        closeModal();
+        toast("سُجل فحص المرتجع وأُقفل.");
+        await reload(false);
+        renderAftersales();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
 /* ================= create order ================= */
 function openCreateOrder() {
   const wrap = openModal(
@@ -986,9 +1586,29 @@ function openCreateOrder() {
     '<div class="field"><label for="coCod">التحصيل عند الاستلام (ريال)</label>' +
     '<input id="coCod" type="number" min="0" step="0.01" value="0">' +
     '<div class="hint">صفر يعني مدفوعًا مسبقًا.</div></div>' +
+    '<div class="field"><label for="coUnitAmount">سعر الوحدة (ريال)</label>' +
+    '<input id="coUnitAmount" type="number" min="0" step="0.01" placeholder="اختياري">' +
+    '<div class="hint">إن أدخلته صار التحصيل = السعر × الكمية، وأمكن ' +
+    'التسليم الجزئي بدقة.</div></div>' +
     '<div class="field"><label for="coExternalRef">مرجع الطلب في متجرك</label>' +
     '<input id="coExternalRef" maxlength="120" dir="ltr" placeholder="STORE-1001">' +
     '<div class="hint">اختياري وفريد — يمنع تكرار الطلب عند إعادة الإرسال.</div></div>' +
+    "</div></div>" +
+    '<div class="form-section"><h3>' + icon("box") + "بيانات الطرد (اختيارية)</h3>" +
+    '<div class="form-grid">' +
+    '<div class="field"><label for="coLengthCm">الطول (سم)</label>' +
+    '<input id="coLengthCm" type="number" min="0" step="0.1"></div>' +
+    '<div class="field"><label for="coWidthCm">العرض (سم)</label>' +
+    '<input id="coWidthCm" type="number" min="0" step="0.1"></div>' +
+    '<div class="field"><label for="coHeightCm">الارتفاع (سم)</label>' +
+    '<input id="coHeightCm" type="number" min="0" step="0.1"></div>' +
+    '<div class="field"><label for="coWeightKg">الوزن (كجم)</label>' +
+    '<input id="coWeightKg" type="number" min="0" step="0.01"></div>' +
+    '<div class="field"><label for="coDeclaredValue">القيمة المعلنة (ريال)</label>' +
+    '<input id="coDeclaredValue" type="number" min="0" step="0.01">' +
+    '<div class="hint">للتأمين والمسؤولية عن البضاعة.</div></div>' +
+    '<label class="check-row"><input type="checkbox" id="coFragile">' +
+    "<span>قابل للكسر — يحتاج معاملة حذرة</span></label>" +
     "</div></div>" +
     '<div class="modal-actions">' +
     '<button class="btn lg" id="createOrderBtn" type="submit">إنشاء الطلب</button>' +
@@ -1015,6 +1635,25 @@ function openCreateOrder() {
         "أدخل الإحداثيين معًا أو اتركهما فارغين.");
     }
     const lat = parseFloat(latRaw), lng = parseFloat(lngRaw);
+    const optNum = (id) => {
+      const raw = $(id).value.trim();
+      if (raw === "") return null;
+      const value = parseFloat(raw);
+      return Number.isFinite(value) && value >= 0 ? value : NaN;
+    };
+    const parcelNums = {};
+    for (const [id, key] of [["coLengthCm", "lengthCm"],
+        ["coWidthCm", "widthCm"], ["coHeightCm", "heightCm"],
+        ["coWeightKg", "weightKg"], ["coDeclaredValue", "declaredValue"],
+        ["coUnitAmount", "unitAmount"]]) {
+      parcelNums[key] = optNum(id);
+      if (Number.isNaN(parcelNums[key])) {
+        return fieldError(id, "أدخل رقمًا غير سالب أو اتركه فارغًا.");
+      }
+    }
+    const hasParcel = parcelNums.lengthCm !== null ||
+      parcelNums.widthCm !== null || parcelNums.heightCm !== null ||
+      parcelNums.declaredValue !== null || $("coFragile").checked;
     await busy($("createOrderBtn"), async () => {
       try {
         const data = await api("POST", mp("/orders"), {
@@ -1025,8 +1664,26 @@ function openCreateOrder() {
           ...(Number.isFinite(lat) && Number.isFinite(lng)
             ? { dropoffLocation: { lat, lng } } : {}),
           items: [{ description: $("coItem").value.trim(),
-            quantity: parseInt($("coQty").value, 10) || 1 }],
-          codAmountMinor: Math.round(parseFloat($("coCod").value || "0") * 100),
+            quantity: parseInt($("coQty").value, 10) || 1,
+            ...(parcelNums.unitAmount !== null
+              ? { unitAmountMinor: Math.round(parcelNums.unitAmount * 100) }
+              : {}) }],
+          // Priced items define the COD server-side; sending a
+          // mismatching codAmountMinor would be rejected.
+          ...(parcelNums.unitAmount === null
+            ? { codAmountMinor:
+                Math.round(parseFloat($("coCod").value || "0") * 100) }
+            : {}),
+          ...(parcelNums.weightKg !== null
+            ? { weightGrams: Math.round(parcelNums.weightKg * 1000) } : {}),
+          ...(hasParcel ? { parcel: {
+            lengthCm: parcelNums.lengthCm,
+            widthCm: parcelNums.widthCm,
+            heightCm: parcelNums.heightCm,
+            declaredValueMinor: parcelNums.declaredValue === null ? null
+              : Math.round(parcelNums.declaredValue * 100),
+            fragile: $("coFragile").checked,
+          } } : {}),
           ...($("coExternalRef").value.trim()
             ? { externalRef: $("coExternalRef").value.trim() } : {}),
         });
@@ -1666,14 +2323,13 @@ async function renderIntegrations() {
   const root = $("viewRoot");
   root.innerHTML = skeletonRows(6);
   try {
-    const [keysRes, hooksRes, deliveriesRes] = await Promise.all([
+    const [keysRes, hooksRes] = await Promise.all([
       api("GET", mp("/api-keys")),
       api("GET", mp("/webhooks")),
-      api("GET", mp("/webhook-deliveries?limit=10")),
     ]);
     const keys = keysRes.apiKeys;
     const hooks = hooksRes.webhooks;
-    const deliveries = deliveriesRes.deliveries;
+    webhookEndpoints = hooks;
     root.innerHTML =
       '<div class="page-head"><div><h2>التكامل مع متجرك</h2>' +
       "<p>اربط متجرك الإلكتروني: أنشئ الطلبات آليًا واستقبل تحديثات حالتها.</p></div></div>" +
@@ -1729,19 +2385,30 @@ async function renderIntegrations() {
           "</tbody></table></div>"
         : emptyState({ icon: "plug", title: "لا Webhooks بعد",
             body: "أضف رابطًا ليصلك تحديث كل طلب لحظة حدوثه." })) +
-      (deliveries.length
-        ? "<h3 class='u66'>آخر محاولات الإرسال</h3>" +
-          '<div class="table-wrap"><table><thead><tr><th>الحدث</th><th>الحالة</th>' +
-          "<th>المحاولات</th><th>آخر خطأ</th><th>الوقت</th></tr></thead><tbody>" +
-          deliveries.map((d) =>
-            "<tr><td class='ltr small-text'>" + esc(d.event) + "</td><td>" +
-            esc(DELIVERY_STATUS_AR[d.status] || d.status) +
-            (d.lastStatusCode ? " (HTTP " + d.lastStatusCode + ")" : "") +
-            "</td><td>" + num(d.attempts) + "</td><td>" +
-            esc(d.lastError || "—") + "</td><td>" + esc(ago(d.createdAt)) +
-            "</td></tr>").join("") + "</tbody></table></div>"
-        : "") +
-      "</div>";
+      "</div>" +
+      '<div class="card card-pad u6"><div class="toolbar u4">' +
+      "<h3>مراقبة إرسال الـ Webhooks</h3><span class='spacer'></span>" +
+      '<div class="filter-tabs" role="group" ' +
+      'aria-label="تصفية محاولات الإرسال">' +
+      [["all", "الكل"], ["pending", "بانتظار الإرسال"],
+       ["delivered", "تم الإرسال"], ["failed", "فشل"]].map(([id, label]) =>
+        '<button type="button" data-delivery-filter="' + id + '"' +
+        (webhookDeliveryFilter === id ? ' class="active"' : "") + ">" +
+        esc(label) + "</button>").join("") + "</div>" +
+      '<button class="btn secondary sm" id="deliveriesRefresh">' +
+      icon("refresh") + "تحديث</button></div>" +
+      '<p class="muted u41">كل محاولة إرسال: حالتها وعدد محاولاتها ' +
+      "وزمن الاستجابة وآخر خطأ وموعد إعادة المحاولة. إعادة الإرسال " +
+      "ترسل الحدث نفسه موقّعًا من جديد.</p>" +
+      '<div id="webhookDeliveriesBody">' + skeletonRows(3) + "</div></div>";
+    root.querySelectorAll("[data-delivery-filter]").forEach((b) => {
+      b.onclick = () => {
+        webhookDeliveryFilter = b.getAttribute("data-delivery-filter");
+        renderIntegrations();
+      };
+    });
+    $("deliveriesRefresh").onclick = () => loadWebhookDeliveries();
+    loadWebhookDeliveries();
     $("newKeyBtn").onclick = openCreateApiKey;
     $("newHookBtn").onclick = openCreateWebhook;
     root.querySelectorAll("[data-revoke-key]").forEach((b) => {
@@ -1803,6 +2470,85 @@ async function renderIntegrations() {
   } catch (err) {
     viewError(err, renderIntegrations);
   }
+}
+
+const DELIVERY_STATUS_CLASS = { pending: "new", delivered: "done",
+  failed: "problem" };
+async function loadWebhookDeliveries() {
+  const el = $("webhookDeliveriesBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { deliveries } = await api("GET",
+      mp("/webhook-deliveries?limit=50"));
+    const visible = webhookDeliveryFilter === "all" ? deliveries
+      : deliveries.filter((d) => d.status === webhookDeliveryFilter);
+    const endpointLabel = (d) => {
+      const hook = webhookEndpoints.find((w) => w.id === d.endpointId);
+      return hook ? hook.url : (d.endpointId || "—");
+    };
+    el.innerHTML = visible.length
+      ? '<div class="table-wrap"><table><thead><tr><th>الحدث</th>' +
+        "<th>الرابط</th><th>الحالة</th><th>المحاولات</th>" +
+        "<th>زمن الاستجابة</th><th>آخر محاولة</th>" +
+        "<th>المحاولة التالية</th><th>آخر خطأ</th><th></th>" +
+        "</tr></thead><tbody>" +
+        visible.map((d) => {
+          const i = deliveries.indexOf(d);
+          return "<tr><td class='ltr small-text'>" + esc(d.event) +
+            '<div class="cell-sub">' + esc(ago(d.createdAt)) + "</div></td>" +
+            "<td class='ltr small-text'>" + esc(endpointLabel(d)) + "</td>" +
+            '<td><span class="chip plain ' +
+            (DELIVERY_STATUS_CLASS[d.status] || "neutral") + '">' +
+            esc(DELIVERY_STATUS_AR[d.status] || d.status) + "</span>" +
+            (d.lastStatusCode
+              ? '<div class="cell-sub ltr">HTTP ' +
+                esc(d.lastStatusCode) + "</div>" : "") + "</td>" +
+            "<td>" + num(d.attempts) + "</td>" +
+            "<td>" + (d.lastLatencyMs === null ||
+                d.lastLatencyMs === undefined
+              ? "—" : '<span class="ltr">' + num(d.lastLatencyMs) +
+                " ms</span>") + "</td>" +
+            "<td>" + (d.lastAttemptAt ? esc(when(d.lastAttemptAt)) : "—") +
+            "</td>" +
+            "<td>" + (d.nextAttemptAt ? esc(when(d.nextAttemptAt)) : "—") +
+            "</td>" +
+            "<td class='small-text'>" + esc(d.lastError || "—") + "</td>" +
+            '<td><span class="row-actions">' +
+            (d.status !== "delivered"
+              ? '<button class="btn secondary sm" data-delivery-replay="' +
+                i + '">' + icon("refresh") + "إعادة إرسال</button>" : "") +
+            "</span></td></tr>";
+        }).join("") + "</tbody></table></div>"
+      : emptyState({ icon: "plug", title: "لا محاولات إرسال هنا",
+          body: "حين تُرسل المنصة حدثًا إلى رابطك تظهر المحاولة هنا " +
+            "بحالتها وزمن استجابتها وأي خطأ." });
+    el.querySelectorAll("[data-delivery-replay]").forEach((b) => {
+      b.onclick = async () => {
+        const d = deliveries[Number(b.getAttribute("data-delivery-replay"))];
+        if (!await confirmDialog({
+          title: "إعادة إرسال هذا الحدث؟",
+          body: "سيُرسل الحدث " + d.event + " موقّعًا من جديد إلى " +
+            endpointLabel(d) + ". تأكد أن نظامك يتعامل مع تكرار " +
+            "الحدث نفسه دون أثر مكرر.",
+          confirmText: "إعادة الإرسال",
+        })) return;
+        await busy(b, async () => {
+          try {
+            const res = await api("POST", mp("/webhook-deliveries/" +
+              encodeURIComponent(d.id) + "/replay"), {});
+            const updated = res.delivery || {};
+            toast("أُعيد إرسال الحدث" +
+              (updated.status
+                ? ": " + (DELIVERY_STATUS_AR[updated.status] ||
+                    updated.status) : "") + ".",
+              updated.status !== "failed");
+            loadWebhookDeliveries();
+          } catch (err) { toast(err.message, false); }
+        });
+      };
+    });
+  } catch (err) { sectionError(el, err, loadWebhookDeliveries); }
 }
 function openCreateApiKey() {
   const wrap = openModal(
@@ -3947,6 +4693,7 @@ function closeReviewHtml() {
 function renderView() {
   const views = {
     orders: renderOrders, inbox: renderInbox,
+    aftersales: renderAftersales,
     drivers: renderDrivers, cash: renderCash,
     reports: renderReports, billing: renderBilling,
     integrations: renderIntegrations, settings: renderSettings,

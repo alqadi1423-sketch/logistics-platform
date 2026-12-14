@@ -624,3 +624,15 @@ tbody tr.clickable:hover{background:var(--surface-2)}
   .user-chip .who{display:none}
   .topbar h1{font-size:16px}
 }
+
+/* ---------- Wave 8: aftersales, parcel, webhook observability ---------- */
+.w8-list{display:grid;gap:12px}
+.w8-meta{display:flex;gap:6px 18px;flex-wrap:wrap;color:var(--muted);
+  font-size:13px;margin-top:6px}
+.w8-section{margin:18px 0}
+.w8-section .banner{margin-bottom:12px}
+.w8-cod{margin-top:12px}
+.w8-inspect-row{display:flex;align-items:center;gap:12px;padding:6px 0;
+  border-bottom:1px solid var(--line)}
+.w8-inspect-row span{flex:1}
+.w8-inspect-row input{width:96px;flex:none}
