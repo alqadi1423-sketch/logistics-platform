@@ -19,7 +19,8 @@
     "sdk:generate": "node scripts/generate-sdk.mjs",
     "sdk:check": "node scripts/generate-sdk.mjs --check",
     "export:postgres": "node scripts/export-postgres.mjs",
-    "soak": "node scripts/soak.mjs"
+    "soak": "node scripts/soak.mjs",
+    "rehearsal": "node scripts/pilot-rehearsal.mjs"
   },
   "type": "module",
   "version": "0.1.0"
