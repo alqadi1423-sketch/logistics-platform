@@ -169,7 +169,7 @@ test("signup rate limit and disabled switch", async (t) => {
   assert.equal(res.data.error.code, "SIGNUP_DISABLED");
 });
 
-test("admin console API: authz, suspend blocks login+session, plan/invoice/payment", async (t) => {
+test("admin console API: authz, suspend = D-066 grace (login/read/export ok, new orders refused), plan/invoice/payment", async (t) => {
   const { base } = await startServer(t);
   const adminToken = await bootstrapAdmin(base);
   const { signup, token, user } = await signupAndLogin(base);
@@ -227,20 +227,34 @@ test("admin console API: authz, suspend blocks login+session, plan/invoice/payme
   const htmlAnon = await call(base, "GET", `/merchants/${merchantId}/invoices/${invoice.id}.html`);
   assert.equal(htmlAnon.status, 401);
 
-  // Suspend: existing session and fresh login both blocked; admin fine.
+  // Suspend (D-066): session + fresh login keep read/export grace,
+  // new orders are refused; admin fine.
   const suspend = await call(base, "POST", `/admin/merchants/${merchantId}/suspend`, {
     token: adminToken,
     body: { reason: "مراجعة" },
   });
   assert.equal(suspend.status, 200);
   const sessionUse = await call(base, "GET", `/merchants/${merchantId}/orders`, { token });
-  assert.equal(sessionUse.status, 403);
-  assert.equal(sessionUse.data.error.code, "MERCHANT_SUSPENDED");
+  assert.equal(sessionUse.status, 200);
+  const createWhileSuspended = await call(
+    base,
+    "POST",
+    `/merchants/${merchantId}/orders`,
+    { token, body: orderBody() },
+  );
+  assert.equal(createWhileSuspended.status, 403);
+  assert.equal(createWhileSuspended.data.error.code, "MERCHANT_SUSPENDED");
+  const exportWhileSuspended = await call(
+    base,
+    "GET",
+    `/merchants/${merchantId}/export/orders.csv`,
+    { token },
+  );
+  assert.equal(exportWhileSuspended.status, 200);
   const login = await call(base, "POST", "/login", {
     body: { email: "owner@shop.example", password: "owner-password-1" },
   });
-  assert.equal(login.status, 403);
-  assert.equal(login.data.error.code, "MERCHANT_SUSPENDED");
+  assert.equal(login.status, 200);
   const adminView = await call(base, "GET", `/admin/merchants/${merchantId}`, {
     token: adminToken,
   });

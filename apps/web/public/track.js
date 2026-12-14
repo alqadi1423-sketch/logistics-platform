@@ -131,6 +131,51 @@ function wireRequestForm(saved) {
     });
   };
 }
+/* Embedded map (docs/MAPS.md): the API sends a driver marker
+   only while sharing is on and the order is in transit; the map
+   itself is off until the operator configures a tile service.
+   Either way the customer sees a clear empty state, never a
+   broken tile grid. Refresh follows the server interval. */
+let refreshMs = 60000;
+function mapAgeLabel(ageSeconds) {
+  if (ageSeconds == null || ageSeconds < 60) return t("track.map.ageNow");
+  if (ageSeconds < 3600) {
+    return t("track.map.ageMinutes",
+      { n: Math.round(ageSeconds / 60) });
+  }
+  return t("track.map.ageHours", { n: Math.round(ageSeconds / 3600) });
+}
+function mapSectionHtml() {
+  return '<div class="track-map"><h2 class="u41">' +
+    esc(t("track.map.title")) + "</h2>" +
+    '<div id="trackMap" role="img" aria-label="' +
+    esc(t("track.map.aria")) + '"></div></div>';
+}
+function wireMap(tr) {
+  const host = document.getElementById("trackMap");
+  if (!host || !window.LiveMap) return;
+  const map = tr.map || { enabled: false, driver: null };
+  if (map.refreshSeconds) {
+    refreshMs = Math.max(10, map.refreshSeconds) * 1000;
+  }
+  const driver = map.driver;
+  window.LiveMap.render(host, {
+    tileUrl: map.tileUrl,
+    attribution: map.attribution,
+    maxZoom: map.maxZoom,
+    markers: driver
+      ? [{ lat: driver.lat, lng: driver.lng,
+           label: t("track.map.marker"),
+           sublabel: mapAgeLabel(driver.ageSeconds) }]
+      : [],
+    emptyTitle: map.enabled
+      ? t("track.map.hiddenTitle") : t("track.map.offTitle"),
+    emptyBody: map.enabled
+      ? t("track.map.hiddenBody") : t("track.map.offBody"),
+    zoomInLabel: t("track.map.zoomIn"),
+    zoomOutLabel: t("track.map.zoomOut"),
+  });
+}
 async function load() {
   const body = document.getElementById("trackBody");
   const savedForm = captureRequestForm();
@@ -168,6 +213,7 @@ async function load() {
             "</span></div>"
           : '<div class="track-cod"><span>' + esc(t("track.payment")) +
             "</span><b>" + esc(t("track.prepaid")) + "</b></div>") +
+      mapSectionHtml() +
       '<ul class="timeline">' +
       tr.timeline.map((e, i) =>
         '<li class="done' + (i === last ? " current" : "") + '">' +
@@ -175,6 +221,7 @@ async function load() {
         '<div class="t-when">' + esc(when(e.at)) + "</div></li>").join("") +
       "</ul>" +
       (REQUEST_CLOSED.includes(tr.status) ? "" : requestFormHtml());
+    wireMap(tr);
     wireRequestForm(savedForm);
   } catch {
     body.innerHTML = emptyState({
@@ -185,5 +232,8 @@ async function load() {
   }
 }
 window.I18N.onChange(() => load());
-load();
-setInterval(load, 60000);
+async function refreshLoop() {
+  await load();
+  setTimeout(refreshLoop, refreshMs);
+}
+refreshLoop();

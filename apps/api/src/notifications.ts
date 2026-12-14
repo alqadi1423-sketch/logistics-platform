@@ -29,6 +29,17 @@ export interface NotificationMessage {
   templateKey: string;
   /** Rendered Arabic text. May contain the confirmation code. */
   text: string;
+  /**
+   * Structured template parameters for template-based channels
+   * (WhatsApp Cloud API templates take positional parameters, not
+   * free text). trackingUrl/confirmationCode are customer secrets:
+   * send them only to the customer, never log them.
+   */
+  merchantName?: string;
+  status?: string;
+  requestType?: string;
+  trackingUrl?: string | null;
+  confirmationCode?: string | null;
 }
 
 /**
@@ -41,7 +52,7 @@ export interface NotificationProvider {
   send(message: NotificationMessage): Promise<void>;
 }
 
-const STATUS_AR: Record<string, string> = {
+export const STATUS_AR: Record<string, string> = {
   new: "جديد",
   assigned: "تم إسناده لمندوب",
   picked_up: "تم استلامه من المتجر",
@@ -200,6 +211,24 @@ export function createNotificationWorker(
             merchantName: merchant?.name ?? "",
             publicBaseUrl: options.publicBaseUrl,
           }),
+          merchantName: merchant?.name ?? "",
+          status:
+            typeof notification.payload.status === "string"
+              ? notification.payload.status
+              : undefined,
+          requestType:
+            typeof notification.payload.requestType === "string"
+              ? notification.payload.requestType
+              : undefined,
+          trackingUrl:
+            typeof notification.payload.trackingToken === "string" &&
+            notification.payload.trackingToken.length > 0
+              ? `${(options.publicBaseUrl ?? "").replace(/\/+$/, "")}/track/${notification.payload.trackingToken}`
+              : null,
+          confirmationCode:
+            typeof notification.payload.confirmationCode === "string"
+              ? notification.payload.confirmationCode
+              : null,
         });
       },
       {
@@ -318,7 +347,15 @@ export class HttpNotificationProvider implements NotificationProvider {
       redirect: "manual",
       signal: AbortSignal.timeout(this.timeoutMs),
       headers,
-      body: JSON.stringify(message),
+      body: JSON.stringify({
+        notificationId: message.notificationId,
+        merchantId: message.merchantId,
+        orderId: message.orderId,
+        recipientType: message.recipientType,
+        recipientPhone: message.recipientPhone,
+        templateKey: message.templateKey,
+        text: message.text,
+      }),
     });
     await response.arrayBuffer().catch(() => undefined);
     if (response.status < 200 || response.status >= 300) {

@@ -45,7 +45,8 @@ test("assets: dashboard split, tight CSP, cache + etag revalidation", async (t) 
   assert.ok(html.includes('<script src="/app.js" defer></script>'));
   assert.ok(!html.includes("<style"), "no inline style block");
   assert.ok(!/style="/.test(html), "no inline style attributes");
-  assert.equal((html.match(/<script/g) ?? []).length, 2);
+  // ui.js (head) + map.js + app.js, all external same-origin.
+  assert.equal((html.match(/<script/g) ?? []).length, 3);
 
   for (const [path, type] of [
     ["/app.js", /text\/javascript/],

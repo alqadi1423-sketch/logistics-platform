@@ -280,6 +280,50 @@ paths:
       summary: List drivers (members)
       responses:
         "200": { description: "{drivers}" }
+  /merchants/{merchantId}/map:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [drivers]
+      summary: Embedded live map data (merchant manager only; markers only for drivers with location sharing on, others location null; map.enabled false when no tile URL configured)
+      responses:
+        "200":
+          description: "{map, drivers}"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [map, drivers]
+                properties:
+                  map:
+                    type: object
+                    required: [enabled, tileUrl, attribution, maxZoom, refreshSeconds]
+                    properties:
+                      enabled: { type: boolean }
+                      tileUrl: { type: [string, "null"] }
+                      attribution: { type: [string, "null"] }
+                      maxZoom: { type: integer }
+                      refreshSeconds: { type: integer }
+                  drivers:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, name, locationSharing, location, ageSeconds]
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+                        locationSharing: { type: boolean }
+                        location:
+                          type: [object, "null"]
+                          required: [lat, lng, at]
+                          properties:
+                            lat: { type: number }
+                            lng: { type: number }
+                            at: { type: string, format: date-time }
+                        ageSeconds: { type: [integer, "null"], minimum: 0 }
+        "401": { description: Unauthorized }
+        "403": { description: "Forbidden (not the merchant manager, or other tenant)" }
+        "404": { description: Not found }
   /merchants/{merchantId}/orders:
     parameters:
       - $ref: "#/components/parameters/MerchantId"
@@ -3373,6 +3417,70 @@ paths:
       responses:
         "200": { description: "{return}" }
         "400": { description: Validation error }
+  /webhooks/whatsapp:
+    get:
+      tags: [integrations]
+      summary: WhatsApp Cloud API webhook verification handshake (Meta; no auth, rate-limited; echoes hub.challenge as plain text only on exact verify-token match; 503 when WhatsApp provider unconfigured)
+      security: []
+      parameters:
+        - name: hub.mode
+          in: query
+          required: true
+          schema: { type: string, enum: [subscribe] }
+        - name: hub.verify_token
+          in: query
+          required: true
+          schema: { type: string }
+        - name: hub.challenge
+          in: query
+          required: true
+          schema: { type: string, maxLength: 256 }
+      responses:
+        "200":
+          description: hub.challenge echoed verbatim
+          content:
+            text/plain:
+              schema: { type: string }
+        "403": { description: Webhook verification failed }
+        "429": { description: Rate limited }
+        "503": { description: WhatsApp provider is not configured }
+    post:
+      tags: [integrations]
+      summary: WhatsApp delivery-status callbacks (Meta; no auth, rate-limited; x-hub-signature-256 HMAC-SHA256 of the raw body verified before parsing, max 256 KiB; inbound customer messages acknowledged and ignored; 503 when WhatsApp provider unconfigured)
+      security: []
+      parameters:
+        - name: x-hub-signature-256
+          in: header
+          required: true
+          schema: { type: string }
+          description: "sha256=<hex HMAC-SHA256 of the raw request body, keyed with the Meta app secret>"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Meta Cloud API webhook payload; only entry[].changes[].value.statuses[] (id, status sent/delivered/read/failed, timestamp, optional errors[].code) is processed.
+              properties:
+                entry:
+                  type: array
+                  items: { type: object }
+      responses:
+        "200":
+          description: "{ok, processed, matched} — processed status updates, matched to known provider message ids"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, processed, matched]
+                properties:
+                  ok: { type: boolean, enum: [true] }
+                  processed: { type: integer, minimum: 0 }
+                  matched: { type: integer, minimum: 0 }
+        "400": { description: Webhook body must be JSON }
+        "401": { description: Invalid WhatsApp signature }
+        "429": { description: Rate limited }
+        "503": { description: WhatsApp provider is not configured }
   /track/{token}/requests:
     parameters:
       - name: token

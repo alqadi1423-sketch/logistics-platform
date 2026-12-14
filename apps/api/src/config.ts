@@ -1,4 +1,6 @@
 import type { SmtpConfig } from "./email.ts";
+import { tileUrlProblem, type MapConfig } from "./maps.ts";
+import type { WhatsAppConfig } from "./whatsapp.ts";
 
 /**
  * Environment configuration with fail-fast validation (Phase B,
@@ -40,7 +42,15 @@ export interface AppConfig {
    * provider is chosen. Default: log outside production, none in
    * production. See docs/NOTIFICATIONS.md.
    */
-  notificationProvider: "log" | "none" | "http";
+  notificationProvider: "log" | "none" | "http" | "whatsapp";
+  /**
+   * Official WhatsApp Cloud API adapter config; null unless
+   * NOTIFICATION_PROVIDER=whatsapp (OFF by default). Secrets are
+   * env-only and never logged. See docs/NOTIFICATIONS.md.
+   */
+  whatsapp: WhatsAppConfig | null;
+  /** Embedded live map; tileUrl null = off (default). docs/MAPS.md. */
+  map: MapConfig;
   /** Generic HTTPS notification endpoint (NOTIFICATION_HTTP_URL). */
   notificationHttpUrl: string | null;
   /** Bearer token for that endpoint (secret; never log). */
@@ -254,12 +264,17 @@ export function loadConfig(
   const providerRaw = (env.NOTIFICATION_PROVIDER ?? "").trim().toLowerCase();
   let notificationProvider: AppConfig["notificationProvider"] =
     nodeEnv === "production" ? "none" : "log";
-  if (providerRaw === "log" || providerRaw === "none" || providerRaw === "http") {
+  if (
+    providerRaw === "log" ||
+    providerRaw === "none" ||
+    providerRaw === "http" ||
+    providerRaw === "whatsapp"
+  ) {
     notificationProvider = providerRaw;
   } else if (providerRaw !== "") {
     problems.push(
-      `NOTIFICATION_PROVIDER must be log|none|http, got "${env.NOTIFICATION_PROVIDER}" ` +
-        "(http = generic HTTPS endpoint, docs/NOTIFICATIONS.md)",
+      `NOTIFICATION_PROVIDER must be log|none|http|whatsapp, got "${env.NOTIFICATION_PROVIDER}" ` +
+        "(http = generic HTTPS endpoint, whatsapp = Meta Cloud API, docs/NOTIFICATIONS.md)",
     );
   }
   const notificationAllowHttp = parseBool(
@@ -320,6 +335,111 @@ export function loadConfig(
     3600,
     problems,
   );
+
+  // WhatsApp Cloud API (official adapter): OFF unless the provider
+  // is explicitly whatsapp. When on, every credential is required
+  // up front — a half-configured channel must fail at startup, not
+  // silently drop customer codes. Values are never echoed.
+  const whatsappVars = [
+    "WHATSAPP_ACCESS_TOKEN",
+    "WHATSAPP_PHONE_NUMBER_ID",
+    "WHATSAPP_APP_SECRET",
+    "WHATSAPP_WEBHOOK_VERIFY_TOKEN",
+  ] as const;
+  const whatsappRaw = Object.fromEntries(
+    whatsappVars.map((name) => [name, env[name]?.trim() ? env[name]!.trim() : null]),
+  ) as Record<(typeof whatsappVars)[number], string | null>;
+  const whatsappDailyCap = parseIntInRange(
+    env, "WHATSAPP_DAILY_MESSAGE_CAP", 1000, 1, 1_000_000, problems,
+  );
+  const whatsappTimeoutMs =
+    parseIntInRange(env, "WHATSAPP_TIMEOUT_SECONDS", 10, 1, 60, problems) * 1000;
+  const whatsappApiVersion = env.WHATSAPP_API_VERSION?.trim() || "v21.0";
+  if (!/^v\d+\.\d+$/.test(whatsappApiVersion)) {
+    problems.push("WHATSAPP_API_VERSION must look like v21.0");
+  }
+  const whatsappTemplateLanguage =
+    env.WHATSAPP_TEMPLATE_LANGUAGE?.trim() || "ar";
+  if (!/^[a-z]{2,3}(_[A-Z]{2})?$/.test(whatsappTemplateLanguage)) {
+    problems.push("WHATSAPP_TEMPLATE_LANGUAGE must be a Meta language code like ar");
+  }
+  const whatsappTemplatePrefix = env.WHATSAPP_TEMPLATE_PREFIX?.trim() || "";
+  if (!/^[a-z0-9_]*$/.test(whatsappTemplatePrefix)) {
+    problems.push("WHATSAPP_TEMPLATE_PREFIX must be lowercase letters, digits, underscores");
+  }
+  const whatsappCountryCode = env.WHATSAPP_DEFAULT_COUNTRY_CODE?.trim() || "966";
+  if (!/^[1-9]\d{0,2}$/.test(whatsappCountryCode)) {
+    problems.push("WHATSAPP_DEFAULT_COUNTRY_CODE must be 1-3 digits, e.g. 966");
+  }
+  const whatsappCapTimezone = env.WHATSAPP_CAP_TIMEZONE?.trim() || "Asia/Riyadh";
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: whatsappCapTimezone });
+  } catch {
+    problems.push("WHATSAPP_CAP_TIMEZONE must be an IANA timezone like Asia/Riyadh");
+  }
+  const whatsappMerchantPhone = env.WHATSAPP_MERCHANT_PHONE?.trim()
+    ? env.WHATSAPP_MERCHANT_PHONE.trim()
+    : null;
+  let whatsapp: WhatsAppConfig | null = null;
+  if (notificationProvider === "whatsapp") {
+    for (const name of whatsappVars) {
+      if (!whatsappRaw[name]) {
+        problems.push(
+          `${name} is required when NOTIFICATION_PROVIDER=whatsapp`,
+        );
+      }
+    }
+    if (
+      whatsappRaw.WHATSAPP_PHONE_NUMBER_ID &&
+      !/^\d+$/.test(whatsappRaw.WHATSAPP_PHONE_NUMBER_ID)
+    ) {
+      problems.push("WHATSAPP_PHONE_NUMBER_ID must be digits (Meta phone number id)");
+    }
+    if (whatsappVars.every((name) => whatsappRaw[name])) {
+      whatsapp = {
+        accessToken: whatsappRaw.WHATSAPP_ACCESS_TOKEN!,
+        phoneNumberId: whatsappRaw.WHATSAPP_PHONE_NUMBER_ID!,
+        appSecret: whatsappRaw.WHATSAPP_APP_SECRET!,
+        webhookVerifyToken: whatsappRaw.WHATSAPP_WEBHOOK_VERIFY_TOKEN!,
+        apiVersion: whatsappApiVersion,
+        templateLanguage: whatsappTemplateLanguage,
+        templatePrefix: whatsappTemplatePrefix,
+        dailyMessageCap: whatsappDailyCap,
+        capTimezone: whatsappCapTimezone,
+        defaultCountryCode: whatsappCountryCode,
+        merchantPhone: whatsappMerchantPhone,
+        timeoutMs: whatsappTimeoutMs,
+      };
+    }
+  }
+
+  // Embedded live map: OFF by default (no tile URL bundled, no
+  // tile server contacted). Attribution is mandatory with a tile
+  // URL — every tile provider's terms require it.
+  const mapTileUrl = env.MAP_TILE_URL?.trim() ? env.MAP_TILE_URL.trim() : null;
+  const mapAttribution = env.MAP_TILE_ATTRIBUTION?.trim()
+    ? env.MAP_TILE_ATTRIBUTION.trim()
+    : null;
+  if (mapTileUrl !== null) {
+    const problem = tileUrlProblem(mapTileUrl, nodeEnv === "production");
+    if (problem) problems.push(problem);
+    if (mapAttribution === null) {
+      problems.push(
+        "MAP_TILE_ATTRIBUTION is required with MAP_TILE_URL (tile provider terms)",
+      );
+    }
+  }
+  if (mapAttribution !== null && mapAttribution.length > 300) {
+    problems.push("MAP_TILE_ATTRIBUTION must be at most 300 characters");
+  }
+  const map: MapConfig = {
+    tileUrl: mapTileUrl,
+    attribution: mapAttribution,
+    maxZoom: parseIntInRange(env, "MAP_TILE_MAX_ZOOM", 18, 1, 22, problems),
+    refreshSeconds: parseIntInRange(
+      env, "MAP_REFRESH_SECONDS", 30, 10, 300, problems,
+    ),
+  };
 
   const publicBaseUrl = (env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, "");
   if (publicBaseUrl !== "" && !/^https?:\/\/[^\s/]+/.test(publicBaseUrl)) {
@@ -419,6 +539,15 @@ export function loadConfig(
     env, "MFA_REQUIRE_ENCRYPTION", false, problems,
   );
   const warnings: string[] = [];
+  if (
+    notificationProvider !== "whatsapp" &&
+    whatsappVars.some((name) => whatsappRaw[name])
+  ) {
+    warnings.push(
+      "WHATSAPP_* credentials are set but NOTIFICATION_PROVIDER is not " +
+        "whatsapp: WhatsApp sending and its webhook stay OFF",
+    );
+  }
   if (!mfaSecretEncryptionKey && mfaRequireEncryption) {
     problems.push(
       "MFA_REQUIRE_ENCRYPTION=1 but MFA_SECRET_ENCRYPTION_KEY is not set: " +
@@ -507,6 +636,8 @@ export function loadConfig(
     accessKeyTtlDays,
     devAuthTokens,
     notificationProvider,
+    whatsapp,
+    map,
     notificationIntervalSeconds,
     publicBaseUrl,
     proofsDir,

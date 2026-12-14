@@ -31,6 +31,8 @@ let onboardingProgress = null; // manager only; null = not loaded
 let syncConflictOpen = 0; // manager only; nav badge
 let conflictFilter = "open";
 let usageResourceFilter = "all";
+let driverMapTimer = null;   // live-map auto-refresh (drivers view)
+let driverMapView = null;    // LiveMap handle
 
 const isManager = () => me && me.role === "merchant_manager";
 const inMerchant = () => !!(me && me.merchantId);
@@ -1731,7 +1733,85 @@ function locationCell(d) {
   return '<span class="muted">' +
     (d.locationSharing ? "بانتظار أول موقع" : "المشاركة متوقفة") + "</span>";
 }
+function locationAgeAr(ageSeconds) {
+  if (ageSeconds == null) return "";
+  if (ageSeconds < 60) return "الآن";
+  if (ageSeconds < 3600) {
+    return "قبل " + num(Math.round(ageSeconds / 60)) + " دقيقة";
+  }
+  return "قبل " + num(Math.round(ageSeconds / 3600)) + " ساعة";
+}
+/* Embedded live map (docs/MAPS.md): manager only (matches the
+   location-privacy rule). Auto-refreshes on the server-configured
+   interval while the drivers view is open; markers carry the
+   location age so a stale point never reads as live. With no
+   tile service configured the card shows a clear Arabic empty
+   state and loads no tiles. */
+async function loadDriverMap(first) {
+  const host = $("driverMap");
+  const list = $("driverMapList");
+  if (!host || currentView !== "drivers") return;
+  try {
+    const data = await api("GET", mp("/map"));
+    if (!$("driverMap") || currentView !== "drivers") return;
+    const markers = data.drivers
+      .filter((d) => d.location)
+      .map((d) => ({
+        lat: d.location.lat, lng: d.location.lng, label: d.name,
+        sublabel: locationAgeAr(d.ageSeconds),
+      }));
+    const empty = !data.map.enabled
+      ? { emptyTitle: "الخريطة غير مفعّلة بعد",
+          emptyBody: "لم تُهيّأ خدمة بلاطات خرائط لهذه المنصة " +
+            "(MAP_TILE_URL). مواقع المناديب ما تزال ظاهرة في " +
+            "الجدول أدناه مع عمر كل موقع." }
+      : { emptyTitle: "لا مواقع ظاهرة الآن",
+          emptyBody: "تظهر علامة المندوب هنا فقط عندما يفعّل " +
+            "مشاركة موقعه بنفسه ويرسل أول موقع." };
+    if (first || !driverMapView) {
+      driverMapView = window.LiveMap.render(host, {
+        tileUrl: data.map.tileUrl,
+        attribution: data.map.attribution,
+        maxZoom: data.map.maxZoom,
+        markers,
+        zoomInLabel: "تكبير الخريطة",
+        zoomOutLabel: "تصغير الخريطة",
+        ...empty,
+      });
+    } else {
+      driverMapView.update(markers);
+    }
+    if (list) {
+      list.innerHTML = data.drivers.map((d) =>
+        '<div class="list-row"><span class="cell-main">' + esc(d.name) +
+        '</span><div class="spacer"></div><span class="muted">' +
+        (d.location
+          ? "آخر موقع " + esc(locationAgeAr(d.ageSeconds))
+          : d.locationSharing
+            ? "المشاركة مفعّلة — بانتظار أول موقع"
+            : "مشاركة الموقع متوقفة") +
+        "</span></div>").join("");
+    }
+    if (driverMapTimer) clearInterval(driverMapTimer);
+    driverMapTimer = setInterval(() => {
+      if (currentView !== "drivers" || !$("driverMap")) {
+        clearInterval(driverMapTimer);
+        driverMapTimer = null;
+        driverMapView = null;
+        return;
+      }
+      loadDriverMap(false);
+    }, Math.max(10, data.map.refreshSeconds || 30) * 1000);
+  } catch (err) {
+    if (host && first) {
+      host.innerHTML = errorState(err.message);
+      wireRetry(host, () => loadDriverMap(true));
+    }
+  }
+}
 function renderDrivers() {
+  if (driverMapTimer) { clearInterval(driverMapTimer); driverMapTimer = null; }
+  driverMapView = null;
   const root = $("viewRoot");
   root.innerHTML =
     '<div class="page-head"><div><h2>المناديب</h2>' +
@@ -1740,6 +1820,15 @@ function renderDrivers() {
     (isManager()
       ? '<button class="btn" id="addDriverBtn">' + icon("plus") + "مندوب جديد</button>"
       : "") + "</div>" +
+    (isManager()
+      ? '<div class="card card-pad u53"><div class="section-title">' +
+        "<h2>خريطة المناديب المباشرة</h2>" +
+        '<div class="spacer"></div><span class="muted">' +
+        "تتحدث تلقائيًا · العلامة تعرض عمر آخر موقع</span></div>" +
+        '<div id="driverMap" role="img" ' +
+        'aria-label="خريطة مواقع المناديب"></div>' +
+        '<div id="driverMapList" class="map-driver-list"></div></div>'
+      : "") +
     '<div class="card"><div class="table-wrap">' +
     (drivers.length
       ? "<table><thead><tr><th>المندوب</th><th>حمل اليوم</th>" +
@@ -1784,6 +1873,7 @@ function renderDrivers() {
   root.querySelectorAll("[data-route-sheet]").forEach((b) => {
     b.onclick = () => openRouteSheet(b.getAttribute("data-route-sheet"));
   });
+  if (isManager()) loadDriverMap(true);
 }
 function openAddDriver() {
   const wrap = openModal(

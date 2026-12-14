@@ -8,7 +8,8 @@
  * Reads the SQLite file READ-ONLY (node:sqlite, no dependencies)
  * inside one read transaction (consistent snapshot) and emits a
  * PostgreSQL SQL dump for the schema in db/postgres/001_schema.sql
- * + 002_wave9_tables.sql + 003_wave12.sql. Apply those first, then load the dump.
+ * + 002_wave9_tables.sql + 003_wave12.sql + 004_wave14.sql. Apply those
+ * first, then load the dump.
  *
  * Honest status: rehearsal tooling. The dump format is verified by
  * apps/api/test/wave9-postgres.test.ts (escaping, ordering,
@@ -63,7 +64,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 /**
- * FK-safe load order for every live table (001 + 002 + 003). Parents
+ * FK-safe load order for every live table (001 + 002 + 003 + 004). Parents
  * before children: merchants -> users -> branches/drivers ->
  * orders -> order children; invoices before credit notes /
  * checkout / refunds; webhook endpoints before deliveries; auth
@@ -84,6 +85,8 @@ export const TABLE_ORDER = [
   "proofs_of_delivery",
   "cod_collections",
   "notifications",
+  "whatsapp_daily_usage",
+  "whatsapp_deliveries",
   "cod_handovers",
   "order_returns",
   "audit_entries",
@@ -144,7 +147,12 @@ export const EPOCH_MS_COLUMNS = new Set([
 ]);
 
 /** ISO-text columns that are timestamptz in PostgreSQL. */
-export const ISO_TIMESTAMPTZ_COLUMNS = new Set(["idempotency_keys.created_at"]);
+export const ISO_TIMESTAMPTZ_COLUMNS = new Set([
+  "idempotency_keys.created_at",
+  "whatsapp_daily_usage.cap_alerted_at",
+  "whatsapp_deliveries.created_at",
+  "whatsapp_deliveries.updated_at",
+]);
 
 /** 0/1 integer columns that are boolean in PostgreSQL. */
 export const BOOLEAN_COLUMNS = new Set(["auth_mfa.enabled"]);
@@ -318,7 +326,8 @@ export function exportPostgres(db, { strict = false, sourceLabel = "sqlite" } = 
     "-- Treat like the database file: do not commit, paste, or share;",
     "-- delete after the rehearsal/cutover.",
     "-- Prerequisite: db/postgres/001_schema.sql and 002_wave9_tables.sql",
-    "-- and 003_wave12.sql applied (schema_migrations versions 1, 2, 3).",
+    "-- and 003_wave12.sql and 004_wave14.sql applied",
+    "-- (schema_migrations versions 1, 2, 3, 4).",
     "-- RLS load context: this dump sets app.platform_admin='on' for its",
     "-- transaction (platform context may write every table). Per-merchant",
     "-- alternative for a tenant-scoped partial load: replace that line with",

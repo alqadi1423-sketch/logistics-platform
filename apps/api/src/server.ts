@@ -39,6 +39,18 @@ import {
   type NotificationWorker,
 } from "./notifications.ts";
 import { createMetricsRegistry, normalizeRoute } from "./metrics.ts";
+import {
+  MAP_OFF,
+  publicMapConfig,
+  tileCspSource,
+  type MapConfig,
+} from "./maps.ts";
+import {
+  parseWhatsAppStatusUpdates,
+  verifyWhatsAppSignature,
+  WhatsAppNotificationProvider,
+  type WhatsAppStore,
+} from "./whatsapp.ts";
 import { pwaIcon, type PwaIconSize } from "./pwa-icons.ts";
 import { createEmailSender, type EmailSender } from "./email.ts";
 import {
@@ -119,9 +131,23 @@ const SECURITY_HEADERS: Record<string, string> = {
   "cache-control": "no-store",
 };
 
-function applySecurityHeaders(req: any, res: any, trustProxy: boolean): void {
+function applySecurityHeaders(
+  req: any,
+  res: any,
+  trustProxy: boolean,
+  tileSource: string | null = null,
+): void {
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
-    res.setHeader(name, value);
+    // Embedded map (docs/MAPS.md): when the operator configures a
+    // tile host, img-src gains exactly that origin (tiles are
+    // <img> loads); everything else in the CSP is unchanged, and
+    // with the map off the header is byte-identical to before.
+    res.setHeader(
+      name,
+      name === "content-security-policy" && tileSource
+        ? value.replace("img-src 'self' data:;", `img-src 'self' data: ${tileSource};`)
+        : value,
+    );
   }
   const forwardedProto = trustProxy
     ? String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim()
@@ -787,7 +813,18 @@ export interface AppOptions {
    * "log"/"none". Default from config; without config, "none" so
    * tests never drain the outbox implicitly.
    */
-  notificationProvider?: NotificationProvider | "log" | "none" | "http";
+  notificationProvider?:
+    | NotificationProvider
+    | "log"
+    | "none"
+    | "http"
+    | "whatsapp";
+  /** Fetch for the WhatsApp Cloud API (tests inject a mock). */
+  whatsappFetch?: typeof fetch;
+  /** Clock for the WhatsApp daily cap (tests). */
+  whatsappNow?: () => Date;
+  /** Embedded-map overrides (tests); default from config / off. */
+  map?: Partial<MapConfig>;
   emailSender?: EmailSender | null;
   metricsEnabled?: boolean;
   metricsToken?: string | null;
@@ -983,17 +1020,133 @@ export function createApp(options: AppOptions = {}): any {
   // configured, started only by the main entry (never in tests).
   const providerOption =
     options.notificationProvider ?? config?.notificationProvider ?? "none";
+  // WhatsApp daily-cap counter + delivery-status records. The
+  // recipient number is stored only as an HMAC hash (matching a
+  // status callback needs the provider message id, not the
+  // number); no message text, code, or secret is stored here.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS whatsapp_daily_usage (
+      day TEXT PRIMARY KEY,
+      count INTEGER NOT NULL DEFAULT 0,
+      cap_alerted_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS whatsapp_deliveries (
+      provider_message_id TEXT PRIMARY KEY,
+      notification_id TEXT,
+      merchant_id TEXT,
+      order_id TEXT,
+      recipient_phone_hash TEXT,
+      template_name TEXT,
+      status TEXT NOT NULL,
+      error_code TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  const whatsappStore: WhatsAppStore = {
+    tryReserve(day, cap) {
+      const row = db
+        .prepare(
+          `INSERT INTO whatsapp_daily_usage (day, count) VALUES (?, 1)
+           ON CONFLICT(day) DO UPDATE SET count = count + 1
+           WHERE whatsapp_daily_usage.count < ?
+           RETURNING count`,
+        )
+        .get(day, cap) as any;
+      return row !== undefined;
+    },
+    release(day) {
+      db.prepare(
+        "UPDATE whatsapp_daily_usage SET count = MAX(count - 1, 0) WHERE day = ?",
+      ).run(day);
+    },
+    markCapAlerted(day) {
+      const row = db
+        .prepare(
+          `INSERT INTO whatsapp_daily_usage (day, count, cap_alerted_at)
+           VALUES (?, 0, ?)
+           ON CONFLICT(day) DO UPDATE SET cap_alerted_at = excluded.cap_alerted_at
+           WHERE whatsapp_daily_usage.cap_alerted_at IS NULL
+           RETURNING day`,
+        )
+        .get(day, new Date().toISOString()) as any;
+      return row !== undefined;
+    },
+    recordDelivery(delivery) {
+      db.prepare(
+        `INSERT INTO whatsapp_deliveries
+           (provider_message_id, notification_id, merchant_id, order_id,
+            recipient_phone_hash, template_name, status, error_code,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'sent', NULL, ?, ?)
+         ON CONFLICT(provider_message_id) DO NOTHING`,
+      ).run(
+        delivery.providerMessageId,
+        delivery.notificationId,
+        delivery.merchantId,
+        delivery.orderId,
+        createHmac("sha256", config?.whatsapp?.appSecret ?? "whatsapp")
+          .update(delivery.recipientPhone)
+          .digest("hex"),
+        delivery.templateName,
+        delivery.at,
+        delivery.at,
+      );
+    },
+    updateDeliveryStatus(providerMessageId, status, errorCode, at) {
+      const result = db
+        .prepare(
+          `UPDATE whatsapp_deliveries
+           SET status = ?, error_code = ?, updated_at = ?
+           WHERE provider_message_id = ?`,
+        )
+        .run(status, errorCode, at, providerMessageId) as any;
+      if (Number(result.changes) > 0) return true;
+      // Unknown id (e.g. sent before this table existed): keep a
+      // stub so the callback is not lost, without inventing a
+      // notification/merchant link.
+      db.prepare(
+        `INSERT INTO whatsapp_deliveries
+           (provider_message_id, status, error_code, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(provider_message_id) DO NOTHING`,
+      ).run(providerMessageId, status, errorCode, at, at);
+      return false;
+    },
+  };
+  const whatsappConfig = config?.whatsapp ?? null;
   const notificationProvider: NotificationProvider | null =
     typeof providerOption === "object"
       ? providerOption
-      : createNotificationProvider({
-          notificationProvider: providerOption,
-          notificationHttpUrl: config?.notificationHttpUrl ?? null,
-          notificationHttpToken: config?.notificationHttpToken ?? null,
-          notificationHttpTimeoutMs: config?.notificationHttpTimeoutMs,
-          notificationAllowHttp: config?.notificationAllowHttp ?? false,
-          logger: logger ?? undefined,
-        });
+      : providerOption === "whatsapp"
+        ? whatsappConfig
+          ? new WhatsAppNotificationProvider({
+              config: whatsappConfig,
+              store: whatsappStore,
+              fetchImpl: options.whatsappFetch,
+              now: options.whatsappNow,
+              logger,
+            })
+          : (() => {
+              throw new Error(
+                "NOTIFICATION_PROVIDER=whatsapp requires the WHATSAPP_* " +
+                  "variables (see docs/NOTIFICATIONS.md)",
+              );
+            })()
+        : createNotificationProvider({
+            notificationProvider: providerOption,
+            notificationHttpUrl: config?.notificationHttpUrl ?? null,
+            notificationHttpToken: config?.notificationHttpToken ?? null,
+            notificationHttpTimeoutMs: config?.notificationHttpTimeoutMs,
+            notificationAllowHttp: config?.notificationAllowHttp ?? false,
+            logger: logger ?? undefined,
+          });
+  const mapConfig: MapConfig = {
+    ...MAP_OFF,
+    ...(config?.map ?? {}),
+    ...(options.map ?? {}),
+  };
+  const tileSource = tileCspSource(mapConfig.tileUrl);
   const emailSender: EmailSender | null =
     options.emailSender ?? (config?.smtp ? createEmailSender(config.smtp) : null);
   const metrics = createMetricsRegistry();
@@ -1105,6 +1258,10 @@ export function createApp(options: AppOptions = {}): any {
     },
     "/track.js": {
       asset: loadAsset("track.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/map.js": {
+      asset: loadAsset("map.js"),
       contentType: "text/javascript; charset=utf-8",
     },
     "/admin.js": {
@@ -1416,19 +1573,10 @@ export function createApp(options: AppOptions = {}): any {
             "هذا الحساب معطّل؛ تواصل مع مدير المتجر.",
           );
         }
-        // Suspended merchant (Phase F): members cannot log in;
-        // platform admin (no merchant) is unaffected.
-        if (loginUser?.merchantId) {
-          const merchant = await repo.getMerchant(loginUser.merchantId);
-          if (merchant?.status === "suspended") {
-            throw new HttpError(
-              403,
-              "MERCHANT_SUSPENDED",
-              "Merchant account is suspended; contact platform support",
-              "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
-            );
-          }
-        }
+        // Suspended merchant (D-066): members may still log in to
+        // complete in-flight orders and read/export during grace;
+        // the domain layer refuses new orders and administration
+        // with MERCHANT_SUSPENDED. No blanket login block here.
         // Wave 3 MFA (G-32): when enabled, the second factor is
         // required on every login path (password and access key).
         if (auth.mfaStatus(userId).enabled) {
@@ -1826,6 +1974,57 @@ export function createApp(options: AppOptions = {}): any {
       handler: async ({ actorId, params }) => ({
         body: { drivers: await service.listDrivers(actorId, params.merchantId) },
       }),
+    },
+    {
+      // Embedded live map data (docs/MAPS.md): merchant manager
+      // only, matching the driver-location privacy rule (staff
+      // and drivers never read other drivers' locations). Only
+      // drivers with sharing ON and a stored point get a marker;
+      // everyone else is listed with location null so the UI can
+      // say why there is no marker. Map config is public tile
+      // settings (enabled=false when MAP_TILE_URL is unset).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/map$/,
+      auth: true,
+      handler: async ({ actorId, params }) => {
+        const drivers = await service.listDrivers(actorId, params.merchantId);
+        const actor = await repo.getUser(actorId);
+        if (actor?.role !== "merchant_manager") {
+          throw new HttpError(
+            403,
+            "FORBIDDEN",
+            "Only the merchant manager can read the driver map",
+          );
+        }
+        const nowMs = Date.now();
+        return {
+          body: {
+            map: publicMapConfig(mapConfig),
+            drivers: await Promise.all(
+              drivers.map(async (driver) => {
+                const location =
+                  driver.locationSharing === true
+                    ? await repo.getDriverLocation(driver.id)
+                    : null;
+                return {
+                  id: driver.id,
+                  name: driver.name,
+                  locationSharing: driver.locationSharing === true,
+                  location: location
+                    ? { lat: location.lat, lng: location.lng, at: location.at }
+                    : null,
+                  ageSeconds: location
+                    ? Math.max(
+                        0,
+                        Math.round((nowMs - Date.parse(location.at)) / 1000),
+                      )
+                    : null,
+                };
+              }),
+            ),
+          },
+        };
+      },
     },
     {
       // Activate/deactivate a driver profile (G-11). Deactivation
@@ -4205,6 +4404,94 @@ export function createApp(options: AppOptions = {}): any {
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/cancel-pickup$/, auth: true, bodyFields: ["reason"], handler: async ({actorId,params,body}) => ({ body: { return: await service.cancelReturnPickup(actorId, params.merchantId, params.returnId, body) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/inspect$/, auth: true, bodyFields: ["outcome","note","itemsReceived"], handler: async ({actorId,params,body}) => { rejectUnknownKeys(body.itemsReceived, ["itemId","quantity"], "itemsReceived"); return { body: { return: await service.inspectReturn(actorId, params.merchantId, params.returnId, body) } }; } },
     {
+      // WhatsApp Cloud API webhook verification handshake (Meta
+      // sends hub.mode/hub.verify_token/hub.challenge). Answers
+      // the challenge as plain text only on an exact token match;
+      // unconfigured (provider off) is an explicit 503.
+      method: "GET",
+      pattern: /^\/webhooks\/whatsapp$/,
+      auth: false,
+      rateLimit: "whatsappWebhook",
+      handler: async ({ query, res }) => {
+        if (!whatsappConfig) {
+          throw new HttpError(
+            503,
+            "WHATSAPP_NOT_CONFIGURED",
+            "WhatsApp provider is not configured",
+          );
+        }
+        const mode = query.get("hub.mode");
+        const token = query.get("hub.verify_token") ?? "";
+        const challenge = query.get("hub.challenge") ?? "";
+        const given = Buffer.from(token);
+        const expected = Buffer.from(whatsappConfig.webhookVerifyToken);
+        if (
+          mode !== "subscribe" ||
+          given.length !== expected.length ||
+          !timingSafeEqual(given, expected) ||
+          challenge.length === 0 ||
+          challenge.length > 256
+        ) {
+          throw new HttpError(403, "FORBIDDEN", "Webhook verification failed");
+        }
+        sendBody(res, 200, "text/plain; charset=utf-8", challenge);
+        return { raw: true };
+      },
+    },
+    {
+      // WhatsApp delivery-status callbacks. Signature verified
+      // over the raw body with the app secret BEFORE parsing;
+      // statuses update whatsapp_deliveries by provider message
+      // id. Inbound customer messages are acknowledged and
+      // ignored (no inbox is built here) so Meta stops retrying.
+      method: "POST",
+      pattern: /^\/webhooks\/whatsapp$/,
+      auth: false,
+      rateLimit: "whatsappWebhook",
+      bodyKind: "raw",
+      maxBodyBytes: 262144,
+      handler: async ({ body, req }) => {
+        if (!whatsappConfig) {
+          throw new HttpError(
+            503,
+            "WHATSAPP_NOT_CONFIGURED",
+            "WhatsApp provider is not configured",
+          );
+        }
+        const rawBody = typeof body === "string" ? body : "";
+        if (
+          !verifyWhatsAppSignature(
+            whatsappConfig.appSecret,
+            rawBody,
+            req.headers["x-hub-signature-256"],
+          )
+        ) {
+          throw new HttpError(401, "INVALID_SIGNATURE", "Invalid WhatsApp signature");
+        }
+        let payload: unknown;
+        try {
+          payload = JSON.parse(rawBody);
+        } catch {
+          throw new HttpError(400, "VALIDATION", "Webhook body must be JSON");
+        }
+        const updates = parseWhatsAppStatusUpdates(payload);
+        let matched = 0;
+        for (const update of updates) {
+          if (
+            whatsappStore.updateDeliveryStatus(
+              update.providerMessageId,
+              update.status,
+              update.errorCode,
+              update.at,
+            )
+          ) {
+            matched += 1;
+          }
+        }
+        return { body: { ok: true, processed: updates.length, matched } };
+      },
+    },
+    {
       method: "POST",
       pattern: /^\/track\/(?<token>[^/]+)\/requests$/,
       rateLimit: "trackRequests",
@@ -4228,9 +4515,39 @@ export function createApp(options: AppOptions = {}): any {
           sendBody(res, 200, "text/html; charset=utf-8", trackHtml);
           return { raw: true };
         }
+        const tracking = await service.getPublicTracking(params.token);
+        // Customer map (docs/MAPS.md): the driver marker exists
+        // ONLY while the driver has location sharing on AND the
+        // order is in transit; in every other state driver is
+        // null and no coordinates leave the server. No driver
+        // name/phone, no customer address coordinates.
+        let driverMarker: any = null;
+        if (tracking.status === "in_transit") {
+          const order = await repo.getOrderByTrackingToken(params.token);
+          const driver = order?.driverId
+            ? await repo.getDriver(order.driverId)
+            : null;
+          if (driver && driver.locationSharing === true) {
+            const location = await repo.getDriverLocation(driver.id);
+            if (location) {
+              driverMarker = {
+                lat: location.lat,
+                lng: location.lng,
+                at: location.at,
+                ageSeconds: Math.max(
+                  0,
+                  Math.round((Date.now() - Date.parse(location.at)) / 1000),
+                ),
+              };
+            }
+          }
+        }
         return {
           body: {
-            tracking: await service.getPublicTracking(params.token),
+            tracking: {
+              ...tracking,
+              map: { ...publicMapConfig(mapConfig), driver: driverMarker },
+            },
           },
         };
       },
@@ -4260,7 +4577,7 @@ export function createApp(options: AppOptions = {}): any {
     const startedAt = Date.now();
     const requestId = crypto.randomUUID();
     res.setHeader("x-request-id", requestId);
-    applySecurityHeaders(req, res, trustProxy);
+    applySecurityHeaders(req, res, trustProxy, tileSource);
     let logPath = "/";
     res.on("finish", () => {
       metrics.observeHttp({ method: req.method ?? "GET", route: normalizeRoute(logPath), status: res.statusCode, durationMs: Date.now() - startedAt });
@@ -4469,20 +4786,8 @@ export function createApp(options: AppOptions = {}): any {
             );
             return;
           }
-          const keyMerchant = await repo.getMerchant(apiKey.merchantId);
-          if (keyMerchant?.status === "suspended") {
-            sendError(
-              res,
-              403,
-              "MERCHANT_SUSPENDED",
-              "Merchant account is suspended; contact platform support",
-              {
-                messageAr:
-                  "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
-              },
-            );
-            return;
-          }
+          // D-066: a suspended merchant's API key keeps read/report
+          // grace; order creation is refused in the domain layer.
         } else {
           if (bearer !== null) {
             token = bearer;
@@ -4505,9 +4810,11 @@ export function createApp(options: AppOptions = {}): any {
             );
             return;
           }
-          // Disabled users and suspended merchants lose access
-          // immediately, even for sessions opened before (G-11;
-          // logout stays available).
+          // Disabled users lose access immediately, even for
+          // sessions opened before (G-11; logout stays available).
+          // Suspended merchants (D-066) keep their session for
+          // in-flight completion and read/export grace; the domain
+          // layer refuses everything else per operation.
           if (path !== "/logout") {
             const actor = await repo.getUser(actorId);
             if (!actor || actor.active === false) {
@@ -4519,22 +4826,6 @@ export function createApp(options: AppOptions = {}): any {
                 { messageAr: "هذا الحساب معطّل؛ تواصل مع مدير المتجر." },
               );
               return;
-            }
-            if (actor?.merchantId) {
-              const merchant = await repo.getMerchant(actor.merchantId);
-              if (merchant?.status === "suspended") {
-                sendError(
-                  res,
-                  403,
-                  "MERCHANT_SUSPENDED",
-                  "Merchant account is suspended; contact platform support",
-                  {
-                    messageAr:
-                      "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
-                  },
-                );
-                return;
-              }
             }
           }
           // Cookie-authenticated mutations require the double-submit

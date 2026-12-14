@@ -1904,7 +1904,7 @@ export class LogisticsService {
    * merchant's driver list (names, phones, vehicles).
    */
   async listDrivers(actorId: string, merchantId: string): Promise<Driver[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role === "driver") {
       throw new ForbiddenError("Drivers cannot list merchant drivers");
     }
@@ -1916,7 +1916,7 @@ export class LogisticsService {
    * member's email and role. Staff and drivers have no need for it.
    */
   async listUsers(actorId: string, merchantId: string): Promise<User[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listUsersByMerchant(merchantId);
   }
 
@@ -2563,7 +2563,7 @@ export class LogisticsService {
     orderId: string,
     driverId: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError("Only a merchant manager can assign orders");
     }
@@ -2581,7 +2581,7 @@ export class LogisticsService {
     orderId: string,
     driverId: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.assignOrderInternal(actor, merchantId, orderId, driverId, true);
   }
 
@@ -2867,7 +2867,7 @@ export class LogisticsService {
     assignments: { orderId: string; driverId: string }[],
     options: { reassign?: boolean } = {},
   ): Promise<BulkAssignResult[]> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     if (!Array.isArray(assignments) || assignments.length === 0) {
       throw new ValidationError("assignments must be a non-empty array");
     }
@@ -2930,7 +2930,7 @@ export class LogisticsService {
     if (input.response !== "accepted" && input.response !== "rejected") {
       throw new ValidationError('response must be "accepted" or "rejected"');
     }
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     const driver =
       actor.role === "driver"
@@ -3029,7 +3029,7 @@ export class LogisticsService {
 
   /** Zones are operational reference data: manager/staff may read. */
   async listZones(actorId: string, merchantId: string): Promise<Zone[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role === "driver") {
       throw new ForbiddenError("Drivers cannot list merchant zones");
     }
@@ -3187,7 +3187,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<MerchantBranch[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listBranchesByMerchant(merchantId);
   }
 
@@ -3196,7 +3196,7 @@ export class LogisticsService {
     merchantId: string,
     branchId: string,
   ): Promise<MerchantBranch> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.requireBranchInMerchant(merchantId, branchId);
   }
 
@@ -3353,7 +3353,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<OrderLabel> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can print labels");
     }
@@ -3396,7 +3396,7 @@ export class LogisticsService {
     merchantId: string,
     orderNumber: number,
   ): Promise<Order> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (!Number.isInteger(orderNumber) || orderNumber < 1) {
       throw new ValidationError("orderNumber must be a positive integer");
     }
@@ -3487,7 +3487,7 @@ export class LogisticsService {
   ): Promise<
     { order: Order; dueAt: string; overdueMinutes: number }[]
   > {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can list SLA breaches");
     }
@@ -3521,7 +3521,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError("Only a merchant manager can unassign orders");
     }
@@ -3663,7 +3663,7 @@ export class LogisticsService {
         `Unknown expectedStatus: ${String(options.expectedStatus)}`,
       );
     }
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (
       options?.expectedStatus !== undefined &&
@@ -3765,7 +3765,7 @@ export class LogisticsService {
       note,
       options,
     );
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (to === "assigned" || to === "new") {
       throw new ValidationError(
@@ -3862,7 +3862,7 @@ export class LogisticsService {
     orderId: string,
     input: { note?: string | null } = {},
   ): Promise<Order> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (order.status !== "failed") {
       throw new ValidationError(
@@ -4058,7 +4058,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<OrderChange[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return this.repo.listOrderChanges(merchantId, orderId);
@@ -4074,7 +4074,7 @@ export class LogisticsService {
     merchantId: string,
     options: { thresholdHours?: number } = {},
   ): Promise<StuckOrder[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can list stuck orders");
     }
@@ -4139,7 +4139,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return order;
@@ -4150,7 +4150,7 @@ export class LogisticsService {
     merchantId: string,
     options: { branchId?: string } = {},
   ): Promise<Order[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     let orders = await this.repo.listOrdersByMerchant(merchantId);
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
@@ -4170,7 +4170,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<OrderStatusEvent[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return this.repo.listOrderEvents(merchantId, orderId);
@@ -4200,7 +4200,7 @@ export class LogisticsService {
     orderId: string,
     input: DeliverOrderInput,
   ): Promise<DeliveryResult> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     const driver =
       actor.role === "driver"
@@ -4621,7 +4621,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (
       order.status === "delivered" ||
@@ -4774,7 +4774,7 @@ export class LogisticsService {
     ) {
       throw new ValidationError(`Unknown notification status: ${String(status)}`);
     }
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const notifications = await this.repo.listNotificationsByMerchant(
       merchantId,
       status,
@@ -4856,7 +4856,23 @@ export class LogisticsService {
         notification.lastError = (
           error instanceof Error ? error.message : String(error)
         ).slice(0, 500);
-        if (notification.attempts >= maxAttempts) {
+        // Cost-cap deferral (WhatsApp daily cap): a sender error
+        // carrying a future deferUntilMs means "not sent, try
+        // after this instant" — the record stays pending with
+        // its secrets intact and the attempt is NOT consumed, so
+        // a capped day cannot burn the retry budget and lose the
+        // customer's confirmation code.
+        const deferUntilMs = (error as any)?.deferUntilMs;
+        if (
+          typeof deferUntilMs === "number" &&
+          Number.isFinite(deferUntilMs) &&
+          deferUntilMs > nowMs
+        ) {
+          notification.attempts -= 1;
+          notification.status = "pending";
+          notification.nextAttemptAt = new Date(deferUntilMs).toISOString();
+          result.retrying += 1;
+        } else if (notification.attempts >= maxAttempts) {
           notification.status = "failed";
           notification.nextAttemptAt = null;
           // A permanently failed record will never be sent, so its
@@ -4899,7 +4915,7 @@ export class LogisticsService {
     merchantId: string,
     driverId: string,
   ): Promise<DriverCodSummary> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const driver = await this.repo.getDriver(driverId);
     if (!driver) {
       throw new NotFoundError(`Driver ${driverId} not found`);
@@ -5040,7 +5056,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<MoneyLedgerVerification> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     const [
       collections,
       handovers,
@@ -5252,7 +5268,7 @@ export class LogisticsService {
     merchantId: string,
     input: { lat: number; lng: number },
   ): Promise<DriverLocation & { geofenceArrivals: GeofenceArrival[] }> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "driver") {
       throw new ForbiddenError("Only a driver can record their location");
     }
@@ -5378,7 +5394,7 @@ export class LogisticsService {
     driverId: string,
     options: { limit?: number } = {},
   ): Promise<DriverLocationPing[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const driver = await this.repo.getDriver(driverId);
     if (!driver) {
       throw new NotFoundError(`Driver ${driverId} not found`);
@@ -5413,7 +5429,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<GeofenceArrival[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return this.repo.listGeofenceArrivals(merchantId, orderId);
@@ -5431,7 +5447,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<TimelineVerification> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     const events = await this.repo.listOrderEvents(merchantId, orderId);
     const discrepancies: TimelineDiscrepancy[] = [];
@@ -5534,7 +5550,7 @@ export class LogisticsService {
     merchantId: string,
     options: { limit?: number; status?: string } = {},
   ): Promise<ConsumerInboxView[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const limit = options.limit ?? 200;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw new ValidationError("limit must be an integer between 1 and 500");
@@ -5650,7 +5666,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<DistanceProviderStatus> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError(
         "Only merchant manager/staff can read distance provider status",
@@ -5687,7 +5703,7 @@ export class LogisticsService {
     merchantId: string,
     driverId: string,
   ): Promise<DriverLocation | null> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const driver = await this.repo.getDriver(driverId);
     if (!driver) {
       throw new NotFoundError(`Driver ${driverId} not found`);
@@ -5723,7 +5739,7 @@ export class LogisticsService {
     merchantId: string,
     enabled: boolean,
   ): Promise<Driver> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "driver") {
       throw new ForbiddenError(
         "Only a driver can change their location sharing",
@@ -5769,9 +5785,9 @@ export class LogisticsService {
       throw new ForbiddenError("Driver is not active");
     }
     const merchant = await this.requireMerchant(actor.merchantId);
-    if (merchantStatus(merchant) === "suspended") {
-      throw suspendedError();
-    }
+    // D-066: a suspended merchant's driver still sees in-flight work
+    // so it can be delivered/failed/returned safely; no new orders
+    // can be created or assigned from here.
     // "Today" is the merchant's local day (G-14), not UTC.
     const timezone = merchantTimezone(merchant);
     const today = localDateOf(this.now(), timezone);
@@ -5819,7 +5835,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<ProofOfDelivery[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     return this.repo.listProofsByOrder(merchantId, orderId);
@@ -5843,7 +5859,7 @@ export class LogisticsService {
       sourceKey?: string;
     },
   ): Promise<CodHandover> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError(
         "Only a merchant manager can record COD handovers",
@@ -5921,7 +5937,7 @@ export class LogisticsService {
     merchantId: string,
     driverId?: string,
   ): Promise<CodHandover[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
       if (!driver || (driverId !== undefined && driverId !== driver.id)) {
@@ -5967,7 +5983,7 @@ export class LogisticsService {
     merchantId: string,
     handoverId: string,
   ): Promise<{ actor: User; handover: CodHandover }> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const handover = await this.requireHandoverInMerchant(
       merchantId,
       handoverId,
@@ -6089,7 +6105,7 @@ export class LogisticsService {
     handoverId: string,
     input: { resolutionNote: string },
   ): Promise<CodHandover> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const handover = await this.requireHandoverInMerchant(
       merchantId,
       handoverId,
@@ -6156,7 +6172,7 @@ export class LogisticsService {
       sourceKey?: string;
     },
   ): Promise<CashAdjustment> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
     await this.assertFinancialPeriodOpen(merchantId, this.now());
     return this.recordCashAdjustmentInternal(actor, merchantId, driver, input);
@@ -6349,7 +6365,7 @@ export class LogisticsService {
       sourceKey?: string;
     },
   ): Promise<CashAdjustment> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const handover = await this.requireHandoverInMerchant(
       merchantId,
       handoverId,
@@ -6392,7 +6408,7 @@ export class LogisticsService {
     merchantId: string,
     driverId?: string,
   ): Promise<CashAdjustment[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
       if (!driver || (driverId !== undefined && driverId !== driver.id)) {
@@ -6465,7 +6481,7 @@ export class LogisticsService {
     merchantId: string,
     options: { onlyOutstanding?: boolean } = {},
   ): Promise<CustomerDebt[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     let debts = await this.customerDebtsInternal(merchantId);
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
@@ -6483,7 +6499,7 @@ export class LogisticsService {
     merchantId: string,
     orderId: string,
   ): Promise<CustomerDebt | null> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     await this.requireOrderVisibility(actor, order);
     const debts = await this.customerDebtsInternal(merchantId);
@@ -6543,7 +6559,7 @@ export class LogisticsService {
       sourceKey?: string;
     },
   ): Promise<DebtCollection> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     await this.assertFinancialPeriodOpen(merchantId, this.now());
     await this.requireOrderInMerchant(merchantId, orderId);
     if (input.collectedBy !== "driver" && input.collectedBy !== "manager") {
@@ -6709,7 +6725,7 @@ export class LogisticsService {
       conditionNote?: string | null;
     },
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     // Structured callers (reasonCode/note given, or no legacy
     // reason) must supply a valid code; a legacy free-text reason
@@ -6760,7 +6776,7 @@ export class LogisticsService {
     merchantId: string,
     options: { pendingOnly?: boolean } = {},
   ): Promise<OrderReturn[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const returns = await this.repo.listOrderReturnsByMerchant(merchantId);
     let visible = returns;
     if (actor.role === "driver") {
@@ -6796,7 +6812,7 @@ export class LogisticsService {
       dispositionNote?: string | null;
     } = {},
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError(
         "Only a merchant manager can confirm return receipt",
@@ -6885,7 +6901,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<AuditEntry[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError("Only a merchant manager can read the audit log");
     }
@@ -6994,7 +7010,7 @@ export class LogisticsService {
       detail: string;
     },
   ): Promise<SyncConflict> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const action = input.action ?? "offline_action";
     if (
       action !== "advance_status" &&
@@ -7035,7 +7051,7 @@ export class LogisticsService {
     merchantId: string,
     options: { status?: SyncConflict["status"] } = {},
   ): Promise<SyncConflict[]> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     if (
       options.status !== undefined &&
       options.status !== "open" &&
@@ -7072,7 +7088,7 @@ export class LogisticsService {
   ): Promise<SyncConflict> {
     const actor = await this.requireManagerOrPlatformAdmin(
       actorId,
-      merchantId,
+      merchantId, { allowSuspended: true },
     );
     const resolutions: readonly SyncConflictResolution[] = [
       "accept_server",
@@ -7135,7 +7151,7 @@ export class LogisticsService {
     merchantId?: string,
   ): Promise<AuditChainVerification> {
     if (merchantId !== undefined) {
-      await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+      await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     } else {
       await this.requirePlatformAdmin(actorId);
     }
@@ -7152,7 +7168,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<OrderEventChainVerification> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     const events = await this.repo.listOrderEventsByMerchant(merchantId);
     let expectedPrev: string | null = null;
     let hashed = 0;
@@ -7203,7 +7219,7 @@ export class LogisticsService {
   }> {
     const actor =
       merchantId !== undefined
-        ? await this.requireManagerOrPlatformAdmin(actorId, merchantId)
+        ? await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true })
         : await this.requirePlatformAdmin(actorId);
     const all = await this.repo.listAuditEntries();
     const entries =
@@ -7243,7 +7259,7 @@ export class LogisticsService {
       priority?: OrderPriority;
     } = {},
   ): Promise<Page<Order>> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     let orders = await this.repo.listOrdersByMerchant(merchantId);
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
@@ -7282,7 +7298,7 @@ export class LogisticsService {
     merchantId: string,
     options: PageOptions = {},
   ): Promise<Page<Driver>> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role === "driver") {
       throw new ForbiddenError("Drivers cannot list merchant drivers");
     }
@@ -7359,7 +7375,7 @@ export class LogisticsService {
     date?: string,
     options: { branchId?: string } = {},
   ): Promise<DailyReport> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can read reports");
     }
@@ -7537,7 +7553,7 @@ export class LogisticsService {
     merchantId: string,
     weekStart: string,
   ): Promise<WeeklyReport> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     if (!isRealCalendarDate(weekStart)) {
       throw new ValidationError("weekStart must be a real YYYY-MM-DD date");
     }
@@ -7672,7 +7688,7 @@ export class LogisticsService {
     merchantId: string,
     input: { from?: string; to?: string } = {},
   ): Promise<MerchantAnalytics> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const merchant = await this.requireMerchant(merchantId);
     const timezone = merchantTimezone(merchant);
     const to = input.to ? requireTimestamp(input.to, "to") : this.now();
@@ -7951,7 +7967,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<OrderExportRow[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const orders = await this.repo.listOrdersByMerchant(merchantId);
     const drivers = await this.repo.listDriversByMerchant(merchantId);
     const driverName = new Map(drivers.map((d) => [d.id, d.name]));
@@ -7989,7 +8005,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<SettlementExportRow[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const collections =
       await this.repo.listCodCollectionsByMerchant(merchantId);
     const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
@@ -8426,20 +8442,30 @@ export class LogisticsService {
   private async requireMerchantManager(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(
+      actorId,
+      merchantId,
+      options,
+    );
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError("Only a merchant manager can do this");
     }
     return actor;
   }
 
-  /** Merchant's own manager, or the platform admin (weekly metrics). */
+  /**
+   * Merchant's own manager, or the platform admin (weekly metrics).
+   * D-066: a suspended merchant's manager is blocked unless the
+   * caller is read/export grace (`allowSuspended`); admin unaffected.
+   */
   private async requireManagerOrPlatformAdmin(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
-    await this.requireMerchant(merchantId);
+    const merchant = await this.requireMerchant(merchantId);
     const actor = await this.requireActor(actorId);
     if (actor.role === "platform_admin") {
       return actor;
@@ -8448,6 +8474,12 @@ export class LogisticsService {
       throw new TenantIsolationError(
         "Actor does not belong to this merchant",
       );
+    }
+    if (
+      merchantStatus(merchant) === "suspended" &&
+      options?.allowSuspended !== true
+    ) {
+      throw suspendedError();
     }
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError(
@@ -9201,7 +9233,7 @@ export class LogisticsService {
       type?: UsageEventType;
     } = {},
   ): Promise<UsageEvent[]> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     const fromMs =
       options.from !== undefined ? Date.parse(options.from) : null;
     const toMs = options.to !== undefined ? Date.parse(options.to) : null;
@@ -9236,7 +9268,7 @@ export class LogisticsService {
     merchantId: string,
     input: { periodStart?: string; periodEnd?: string } = {},
   ): Promise<RecomputedUsage> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     await this.backfillUsageEventsInternal(merchantId);
     const events = await this.repo.listUsageEventsByMerchant(merchantId);
     let periodStart = input.periodStart;
@@ -9369,7 +9401,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<MerchantSubscriptionView> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     return this.subscriptionViewInternal(merchantId);
   }
 
@@ -10776,7 +10808,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<CreditNote[]> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     return this.repo.listCreditNotesByMerchant(merchantId);
   }
 
@@ -10793,7 +10825,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<Invoice[]> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     return this.repo.listInvoicesByMerchant(merchantId);
   }
 
@@ -10802,7 +10834,7 @@ export class LogisticsService {
     merchantId: string,
     invoiceId: string,
   ): Promise<Invoice> {
-    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId, { allowSuspended: true });
     const invoice = await this.requireInvoice(invoiceId);
     if (invoice.merchantId !== merchantId) {
       throw new TenantIsolationError(
@@ -10828,7 +10860,7 @@ export class LogisticsService {
       description?: string | null;
     },
   ): Promise<DataRequest> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     if (!["export", "delete", "correct"].includes(input.type)) {
       throw new ValidationError(
         'type must be one of: export, delete, correct',
@@ -10877,7 +10909,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<DataRequest[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listDataRequestsByMerchant(merchantId);
   }
 
@@ -10897,7 +10929,7 @@ export class LogisticsService {
     requestId: string,
     input: { status: DataRequestStatus; note?: string | null },
   ): Promise<{ request: DataRequest; exportBundle?: unknown }> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const request = await this.repo.getDataRequest(requestId);
     if (!request) {
       throw new NotFoundError(`Data request ${requestId} not found`);
@@ -11053,7 +11085,7 @@ export class LogisticsService {
   async exportMerchantData(actorId: string, merchantId: string) {
     const actor = await this.requireManagerOrPlatformAdmin(
       actorId,
-      merchantId,
+      merchantId, { allowSuspended: true },
     );
     const at = this.now();
     const bundle = await this.merchantDataBundle(merchantId, at);
@@ -11263,7 +11295,7 @@ export class LogisticsService {
     const actor = await this.requireActor(actorId);
     const merchant = await this.requireMerchant(merchantId);
     if (actor.role !== "platform_admin") {
-      await this.requireMerchantMember(actorId, merchantId);
+      await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
       if (actor.role === "driver") {
         throw new ForbiddenError("Drivers cannot read merchant settings");
       }
@@ -11409,7 +11441,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<MerchantOnboarding> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const merchant = await this.requireMerchant(merchantId);
     return merchantOnboarding(merchant);
   }
@@ -11572,7 +11604,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<ApiKeyView[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const keys = await this.repo.listApiKeysByMerchant(merchantId);
     return keys.map(apiKeyView);
   }
@@ -11583,7 +11615,7 @@ export class LogisticsService {
     merchantId: string,
     keyId: string,
   ): Promise<ApiKeyView> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const apiKey = await this.requireApiKeyInMerchant(merchantId, keyId);
     if (apiKey.revokedAt !== null) {
       throw new ValidationError("API key was already revoked");
@@ -11679,9 +11711,15 @@ export class LogisticsService {
 
   private async requireMerchantForApiKey(
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<Merchant> {
     const merchant = await this.requireMerchant(merchantId);
-    if (merchantStatus(merchant) === "suspended") {
+    // D-066: an integration key may read/report during suspension
+    // grace, but creating new orders stays blocked.
+    if (
+      merchantStatus(merchant) === "suspended" &&
+      options?.allowSuspended !== true
+    ) {
       throw suspendedError();
     }
     return merchant;
@@ -11705,12 +11743,12 @@ export class LogisticsService {
   }
 
   async apiListOrders(apiKey: ApiKey): Promise<Order[]> {
-    await this.requireMerchantForApiKey(apiKey.merchantId);
+    await this.requireMerchantForApiKey(apiKey.merchantId, { allowSuspended: true });
     return this.repo.listOrdersByMerchant(apiKey.merchantId);
   }
 
   async apiGetOrder(apiKey: ApiKey, orderId: string): Promise<Order> {
-    await this.requireMerchantForApiKey(apiKey.merchantId);
+    await this.requireMerchantForApiKey(apiKey.merchantId, { allowSuspended: true });
     return this.requireOrderInMerchant(apiKey.merchantId, orderId);
   }
 
@@ -11718,7 +11756,7 @@ export class LogisticsService {
     apiKey: ApiKey,
     externalRef: string,
   ): Promise<Order> {
-    await this.requireMerchantForApiKey(apiKey.merchantId);
+    await this.requireMerchantForApiKey(apiKey.merchantId, { allowSuspended: true });
     return this.requireOrderByExternalRef(apiKey.merchantId, externalRef);
   }
 
@@ -11727,7 +11765,7 @@ export class LogisticsService {
     date?: string,
     branchId?: string,
   ): Promise<DailyReport> {
-    await this.requireMerchantForApiKey(apiKey.merchantId);
+    await this.requireMerchantForApiKey(apiKey.merchantId, { allowSuspended: true });
     return this.dailyReportInternal(apiKey.merchantId, date, branchId);
   }
 
@@ -11737,7 +11775,7 @@ export class LogisticsService {
     merchantId: string,
     externalRef: string,
   ): Promise<Order> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderByExternalRef(
       merchantId,
       externalRef,
@@ -11805,7 +11843,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<WebhookEndpointView[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const endpoints =
       await this.repo.listWebhookEndpointsByMerchant(merchantId);
     return endpoints.map(webhookEndpointView);
@@ -11912,7 +11950,7 @@ export class LogisticsService {
     merchantId: string,
     limit: number = 50,
   ): Promise<WebhookDelivery[]> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
       throw new ValidationError("limit must be an integer between 1 and 200");
     }
@@ -12359,7 +12397,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<MerchantPricingPolicy> {
-    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId, { allowSuspended: true });
     return (
       (await this.repo.getPricingPolicyByMerchant(merchantId)) ??
       this.defaultPricingPolicy(merchantId)
@@ -12600,7 +12638,7 @@ export class LogisticsService {
     driverId: string,
     input: { from: string; to: string },
   ): Promise<DriverPayStatement> {
-    const actor = await this.requireMerchantMemberOrAdmin(actorId, merchantId);
+    const actor = await this.requireMerchantMemberOrAdmin(actorId, merchantId, { allowSuspended: true });
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
     if (actor.role === "driver" && driver.userId !== actor.id) {
       throw new ForbiddenError("A driver can only read their own statement");
@@ -12747,7 +12785,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<CheckoutSession[]> {
-    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId, { allowSuspended: true });
     return this.repo.listCheckoutSessionsByMerchant(merchantId);
   }
 
@@ -12889,7 +12927,7 @@ export class LogisticsService {
     if (!merchantId) {
       throw new ValidationError("merchantId is required");
     }
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listPaymentRefundsByMerchant(merchantId);
   }
 
@@ -13557,7 +13595,7 @@ export class LogisticsService {
     key: string,
     merchantId: string,
   ): Promise<{ key: string; merchantId: string; enabled: boolean }> {
-    await this.requireMerchantMemberOrAdmin(actorId, merchantId);
+    await this.requireMerchantMemberOrAdmin(actorId, merchantId, { allowSuspended: true });
     const flag = await this.repo.getFeatureFlagByKey(key);
     if (!flag || !flag.enabled) {
       return { key, merchantId, enabled: false };
@@ -13681,7 +13719,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<FinancialPeriodClose[]> {
-    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId, { allowSuspended: true });
     return this.repo.listFinancialPeriodClosesByMerchant(merchantId);
   }
 
@@ -13745,7 +13783,7 @@ export class LogisticsService {
       distanceProvider?: DistanceProvider;
     } = {},
   ): Promise<RouteSuggestion> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     if (
       input.source !== undefined &&
       input.source !== "driver" &&
@@ -13957,7 +13995,7 @@ export class LogisticsService {
       thresholds?: Partial<CashAnomalyThresholds>;
     } = {},
   ): Promise<CashAnomalyReport> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const to = input.to
       ? requireTimestamp(input.to, "to")
       : this.now();
@@ -14122,7 +14160,7 @@ export class LogisticsService {
     merchantId: string,
     dateInput?: string,
   ): Promise<DailyReconciliation> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const merchant = await this.requireMerchant(merchantId);
     const timezone = merchantTimezone(merchant);
     const date = dateInput ?? localDateOf(this.now(), timezone);
@@ -14406,7 +14444,7 @@ export class LogisticsService {
     merchantId: string,
     input: { from?: string; to?: string; date?: string } = {},
   ): Promise<AccountingJournal> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const merchant = await this.requireMerchant(merchantId);
     const timezone = merchantTimezone(merchant);
     let from: string;
@@ -14747,7 +14785,7 @@ export class LogisticsService {
     labels: OrderLabel[];
     failures: { orderId: string; errorCode: string; error: string }[];
   }> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can print labels");
     }
@@ -14920,7 +14958,7 @@ export class LogisticsService {
   ): Promise<
     { orderId: string; orderNumber: number | null; request: CustomerRequest }[]
   > {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError(
         "Only merchant manager/staff can read customer requests",
@@ -14966,7 +15004,7 @@ export class LogisticsService {
     requestId: string,
     input: { decision: "approved" | "rejected"; note?: string | null },
   ): Promise<{ order: Order; request: CustomerRequest }> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (input.decision !== "approved" && input.decision !== "rejected") {
       throw new ValidationError("decision must be approved or rejected");
@@ -15083,7 +15121,7 @@ export class LogisticsService {
       driverId?: string | null;
     } = {},
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError(
         "Only merchant manager/staff can schedule return pickups",
@@ -15210,7 +15248,7 @@ export class LogisticsService {
     returnId: string,
     driverId: string,
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError(
         "Only merchant manager/staff can assign return pickups",
@@ -15260,7 +15298,7 @@ export class LogisticsService {
     returnId: string,
     input: { conditionNote?: string | null } = {},
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const orderReturn = await this.requireReturnInMerchant(
       merchantId,
       returnId,
@@ -15315,7 +15353,7 @@ export class LogisticsService {
     returnId: string,
     input: { reason: string },
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const orderReturn = await this.requireReturnInMerchant(
       merchantId,
       returnId,
@@ -15370,7 +15408,7 @@ export class LogisticsService {
       itemsReceived?: { itemId: string; quantity: number }[];
     },
   ): Promise<OrderReturn> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const orderReturn = await this.requireReturnInMerchant(
       merchantId,
       returnId,
@@ -15450,8 +15488,13 @@ export class LogisticsService {
   private async requireStaffOrManager(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(
+      actorId,
+      merchantId,
+      options,
+    );
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can do this");
     }
@@ -15527,7 +15570,7 @@ export class LogisticsService {
     merchantId: string,
     options: { includeInactive?: boolean } = {},
   ): Promise<CustomerAddress[]> {
-    await this.requireStaffOrManager(actorId, merchantId);
+    await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     const all = await this.repo.listCustomerAddressesByMerchant(merchantId);
     return options.includeInactive ? all : all.filter((a) => a.active);
   }
@@ -15725,7 +15768,7 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<RecurringOrderTemplate[]> {
-    await this.requireStaffOrManager(actorId, merchantId);
+    await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listRecurringTemplatesByMerchant(merchantId);
   }
 
@@ -15975,7 +16018,7 @@ export class LogisticsService {
   }
 
   async listVehicles(actorId: string, merchantId: string): Promise<Vehicle[]> {
-    await this.requireStaffOrManager(actorId, merchantId);
+    await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     return this.repo.listVehiclesByMerchant(merchantId);
   }
 
@@ -16166,7 +16209,7 @@ export class LogisticsService {
     merchantId: string,
     options: { driverId?: string; from?: string; to?: string } = {},
   ): Promise<DriverShift[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     let shifts = await this.repo.listDriverShiftsByMerchant(merchantId);
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
@@ -16247,7 +16290,7 @@ export class LogisticsService {
   async driverAvailability(
     actorId: string, merchantId: string,
   ): Promise<DriverAvailability[]> {
-    await this.requireStaffOrManager(actorId, merchantId);
+    await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     const nowMs = Date.parse(this.now());
     const drivers = await this.repo.listDriversByMerchant(merchantId);
     const shifts = await this.repo.listDriverShiftsByMerchant(merchantId);
@@ -16437,7 +16480,7 @@ export class LogisticsService {
     merchantId: string,
     options: { includeResolved?: boolean } = {},
   ): Promise<{ alerts: InboxAlert[]; unread: number }> {
-    await this.requireStaffOrManager(actorId, merchantId);
+    await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     const nowMs = Date.parse(this.now());
     let alerts = await this.repo.listInboxAlertsByMerchant(merchantId);
     if (!options.includeResolved) {
@@ -16466,7 +16509,7 @@ export class LogisticsService {
     action: "acknowledge" | "snooze" | "resolve",
     snoozeMinutes?: number,
   ): Promise<InboxAlert> {
-    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const actor = await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     const alert = await this.requireWave5InMerchant(
       await this.repo.getInboxAlert(alertId), merchantId, "Inbox alert",
     );
@@ -16535,7 +16578,7 @@ export class LogisticsService {
     query: string,
     options: { limit?: number } = {},
   ): Promise<SearchResult[]> {
-    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId, { allowSuspended: true });
     const q = normalizeSearchText(requireText(query, "query", 200));
     if (q.length === 0) throw new ValidationError("query is required");
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
@@ -16628,7 +16671,7 @@ export class LogisticsService {
   }
 
   async listSavedFilters(actorId: string, merchantId: string): Promise<SavedFilter[]> {
-    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const actor = await this.requireStaffOrManager(actorId, merchantId, { allowSuspended: true });
     const all = await this.repo.listSavedFiltersByMerchant(merchantId);
     return all.filter((f) => f.userId === actor.id);
   }
@@ -16658,7 +16701,7 @@ export class LogisticsService {
   async exportMerchantConfig(
     actorId: string, merchantId: string,
   ): Promise<MerchantConfigBundle> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const zones = await this.repo.listZonesByMerchant(merchantId);
     const branches = await this.repo.listBranchesByMerchant(merchantId);
     const policy = await this.repo.getPricingPolicyByMerchant(merchantId);
@@ -16824,7 +16867,7 @@ export class LogisticsService {
   async dataQualityReport(
     actorId: string, merchantId: string,
   ): Promise<DataQualityReport> {
-    await this.requireMerchantManager(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId, { allowSuspended: true });
     const orders = await this.repo.listOrdersByMerchant(merchantId);
     const addresses = await this.repo.listCustomerAddressesByMerchant(merchantId);
     const drivers = await this.repo.listDriversByMerchant(merchantId);
@@ -16874,13 +16917,14 @@ export class LogisticsService {
   private async requireMerchantMemberOrAdmin(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
     await this.requireMerchant(merchantId);
     const actor = await this.requireActor(actorId);
     if (actor.role === "platform_admin") {
       return actor;
     }
-    return this.requireMerchantMember(actorId, merchantId);
+    return this.requireMerchantMember(actorId, merchantId, options);
   }
 
   /** Fully paying the current period revives a past_due subscription. */
@@ -16933,10 +16977,22 @@ export class LogisticsService {
     return merchant;
   }
 
-  /** Actor must belong to the merchant; platform admins are excluded. */
+  /**
+   * Actor must belong to the merchant; platform admins are excluded.
+   *
+   * Suspended merchant (D-066, owner decision 2026-12-14): suspension
+   * stops NEW business, it does not strand work already in flight.
+   * The default here stays blocked; a method opts in with
+   * `allowSuspended` only when it is read/export grace or completes
+   * an existing order safely (advance/deliver/fail/return, COD
+   * handover, debt collection). Creating orders (direct, import,
+   * recurring, address, API key) and administering the merchant
+   * (users, drivers, zones, settings, keys, pricing) never opt in.
+   */
   private async requireMerchantMember(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
     const merchant = await this.requireMerchant(merchantId);
     const actor = await this.requireActor(actorId);
@@ -16945,10 +17001,10 @@ export class LogisticsService {
         "Actor does not belong to this merchant",
       );
     }
-    // Suspended merchant (Phase F): members are locked out of every
-    // merchant operation; data is preserved and the platform admin
-    // keeps full access through the admin methods.
-    if (merchantStatus(merchant) === "suspended") {
+    if (
+      merchantStatus(merchant) === "suspended" &&
+      options?.allowSuspended !== true
+    ) {
       throw suspendedError();
     }
     return actor;
@@ -16961,6 +17017,7 @@ export class LogisticsService {
   private async requireMerchantManagerOrAdmin(
     actorId: string,
     merchantId: string,
+    options?: { allowSuspended?: boolean },
   ): Promise<User> {
     await this.requireMerchant(merchantId);
     const actor = await this.requireActor(actorId);
@@ -16973,7 +17030,10 @@ export class LogisticsService {
       );
     }
     const merchant = await this.requireMerchant(merchantId);
-    if (merchantStatus(merchant) === "suspended") {
+    if (
+      merchantStatus(merchant) === "suspended" &&
+      options?.allowSuspended !== true
+    ) {
       throw suspendedError();
     }
     if (actor.role !== "merchant_manager") {

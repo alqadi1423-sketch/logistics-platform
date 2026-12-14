@@ -652,3 +652,39 @@ tbody tr.clickable:hover{background:var(--surface-2)}
 .w9-filters .field{margin:0}
 .w9-checked{margin:10px 0}
 .w9-subhead{margin:16px 0 8px}
+
+/* ---------- embedded live map (docs/MAPS.md) ---------- */
+.live-map{position:relative;height:360px;border:1px solid var(--line);
+  border-radius:var(--radius-lg);overflow:hidden;background:var(--surface-2);
+  touch-action:none;cursor:grab}
+.live-map:active{cursor:grabbing}
+.live-map-tiles,.live-map-markers{position:absolute;inset:0}
+.live-map-tiles img{position:absolute;width:256px;height:256px;
+  max-width:none;user-select:none}
+.live-map-marker{position:absolute;transform:translate(-50%,-100%);
+  display:flex;flex-direction:column;align-items:center;gap:2px;
+  pointer-events:none;z-index:2}
+.live-map-dot{width:14px;height:14px;border-radius:50%;
+  background:var(--accent);border:2.5px solid #fff;
+  box-shadow:0 1px 5px rgba(0,0,0,.45);order:2}
+.live-map-label{background:var(--surface);color:var(--ink);
+  border:1px solid var(--line);border-radius:99px;padding:2px 9px;
+  font-size:12px;font-weight:700;white-space:nowrap;order:1;
+  box-shadow:0 1px 4px rgba(0,0,0,.25)}
+.live-map-controls{position:absolute;top:10px;inset-inline-end:10px;
+  display:flex;flex-direction:column;gap:6px;z-index:3}
+.live-map-controls button{width:36px;height:36px;border-radius:10px;
+  border:1px solid var(--line);background:var(--surface);color:var(--ink);
+  font-size:19px;font-weight:800;cursor:pointer;line-height:1}
+.live-map-controls button:disabled{opacity:.45;cursor:default}
+.live-map-attribution{position:absolute;bottom:0;inset-inline-end:0;z-index:3;
+  background:rgba(255,255,255,.82);color:#333;font-size:11px;
+  padding:2px 8px;border-start-start-radius:8px;direction:ltr}
+.live-map-empty{position:absolute;inset:0;display:flex;
+  flex-direction:column;align-items:center;justify-content:center;
+  text-align:center;padding:24px;color:var(--muted);cursor:default}
+.live-map-empty h3{color:var(--ink);margin-bottom:6px}
+.live-map-empty p{font-size:13.5px;max-width:420px}
+.map-driver-list{display:grid;gap:0;margin-top:10px}
+.track-map{margin:18px 0 4px}
+.track-map .live-map{height:280px}

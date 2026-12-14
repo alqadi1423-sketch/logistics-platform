@@ -351,7 +351,7 @@ test("extend trial, cancel at period end, reactivate", async () => {
   await ctx.service.createOrder(manager.id, merchant.id, orderInput());
 });
 
-test("suspend blocks members, preserves data, admin keeps access, audit logged", async () => {
+test("suspend blocks new orders, preserves data + read grace, admin keeps access, audit logged (D-066)", async () => {
   const ctx = await setup();
   const { merchant, manager } = await signupVerified(ctx);
   const order = await ctx.service.createOrder(manager.id, merchant.id, orderInput());
@@ -370,10 +370,9 @@ test("suspend blocks members, preserves data, admin keeps access, audit logged",
     ctx.service.createOrder(manager.id, merchant.id, orderInput()),
     (error: any) => error.code === "MERCHANT_SUSPENDED",
   );
-  await assert.rejects(
-    ctx.service.listOrders(manager.id, merchant.id),
-    (error: any) => error.code === "MERCHANT_SUSPENDED",
-  );
+  // D-066 read/export grace: members can still see and export data.
+  assert.equal((await ctx.service.listOrders(manager.id, merchant.id)).length, 1);
+  assert.equal((await ctx.service.exportOrders(manager.id, merchant.id)).length, 1);
 
   // Admin console still sees everything; data preserved.
   const view = await ctx.service.adminGetMerchant(ctx.admin.id, merchant.id);
@@ -390,6 +389,108 @@ test("suspend blocks members, preserves data, admin keeps access, audit logged",
     audit.map((a: any) => a.action),
     ["merchant_suspended", "merchant_reactivated"],
   );
+});
+
+test("suspended merchant (D-066): in-flight completes/returns, new orders blocked, export grace", async () => {
+  const ctx = await setup();
+  const { merchant, manager } = await signupVerified(ctx);
+  const driver = await ctx.service.createDriver(manager.id, merchant.id, {
+    name: "Driver",
+    email: "driver@shop.example",
+    phone: "0500000001",
+  });
+  const cod = { ...orderInput(), codAmountMinor: 15000 };
+  const inTransit = async () => {
+    const order = await ctx.service.createOrder(manager.id, merchant.id, cod);
+    await ctx.service.assignOrder(manager.id, merchant.id, order.id, driver.id);
+    await ctx.service.advanceOrderStatus(driver.userId, merchant.id, order.id, "picked_up");
+    await ctx.service.advanceOrderStatus(driver.userId, merchant.id, order.id, "in_transit");
+    return order;
+  };
+  const toDeliver = await inTransit();
+  const toReturn = await inTransit();
+  const toFail = await inTransit();
+  const unassigned = await ctx.service.createOrder(manager.id, merchant.id, cod);
+  const { secret } = await ctx.service.createApiKey(manager.id, merchant.id, {
+    name: "store",
+    scopes: ["orders:write", "orders:read"],
+  });
+
+  await ctx.service.suspendMerchant(ctx.admin.id, merchant.id, { reason: "مراجعة" });
+
+  // NEW business is refused on every creation path.
+  const suspended = (error: any) => error.code === "MERCHANT_SUSPENDED";
+  await assert.rejects(ctx.service.createOrder(manager.id, merchant.id, cod), suspended);
+  await assert.rejects(
+    ctx.service.importOrders(manager.id, merchant.id, "customerName,customerPhone,pickupAddress,dropoffAddress\nA,0555555555,X,Y"),
+    suspended,
+  );
+  const apiKey = await ctx.service.authenticateApiKey(secret);
+  assert.ok(apiKey);
+  await assert.rejects(ctx.service.apiCreateOrder(apiKey, cod), suspended);
+  // Administration stays blocked too.
+  await assert.rejects(
+    ctx.service.createDriver(manager.id, merchant.id, {
+      name: "Late",
+      email: "late@shop.example",
+      phone: "0500000002",
+    }),
+    suspended,
+  );
+  await assert.rejects(
+    ctx.service.updateMerchantSettings(manager.id, merchant.id, { city: "الرياض" }),
+    suspended,
+  );
+
+  // In-flight work completes safely: assign existing, fail, deliver
+  // (partial COD -> visible debt), return + confirm receipt.
+  await ctx.service.assignOrder(manager.id, merchant.id, unassigned.id, driver.id);
+  const today = await ctx.service.listDriverToday(driver.userId);
+  assert.ok(today.orders.some((o: any) => o.id === toDeliver.id));
+  await ctx.service.advanceOrderStatus(driver.userId, merchant.id, toFail.id, "failed", {
+    reasonCode: "customer_no_answer",
+  });
+  const delivered = await ctx.service.deliverOrder(driver.userId, merchant.id, toDeliver.id, {
+    proof: { type: "confirmation_code", code: "123456" },
+    collectedMinor: 10000,
+    allowPartial: true,
+  });
+  assert.equal(delivered.order.status, "delivered");
+  assert.equal(delivered.cod.outstandingMinor, 5000);
+  const orderReturn = await ctx.service.markOrderReturned(
+    driver.userId,
+    merchant.id,
+    toReturn.id,
+    { reasonCode: "customer_refused" },
+  );
+  const confirmed = await ctx.service.confirmReturnReceipt(
+    manager.id,
+    merchant.id,
+    orderReturn.id,
+    {},
+  );
+  assert.ok(confirmed.receivedBackAt);
+
+  // Money wind-down: debt collection and COD handover still record.
+  const debt = await ctx.service.recordDebtCollection(manager.id, merchant.id, toDeliver.id, {
+    amountMinor: 5000,
+    collectedBy: "manager",
+  });
+  assert.equal(debt.amountMinor, 5000);
+  const handover = await ctx.service.recordCodHandover(manager.id, merchant.id, driver.id, {
+    amountMinor: 10000,
+  });
+  assert.equal(handover.amountMinor, 10000);
+  await ctx.service.acknowledgeCodHandover(driver.userId, merchant.id, handover.id);
+
+  // Read/export grace for members and integration keys.
+  assert.equal((await ctx.service.listOrders(manager.id, merchant.id)).length, 4);
+  assert.equal((await ctx.service.exportOrders(manager.id, merchant.id)).length, 4);
+  assert.ok((await ctx.service.exportSettlements(manager.id, merchant.id)).length >= 1);
+  const bundle = await ctx.service.exportMerchantData(manager.id, merchant.id);
+  assert.equal(bundle.orders.length, 4);
+  assert.equal((await ctx.service.apiListOrders(apiKey)).length, 4);
+  assert.equal((await ctx.service.dailyReport(manager.id, merchant.id)).ordersCreated, 4);
 });
 
 test("invoices: draft/issue/pay/void rules and manual payment audit", async () => {
