@@ -1829,6 +1829,11 @@ export function createApp(options: AppOptions = {}): any {
           params.merchantId,
           params.orderId,
         );
+        const geofenceArrivals = await service.listGeofenceArrivals(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
         return {
           body: {
             order: publicOrder(
@@ -1844,6 +1849,7 @@ export function createApp(options: AppOptions = {}): any {
             })),
             proofs: proofs.map((pr) => ({ type: pr.type, at: pr.at })),
             changes,
+            geofenceArrivals,
           },
         };
       },
@@ -2720,6 +2726,81 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Wave 9: retained location history (driver themself or
+      // manager only; enforced in the domain service).
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/location-history$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        const rawLimit = query.get("limit");
+        return {
+          body: {
+            history: await service.getDriverLocationHistory(
+              actorId,
+              params.merchantId,
+              params.driverId,
+              rawLimit === null ? {} : { limit: Number(rawLimit) },
+            ),
+          },
+        };
+      },
+    },
+    {
+      // Wave 9 (pattern 3): event-sourced timeline verification,
+      // manager only, never mutates.
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/timeline\/verify$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          verification: await service.verifyOrderTimeline(
+            actorId,
+            params.merchantId,
+            params.orderId,
+          ),
+        },
+      }),
+    },
+    {
+      // Wave 9: idempotent consumer inbox (manager only; no
+      // payloads/secrets/PII in the view).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/consumer-inbox$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        const rawLimit = query.get("limit");
+        return {
+          body: {
+            entries: await service.listConsumerInbox(
+              actorId,
+              params.merchantId,
+              {
+                ...(rawLimit === null ? {} : { limit: Number(rawLimit) }),
+                ...(query.get("status")
+                  ? { status: query.get("status") }
+                  : {}),
+              },
+            ),
+          },
+        };
+      },
+    },
+    {
+      // Wave 9: distance-provider status (manager/staff; never a
+      // URL, credential, or API key).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/distance-provider$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: await service.getDistanceProviderStatus(
+          actorId,
+          params.merchantId,
+        ),
+      }),
+    },
+    {
       // Public plan catalogue for the signup page (Phase F).
       // Prices are 0 placeholders (pricePlaceholder) until the owner
       // decides pricing — the UI must say so, not show "free".
@@ -2819,7 +2900,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/settings$/,
       auth: true,
-      bodyFields: ["name", "phone", "city", "logoUrl", "legalName", "vatNumber", "commercialRegistrationNumber", "notificationPreferences", "timezone"],
+      bodyFields: ["name", "phone", "city", "logoUrl", "legalName", "vatNumber", "commercialRegistrationNumber", "notificationPreferences", "timezone", "geofenceRadiusMeters"],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(
           body.notificationPreferences,
@@ -2839,6 +2920,7 @@ export function createApp(options: AppOptions = {}): any {
             commercialRegistrationNumber: body.commercialRegistrationNumber,
             notificationPreferences: body.notificationPreferences,
             timezone: body.timezone,
+            geofenceRadiusMeters: body.geofenceRadiusMeters,
           },
         );
         return { body: { merchant } };

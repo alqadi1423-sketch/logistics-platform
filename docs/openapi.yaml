@@ -338,7 +338,7 @@ paths:
         - bearerSession: []
         - merchantApiKey: [orders:read]
       responses:
-        "200": { description: "{order}" }
+        "200": { description: "{order, events, proofs, changes, geofenceArrivals} for session callers; {order} for API keys" }
         "404": { description: Not found }
   /merchants/{merchantId}/orders/{orderId}/assign:
     parameters:
@@ -603,7 +603,7 @@ paths:
   /driver/location:
     post:
       tags: [drivers]
-      summary: Post current driver location (sharing must be on)
+      summary: Post current driver location (sharing must be on; response location includes geofenceArrivals recorded by this ping, possibly empty)
       requestBody:
         required: true
         content:
@@ -1365,15 +1365,95 @@ paths:
         "429": { description: Rate limited }
     post:
       tags: [admin]
-      summary: Update merchant settings/profile
+      summary: Update merchant settings/profile (manager; geofenceRadiusMeters proposal default 150, 0 = off)
       requestBody:
         required: false
         content:
           application/json:
-            schema: { type: object }
+            schema:
+              type: object
+              properties:
+                geofenceRadiusMeters: { type: integer, minimum: 0, maximum: 10000 }
       responses:
         "200": { description: OK }
         "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/drivers/{driverId}/location-history:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: limit
+        in: query
+        required: false
+        schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+    get:
+      tags: [drivers]
+      summary: Retained driver location history (driver themself or manager only; proposal retention 7 days)
+      responses:
+        "200": { description: "{history: [{id, merchantId, driverId, lat, lng, at}]} chronological, most recent limit" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/timeline/verify:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [orders]
+      summary: Verify order timeline by rebuilding status from events (manager only, never mutates)
+      responses:
+        "200": { description: "{verification: {merchantId, orderId, storedStatus, rebuiltStatus, eventCount, consistent, discrepancies, checkedAt}}" }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/consumer-inbox:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: limit
+        in: query
+        required: false
+        schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      - name: status
+        in: query
+        required: false
+        schema: { type: string, enum: [received, processed, duplicate, rejected] }
+    get:
+      tags: [integrations]
+      summary: Idempotent consumer inbox entries (manager only; payload hash only, no payload/secrets/PII)
+      responses:
+        "200": { description: "{entries: [{id, merchantId, provider, eventId, eventType, payloadHash, status, detail, receivedAt, processedAt}]}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/distance-provider:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [admin]
+      summary: Distance provider status (manager/staff; never URL/credentials/API key)
+      responses:
+        "200":
+          description: "{provider, configured, style}"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider, configured, style]
+                properties:
+                  provider: { type: string, enum: [haversine, http-matrix] }
+                  configured: { type: boolean }
+                  style: { type: [string, "null"] }
         "401": { description: Unauthorized }
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }

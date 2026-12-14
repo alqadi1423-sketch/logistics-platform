@@ -43,7 +43,11 @@ import type {
   SavedFilter,
   SyncConflict,
   UsageEvent,
+  ConsumerInboxEntry,
+  DriverLocationPing,
+  GeofenceArrival,
 } from "./entities.ts";
+import { DomainError } from "./errors.ts";
 import {
   effectiveMoneySourceKey,
   type MoneyMovementType,
@@ -445,6 +449,41 @@ CREATE TABLE IF NOT EXISTS sync_conflicts (
 );
 CREATE INDEX IF NOT EXISTS idx_sync_conflicts_merchant_seq
   ON sync_conflicts (merchant_id, seq);
+-- Wave 9 (patterns 13/3 + inbox): same payload pattern; uniqueness
+-- that the invariants depend on is a real constraint: one geofence
+-- arrival per (merchant, order), one canonical consumer-inbox entry
+-- per (provider, event id) with duplicate redeliveries exempt.
+CREATE TABLE IF NOT EXISTS geofence_arrivals (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE (merchant_id, order_id)
+);
+CREATE TABLE IF NOT EXISTS driver_location_pings (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_location_pings_merchant_driver_seq
+  ON driver_location_pings (merchant_id, driver_id, seq);
+CREATE TABLE IF NOT EXISTS consumer_inbox (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT,
+  provider TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_consumer_inbox_canonical
+  ON consumer_inbox (provider, event_id) WHERE status != 'duplicate';
+CREATE INDEX IF NOT EXISTS idx_consumer_inbox_merchant_seq
+  ON consumer_inbox (merchant_id, seq);
 `;
 
 
@@ -2661,6 +2700,160 @@ export class SqliteRepository implements Repository {
       this.db
         .prepare(
           "SELECT payload FROM sync_conflicts WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async insertGeofenceArrival(arrival: GeofenceArrival): Promise<void> {
+    const existing = this.db
+      .prepare(
+        "SELECT id FROM geofence_arrivals WHERE merchant_id = ? AND order_id = ? LIMIT 1",
+      )
+      .get(arrival.merchantId, arrival.orderId);
+    if (existing) {
+      throw new DomainError(
+        "DUPLICATE_GEOFENCE_ARRIVAL",
+        `Geofence arrival already recorded for order ${arrival.orderId}`,
+      );
+    }
+    this.db
+      .prepare(
+        `INSERT INTO geofence_arrivals (id, merchant_id, order_id, driver_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(arrival.id, arrival.merchantId, arrival.orderId, arrival.driverId, payloadOf(arrival));
+  }
+  async listGeofenceArrivals(
+    merchantId: string,
+    orderId: string,
+  ): Promise<GeofenceArrival[]> {
+    return parseAll<GeofenceArrival>(
+      this.db
+        .prepare(
+          "SELECT payload FROM geofence_arrivals WHERE merchant_id = ? AND order_id = ? ORDER BY seq",
+        )
+        .all(merchantId, orderId),
+    );
+  }
+  async insertDriverLocationPing(ping: DriverLocationPing): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO driver_location_pings (id, merchant_id, driver_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(ping.id, ping.merchantId, ping.driverId, payloadOf(ping));
+  }
+  async listDriverLocationPings(
+    merchantId: string,
+    driverId: string,
+    limit?: number,
+  ): Promise<DriverLocationPing[]> {
+    if (limit === undefined) {
+      return parseAll<DriverLocationPing>(
+        this.db
+          .prepare(
+            "SELECT payload FROM driver_location_pings WHERE merchant_id = ? AND driver_id = ? ORDER BY seq",
+          )
+          .all(merchantId, driverId),
+      );
+    }
+    // Most recent `limit`, returned chronologically.
+    return parseAll<DriverLocationPing>(
+      this.db
+        .prepare(
+          `SELECT payload FROM driver_location_pings
+           WHERE merchant_id = ? AND driver_id = ?
+           ORDER BY seq DESC LIMIT ?`,
+        )
+        .all(merchantId, driverId, limit),
+    ).reverse();
+  }
+  async listDriverLocationPingsByMerchant(
+    merchantId?: string,
+  ): Promise<DriverLocationPing[]> {
+    return merchantId === undefined
+      ? parseAll<DriverLocationPing>(
+          this.db
+            .prepare("SELECT payload FROM driver_location_pings ORDER BY seq")
+            .all(),
+        )
+      : parseAll<DriverLocationPing>(
+          this.db
+            .prepare(
+              "SELECT payload FROM driver_location_pings WHERE merchant_id = ? ORDER BY seq",
+            )
+            .all(merchantId),
+        );
+  }
+  async deleteDriverLocationPing(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM driver_location_pings WHERE id = ?").run(id);
+  }
+  async trimDriverLocationHistory(
+    driverId: string,
+    max: number,
+  ): Promise<number> {
+    const result = this.db
+      .prepare(
+        `DELETE FROM driver_location_pings
+         WHERE driver_id = ? AND seq NOT IN (
+           SELECT seq FROM driver_location_pings
+           WHERE driver_id = ? ORDER BY seq DESC LIMIT ?
+         )`,
+      )
+      .run(driverId, driverId, max) as any;
+    return Number(result.changes ?? 0);
+  }
+  async insertConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void> {
+    if (entry.status !== "duplicate") {
+      const existing = await this.getConsumerInboxEntryByProviderEvent(
+        entry.provider,
+        entry.eventId,
+      );
+      if (existing) {
+        throw new DomainError(
+          "DUPLICATE_INBOX_EVENT",
+          `Consumer inbox already has ${entry.provider}/${entry.eventId}`,
+        );
+      }
+    }
+    this.db
+      .prepare(
+        `INSERT INTO consumer_inbox (id, merchant_id, provider, event_id, status, payload)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(entry.id, entry.merchantId, entry.provider, entry.eventId, entry.status, payloadOf(entry));
+  }
+  async updateConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO consumer_inbox (id, merchant_id, provider, event_id, status, payload)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(entry.id, entry.merchantId, entry.provider, entry.eventId, entry.status, payloadOf(entry));
+  }
+  async getConsumerInboxEntryByProviderEvent(
+    provider: string,
+    eventId: string,
+  ): Promise<ConsumerInboxEntry | null> {
+    return parse<ConsumerInboxEntry>(
+      this.db
+        .prepare(
+          "SELECT payload FROM consumer_inbox WHERE provider = ? AND event_id = ? AND status != 'duplicate' LIMIT 1",
+        )
+        .get(provider, eventId),
+    );
+  }
+  async listConsumerInboxEntriesByMerchant(
+    merchantId: string,
+  ): Promise<ConsumerInboxEntry[]> {
+    return parseAll<ConsumerInboxEntry>(
+      this.db
+        .prepare(
+          "SELECT payload FROM consumer_inbox WHERE merchant_id = ? ORDER BY seq",
         )
         .all(merchantId),
     );

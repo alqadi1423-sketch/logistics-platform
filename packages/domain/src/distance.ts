@@ -252,6 +252,11 @@ export class HttpMatrixDistanceProvider implements DistanceProvider {
         : 10_000;
   }
 
+  /** Wire style only — never the base URL or API key. */
+  get matrixStyle(): HttpMatrixStyle {
+    return this.style;
+  }
+
   /** True only when a baseUrl was configured. */
   get configured(): boolean {
     return this.baseUrl !== null;

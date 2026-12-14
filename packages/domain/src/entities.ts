@@ -127,6 +127,12 @@ export interface Merchant {
   origin?: MerchantOrigin;
   profile?: MerchantProfile;
   notificationPreferences?: MerchantNotificationPreferences;
+  /**
+   * Wave 9 (pattern 13): geofence arrival radius in meters.
+   * Absent = proposal default 150 (NOT owner-approved); 0 = off.
+   * Arrival is recorded once per order and never changes status.
+   */
+  geofenceRadiusMeters?: number;
   /** Wave 6 onboarding wizard progress; absent = not started. */
   onboarding?: MerchantOnboarding;
 }
@@ -151,6 +157,17 @@ export function merchantProfile(merchant: Merchant): MerchantProfile {
     commercialRegistrationNumber:
       merchant.profile?.commercialRegistrationNumber ?? null,
   };
+}
+
+export const DEFAULT_GEOFENCE_RADIUS_METERS = 150;
+export const MAX_GEOFENCE_RADIUS_METERS = 10_000;
+
+export function merchantGeofenceRadiusMeters(merchant: Merchant): number {
+  const value = merchant.geofenceRadiusMeters;
+  return Number.isInteger(value) && (value as number) >= 0 &&
+      (value as number) <= MAX_GEOFENCE_RADIUS_METERS
+    ? (value as number)
+    : DEFAULT_GEOFENCE_RADIUS_METERS;
 }
 
 export function merchantNotificationPreferences(
@@ -370,7 +387,8 @@ export interface Driver {
    * Location-sharing opt-in (Phase D). Defaults to false; the driver
    * turns it on explicitly in the driver view and can turn it off at
    * any time. Location updates are refused while it is off. Only the
-   * last known point is kept — no track history.
+   * last known point is kept; Wave 9 adds a capped, short-retention
+   * ping history recorded only while sharing is on (pattern 13).
    */
   locationSharing?: boolean;
   /**
@@ -796,6 +814,71 @@ export interface DriverLocation {
   at: string;
 }
 
+/**
+ * Wave 9 (pattern 13): one retained location ping. Appended ONLY
+ * while the driver has location sharing on, throttled and capped by
+ * the service, and purged by the retention purge (proposal default
+ * 7 days, same knob as the last point). Turning sharing off deletes
+ * the last point immediately (existing rule); already-recorded
+ * history stays readable by the driver themself and the merchant
+ * manager only until retention purge — see docs/API.md privacy note.
+ */
+export interface DriverLocationPing {
+  id: string;
+  merchantId: string;
+  driverId: string;
+  lat: number;
+  lng: number;
+  at: string;
+}
+
+/**
+ * Wave 9 (pattern 13): driver entered the dropoff geofence of an
+ * active assigned order. Recorded at most once per order (no
+ * re-arm: leaving and returning does not create a second arrival —
+ * documented simplification). Informational only: it never changes
+ * order status. Coordinates are deliberately NOT copied here; the
+ * distance at first entry is enough for the timeline.
+ */
+export interface GeofenceArrival {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  driverId: string;
+  distanceMeters: number;
+  radiusMeters: number;
+  at: string;
+}
+
+export type ConsumerInboxStatus =
+  | "received"
+  | "processed"
+  | "duplicate"
+  | "rejected";
+
+/**
+ * Wave 9 (idempotent consumer inbox): one inbound provider/webhook
+ * event as seen by a consumer. The canonical entry is unique on
+ * (provider, eventId); a redelivery of an already-final entry is
+ * recorded as a separate `duplicate` row (exempt from that
+ * uniqueness) and is never re-applied. Only a SHA-256 hash of the
+ * payload is stored — never the payload, secrets, or PII.
+ * merchantId is null when the event could not be attributed to a
+ * merchant (such rows are visible to no merchant manager).
+ */
+export interface ConsumerInboxEntry {
+  id: string;
+  merchantId: string | null;
+  provider: string;
+  eventId: string;
+  eventType: string;
+  payloadHash: string;
+  status: ConsumerInboxStatus;
+  detail: string | null;
+  receivedAt: string;
+  processedAt: string | null;
+}
+
 export type HandoverAckStatus = "pending" | "acknowledged" | "disputed";
 
 /**
@@ -1116,7 +1199,10 @@ export type AuditAction =
   // Wave 8: offline sync conflicts surfaced, never silently resolved.
   | "sync_conflict_recorded"
   | "sync_conflict_resolved"
-  | "usage_events_backfilled";
+  | "usage_events_backfilled"
+  // Wave 9: geofence arrival + geofence setting change.
+  | "geofence_arrival_recorded"
+  | "merchant_settings_updated";
 
 /**
  * Append-only audit entry for money movements, return confirmations,

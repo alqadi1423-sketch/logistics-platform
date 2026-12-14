@@ -28,6 +28,9 @@ let aftersalesReturnFilter = "all";
 let webhookDeliveryFilter = "all";
 let webhookEndpoints = [];
 let onboardingProgress = null; // manager only; null = not loaded
+let syncConflictOpen = 0; // manager only; nav badge
+let conflictFilter = "open";
+let usageResourceFilter = "all";
 
 const isManager = () => me && me.role === "merchant_manager";
 const inMerchant = () => !!(me && me.merchantId);
@@ -218,6 +221,8 @@ const NAV = [
     show: () => isManager() },
   { id: "settings", label: "إعدادات المتجر", icon: "gear",
     show: () => isManager() },
+  { id: "integrity", label: "سلامة التشغيل", icon: "shield",
+    show: () => isManager() },
   { id: "account", label: "حسابي", icon: "user", show: () => !!me },
 ];
 const VIEW_TITLES = Object.fromEntries(NAV.map((n) => [n.id, n.label]));
@@ -239,7 +244,8 @@ function renderNav() {
   const secondary = items.filter((n) => !n.main);
   const badgeOf = (n) => n.id === "orders" ? attentionCount()
     : n.id === "inbox" ? inboxUnread
-    : n.id === "aftersales" ? customerRequestPending : 0;
+    : n.id === "aftersales" ? customerRequestPending
+    : n.id === "integrity" ? syncConflictOpen : 0;
   const itemHtml = (n) =>
     '<button class="nav-item' + (currentView === n.id ? " active" : "") +
     '" data-nav="' + n.id + '"' +
@@ -305,6 +311,7 @@ $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
   me = null; orders = []; drivers = []; pendingReturns = []; handovers = [];
   inboxUnread = 0; customerRequestPending = 0; onboardingProgress = null;
+  syncConflictOpen = 0;
   selectedOrders.clear();
   boot();
 };
@@ -356,6 +363,10 @@ async function loadCore() {
       onboardingProgress =
         (await api("GET", mp("/onboarding"))).onboarding;
     } catch { onboardingProgress = null; }
+    try {
+      syncConflictOpen = (await api("GET",
+        mp("/sync-conflicts?status=open"))).conflicts.length;
+    } catch { /* badge only; the integrity view surfaces the error */ }
   }
 }
 async function reload(rerender = true) {
@@ -4689,6 +4700,448 @@ function closeReviewHtml() {
     "داخلها، استخدم «الفترات المالية» في النقد والتسويات.</p>";
 }
 
+/* ================= integrity (Wave 9) =================
+   Manager-only (every endpoint here is manager/platform-admin on
+   the server, so staff never see this view): offline sync
+   conflicts, recomputable usage events, money-ledger derived
+   balance verification, distance-provider status. */
+const CONFLICT_ACTION_AR = { advance_status: "تقديم حالة الطلب",
+  deliver_order: "تسليم الطلب", offline_action: "إجراء دون اتصال" };
+const CONFLICT_RESOLUTION_AR = { accept_server: "اعتماد حالة الخادم",
+  retry_action: "إعادة الإجراء على الحالة الحالية",
+  dismiss: "رفض التعارض (ليس تعارضًا حقيقيًا)" };
+const USAGE_RESOURCE_AR = { orders: "طلبات", drivers: "مناديب",
+  staffSeats: "مقاعد موظفين" };
+const USAGE_TYPE_AR = { order_created: "إنشاء طلب",
+  driver_activated: "تفعيل مندوب", driver_deactivated: "تعطيل مندوب",
+  staff_seat_created: "إنشاء مقعد موظف",
+  staff_seat_reactivated: "إعادة تفعيل مقعد",
+  staff_seat_deactivated: "تعطيل مقعد" };
+const MOVEMENT_TYPE_AR = { cod_collection: "تحصيل عند الاستلام",
+  cod_handover: "تسليم نقد للمتجر", cash_adjustment: "تسوية نقدية",
+  debt_collection: "تحصيل دين", debt_write_off: "شطب دين",
+  driver_earning: "أجر مندوب" };
+
+function renderIntegrity() {
+  const root = $("viewRoot");
+  root.innerHTML =
+    '<div class="page-head"><div><h2>سلامة التشغيل</h2>' +
+    "<p>تعارضات المزامنة دون اتصال، أحداث الاستخدام القابلة " +
+    "لإعادة الحساب، التحقق من دفتر النقد، وحالة مزود المسافات.</p>" +
+    "</div></div>" +
+    '<section class="card card-pad w9-section" id="syncConflictsSection">' +
+    '<div class="toolbar u4"><h3>تعارضات المزامنة دون اتصال</h3>' +
+    "<span class='spacer'></span>" +
+    '<div class="filter-tabs" role="group" aria-label="تصفية التعارضات">' +
+    [["open", "مفتوحة"], ["resolved", "محلولة"]].map(([id, label]) =>
+      '<button type="button" data-conflict-filter="' + id + '"' +
+      (conflictFilter === id ? ' class="active"' : "") + ">" +
+      esc(label) + "</button>").join("") + "</div>" +
+    '<button class="btn secondary sm" id="conflictsRefresh">' +
+    icon("refresh") + "تحديث</button></div>" +
+    '<p class="muted u41">إجراء مندوب دون اتصال رفضه الخادم لأن ' +
+    "حالة الطلب تغيّرت قبله. لا يُطبَّق شيء تلقائيًا — القرار لك، " +
+    "ويُسجَّل في سجل التدقيق.</p>" +
+    '<div id="syncConflictsBody">' + skeletonRows(3) + "</div></section>" +
+    '<section class="card card-pad w9-section" id="usageSection">' +
+    '<div class="toolbar u4"><h3>أحداث الاستخدام</h3>' +
+    "<span class='spacer'></span>" +
+    '<button class="btn secondary sm" id="usageBackfillBtn">' +
+    icon("refresh") + "استكمال الأحداث التاريخية</button></div>" +
+    '<p class="muted u41">استهلاك باقتك كأحداث مؤرخة قابلة لإعادة ' +
+    "الحساب لأي فترة، بدل عدّ الكيانات الموجودة الآن فقط.</p>" +
+    '<div class="w9-filters">' +
+    '<div class="field"><label for="usageResource">المورد</label>' +
+    '<select id="usageResource">' +
+    [["all", "الكل"], ["orders", "طلبات"], ["drivers", "مناديب"],
+     ["staffSeats", "مقاعد موظفين"]].map(([id, label]) =>
+      '<option value="' + id + '"' +
+      (usageResourceFilter === id ? " selected" : "") + ">" +
+      esc(label) + "</option>").join("") + "</select></div>" +
+    '<div class="field"><label for="usageFrom">من تاريخ</label>' +
+    '<input id="usageFrom" type="date"></div>' +
+    '<div class="field"><label for="usageTo">إلى تاريخ (غير شامل)</label>' +
+    '<input id="usageTo" type="date"></div>' +
+    '<button class="btn secondary" id="usageApplyBtn">تطبيق</button>' +
+    "</div>" +
+    '<div id="usageSummaryBody">' + skeletonRows(2) + "</div>" +
+    '<div id="usageEventsBody" class="u6">' + skeletonRows(3) +
+    "</div></section>" +
+    '<section class="card card-pad w9-section" id="moneyLedgerSection">' +
+    '<div class="toolbar u4"><h3>التحقق من دفتر النقد</h3>' +
+    "<span class='spacer'></span>" +
+    '<button class="btn secondary sm" id="moneyLedgerVerifyBtn">' +
+    icon("shield") + "تشغيل التحقق</button></div>" +
+    '<p class="muted u41">يعيد حساب النقد المستحق على كل مندوب من ' +
+    "حركات النقد نفسها (كل حركة مرة واحدة) ويقارنه بالمبلغ " +
+    "المُبلَّغ في الملخصات، ويكشف أي حركة مكررة.</p>" +
+    '<div id="moneyLedgerBody">' +
+    emptyState({ icon: "cash", title: "لم يُشغَّل التحقق بعد",
+      body: "اضغط «تشغيل التحقق» لإعادة حساب أرصدة المناديب " +
+        "من حركات النقد ومقارنتها بالمُبلَّغ." }) +
+    "</div></section>" +
+    '<section class="card card-pad w9-section" id="distanceProviderSection">' +
+    '<div class="toolbar u4"><h3>مزوّد حساب المسافات</h3></div>' +
+    '<div id="distanceProviderBody">' + skeletonRows(2) +
+    "</div></section>";
+  root.querySelectorAll("[data-conflict-filter]").forEach((b) => {
+    b.onclick = () => {
+      conflictFilter = b.getAttribute("data-conflict-filter");
+      renderIntegrity();
+    };
+  });
+  $("conflictsRefresh").onclick = () => loadSyncConflicts();
+  $("usageApplyBtn").onclick = () => {
+    usageResourceFilter = $("usageResource").value;
+    loadUsage();
+  };
+  $("usageBackfillBtn").onclick = openUsageBackfill;
+  $("moneyLedgerVerifyBtn").onclick = (e) =>
+    busy(e.currentTarget, loadMoneyLedgerVerify);
+  loadSyncConflicts();
+  loadUsage();
+  loadDistanceProvider();
+}
+
+async function loadSyncConflicts() {
+  const el = $("syncConflictsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { conflicts } = await api("GET",
+      mp("/sync-conflicts?status=" + conflictFilter));
+    if (conflictFilter === "open") {
+      syncConflictOpen = conflicts.length;
+      renderNav();
+    }
+    const statusAr = (s) => s ? (STATUS_AR[s] || s) : "—";
+    el.innerHTML = conflicts.length
+      ? '<div class="w9-list">' + conflicts.map((c, i) =>
+        '<article class="w9-item"><div class="toolbar">' +
+        "<b>" + esc(CONFLICT_ACTION_AR[c.action] || c.action) + "</b>" +
+        '<span class="chip plain ' +
+        (c.status === "open" ? "problem" : "done") + '">' +
+        (c.status === "open" ? "مفتوح" : "محلول") + "</span>" +
+        "<span class='spacer'></span>" +
+        (c.status === "open"
+          ? '<button class="btn sm" data-conflict-resolve="' + i +
+            '">حلّ التعارض</button>' : "") +
+        "</div>" +
+        '<div class="w9-meta">' +
+        "<span>" + esc(c.orderId
+          ? orderLabel(c.orderId, null) : "دون طلب مرتبط") + "</span>" +
+        "<span>المندوب: " +
+        esc(c.driverId ? driverName(c.driverId) : "—") + "</span>" +
+        "<span>رُفض في " + esc(when(c.createdAt)) + "</span>" +
+        (c.clientActionAt
+          ? "<span>أُجري دون اتصال في " +
+            esc(when(c.clientActionAt)) + "</span>" : "") +
+        "</div>" +
+        '<dl class="kv w9-kv">' +
+        "<dt>حالة الخادم عند الرفض</dt><dd>" +
+        esc(statusAr(c.serverStatus)) + "</dd>" +
+        "<dt>الحالة التي ظنّها الجهاز</dt><dd>" +
+        esc(statusAr(c.expectedStatus)) + "</dd>" +
+        "<dt>الحالة التي حاولها المندوب</dt><dd>" +
+        esc(statusAr(c.attemptedStatus)) + "</dd>" +
+        "</dl>" +
+        '<p class="w9-detail">' + esc(c.detail) + "</p>" +
+        (c.status === "resolved"
+          ? '<p class="muted">القرار: <b>' +
+            esc(CONFLICT_RESOLUTION_AR[c.resolution] ||
+              c.resolution || "—") + "</b>" +
+            (c.resolvedAt ? " · " + esc(when(c.resolvedAt)) : "") +
+            (c.resolutionNote
+              ? "<br>ملاحظة: " + esc(c.resolutionNote) : "") + "</p>"
+          : "") +
+        "</article>").join("") + "</div>"
+      : emptyState({ icon: "check",
+          title: conflictFilter === "open"
+            ? "لا تعارضات مفتوحة" : "لا تعارضات محلولة هنا",
+          body: conflictFilter === "open"
+            ? "كل إجراءات المناديب دون اتصال قُبلت أو حُلّت. " +
+              "أي إجراء يُرفض لتعارضه مع حالة أحدث يظهر هنا لقرارك."
+            : "التعارضات التي تحلّها تظهر هنا بقرارها وملاحظتها." });
+    el.querySelectorAll("[data-conflict-resolve]").forEach((b) => {
+      b.onclick = () => openResolveSyncConflict(
+        conflicts[Number(b.getAttribute("data-conflict-resolve"))]);
+    });
+  } catch (err) { sectionError(el, err, loadSyncConflicts); }
+}
+
+function openResolveSyncConflict(c) {
+  const choices = [
+    ["accept_server", "اعتماد حالة الخادم",
+      "تبقى حالة الخادم كما هي ويُترك إجراء المندوب. إن كان قد " +
+      "حصّل نقدًا أو سلّم فعليًا فاذكر في الملاحظة كيف ستعالجه."],
+    ["retry_action", "إعادة الإجراء على الحالة الحالية",
+      "توجيه للمندوب ليعيد الإجراء على حالة الخادم الحالية؛ " +
+      "لا يُعاد تشغيل أي شيء تلقائيًا هنا."],
+    ["dismiss", "رفض التعارض",
+      "ليس تعارضًا حقيقيًا. الملاحظة إلزامية هنا."],
+  ];
+  const wrap = openModal(
+    "<h2>حلّ تعارض المزامنة</h2>" +
+    '<p class="muted u45">' +
+    esc(c.orderId ? orderLabel(c.orderId, null) : "دون طلب مرتبط") +
+    " · " + esc(CONFLICT_ACTION_AR[c.action] || c.action) + "</p>" +
+    '<p class="w9-detail">' + esc(c.detail) + "</p>" +
+    '<form id="conflictResolveForm" novalidate>' +
+    choices.map(([id, label, hint], i) =>
+      '<label class="check-row"><input type="radio" ' +
+      'name="conflictResolution" value="' + id + '"' +
+      (i === 0 ? " checked" : "") + "><span><b>" + esc(label) +
+      "</b><br>" + esc(hint) + "</span></label>").join("") +
+    '<div class="field"><label for="conflictNote">ملاحظة</label>' +
+    '<textarea id="conflictNote" maxlength="500" rows="3" ' +
+    'placeholder="مثال: حصّل المندوب النقد فعليًا وسلّمه للمتجر"></textarea>' +
+    '<div class="hint">إلزامية عند رفض التعارض.</div></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="conflictResolveSubmit">' +
+    "حفظ القرار</button>" +
+    '<button class="btn secondary lg" type="button" ' +
+    'id="conflictResolveCancel">إلغاء</button></div></form>');
+  wrap.querySelector("#conflictResolveCancel").onclick = closeModal;
+  wrap.querySelector("#conflictResolveForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const resolution = wrap.querySelector(
+      'input[name="conflictResolution"]:checked').value;
+    const note = $("conflictNote").value.trim() || null;
+    if (resolution === "dismiss" && !note) {
+      return fieldError("conflictNote",
+        "رفض التعارض يتطلب ملاحظة تشرح السبب.");
+    }
+    await busy($("conflictResolveSubmit"), async () => {
+      try {
+        await api("POST", mp("/sync-conflicts/" +
+          encodeURIComponent(c.id) + "/resolve"),
+          { resolution, note });
+        closeModal();
+        toast("حُلّ التعارض: " +
+          (CONFLICT_RESOLUTION_AR[resolution] || resolution) + ".");
+        loadSyncConflicts();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
+async function loadUsage() {
+  const summaryEl = $("usageSummaryBody");
+  const eventsEl = $("usageEventsBody");
+  if (!summaryEl || !eventsEl) return;
+  summaryEl.innerHTML = skeletonRows(2);
+  eventsEl.innerHTML = skeletonRows(3);
+  const from = $("usageFrom") && $("usageFrom").value;
+  const to = $("usageTo") && $("usageTo").value;
+  const params = new URLSearchParams();
+  if (usageResourceFilter !== "all") {
+    params.set("resource", usageResourceFilter);
+  }
+  if (from) params.set("from", from + "T00:00:00.000Z");
+  if (to) params.set("to", to + "T00:00:00.000Z");
+  const recomputeParams = new URLSearchParams();
+  if (from && to) {
+    recomputeParams.set("periodStart", from + "T00:00:00.000Z");
+    recomputeParams.set("periodEnd", to + "T00:00:00.000Z");
+  }
+  try {
+    const [eventsRes, recomputeRes, subRes] = await Promise.all([
+      api("GET", mp("/usage-events" +
+        (params.toString() ? "?" + params.toString() : ""))),
+      api("GET", mp("/usage/recompute" +
+        (recomputeParams.toString()
+          ? "?" + recomputeParams.toString() : ""))),
+      // Plan limits are context only; usage stands without them.
+      api("GET", mp("/subscription")).catch(() => null),
+    ]);
+    const usage = recomputeRes.usage;
+    const plan = subRes && subRes.subscription
+      ? subRes.subscription.plan : null;
+    const usageRow = (label, used, limit) => {
+      const pct = limit
+        ? Math.min(100, Math.round(used / limit * 100)) : 0;
+      return '<div class="u53"><div class="u54"><span>' +
+        esc(label) + "</span><b class='num'>" + num(used) + " / " +
+        (limit == null ? "غير محدود" : num(limit)) + "</b></div>" +
+        (limit != null
+          ? '<div class="usage-bar"><i class="' +
+            (pct >= 100 ? "full" : "") + " w" +
+            (Math.round(pct / 5) * 5) + '"></i></div>' : "") +
+        "</div>";
+    };
+    summaryEl.innerHTML =
+      '<p class="muted">الفترة: ' + esc(dateOnly(usage.periodStart)) +
+      " ← " + esc(dateOnly(usage.periodEnd)) + " · المصدر: " +
+      (usage.source === "usage_events"
+        ? "أحداث الاستخدام (" + num(usage.eventCount) + " حدث)"
+        : "عدّ الكيانات (لا أحداث بعد)") + "</p>" +
+      usageRow("طلبات الفترة", usage.ordersThisPeriod,
+        plan && plan.limits.maxOrdersPerMonth) +
+      usageRow("مناديب نشطون", usage.activeDrivers,
+        plan && plan.limits.maxDrivers) +
+      usageRow("مقاعد موظفين", usage.staffSeats,
+        plan && plan.limits.maxStaffSeats) +
+      (plan ? "" : '<p class="muted">لا باقة مرتبطة؛ تُعرض الأرقام ' +
+        "دون حدود للمقارنة.</p>");
+    const events = eventsRes.events;
+    const shown = events.slice(-100).reverse();
+    eventsEl.innerHTML = events.length
+      ? '<p class="muted">' + num(events.length) + " حدث" +
+        (events.length > shown.length
+          ? " — يُعرض أحدث " + num(shown.length) : "") + "</p>" +
+        '<div class="table-wrap"><table><thead><tr><th>الحدث</th>' +
+        "<th>المورد</th><th>الكمية</th><th>المصدر</th><th>الوقت</th>" +
+        "</tr></thead><tbody>" +
+        shown.map((ev) =>
+          "<tr><td>" + esc(USAGE_TYPE_AR[ev.type] || ev.type) +
+          '<div class="cell-sub ltr">' + esc(ev.entityId) +
+          "</div></td><td>" +
+          esc(USAGE_RESOURCE_AR[ev.resource] || ev.resource) +
+          "</td><td>" + num(ev.quantity) + "</td><td>" +
+          (ev.origin === "backfill" ? "مستكمَل تاريخيًا" : "مباشر") +
+          "</td><td>" + esc(when(ev.at)) + "</td></tr>").join("") +
+        "</tbody></table></div>"
+      : emptyState({ icon: "chart", title: "لا أحداث استخدام هنا",
+          body: "جرّب فترة أو موردًا آخر، أو استكمل الأحداث " +
+            "التاريخية من الزر أعلاه." });
+  } catch (err) {
+    summaryEl.innerHTML = "";
+    sectionError(eventsEl, err, loadUsage);
+  }
+}
+
+async function openUsageBackfill() {
+  if (!await confirmDialog({
+    title: "استكمال أحداث الاستخدام التاريخية؟",
+    body: "يُنشئ أحداث استخدام للطلبات والمناديب والمقاعد التي " +
+      "سبقت سجل الأحداث، حتى يصبح الاستخدام قابلًا لإعادة " +
+      "الحساب. العملية آمنة عند التكرار: التشغيل الثاني لا " +
+      "يضيف شيئًا.",
+    confirmText: "بدء الاستكمال",
+  })) return;
+  await busy($("usageBackfillBtn"), async () => {
+    try {
+      const result = await api("POST",
+        mp("/usage-events/backfill"), {});
+      toast("اكتمل الاستكمال: أُضيف " + num(result.inserted) +
+        " حدث، والإجمالي الآن " + num(result.totalEvents) + ".");
+      loadUsage();
+    } catch (err) { toast(err.message, false); }
+  });
+}
+
+async function loadMoneyLedgerVerify() {
+  const el = $("moneyLedgerBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { verification: v } = await api("GET",
+      mp("/money-ledger/verify"));
+    const auditBad = (v.auditChecks || []).filter((c) => !c.ok);
+    el.innerHTML =
+      (v.healthy && !auditBad.length
+        ? '<div class="banner info">' + icon("check") +
+          "<div><b>الدفتر متوازن.</b> الأرصدة المُعاد حسابها من " +
+          "حركات النقد تطابق المُبلَّغ، ولا حركات مكررة.</div></div>"
+        : '<div class="banner err">' + icon("alert") +
+          "<div><b>يوجد اختلاف يستحق المراجعة.</b> راجع الفروق " +
+          "والحركات المكررة أدناه قبل تسوية نقد اليوم.</div></div>") +
+      '<p class="muted w9-checked">فُحص في ' + esc(when(v.checkedAt)) +
+      (v.legacyDerivedSourceKeys
+        ? " · حركات قديمة بمفاتيح مشتقة: " +
+          num(v.legacyDerivedSourceKeys) : "") + "</p>" +
+      (v.drivers && v.drivers.length
+        ? '<div class="table-wrap"><table><thead><tr><th>المندوب</th>' +
+          "<th>المُعاد حسابه</th><th>المُبلَّغ</th><th>الفرق</th>" +
+          "</tr></thead><tbody>" +
+          v.drivers.map((d) =>
+            "<tr><td>" + esc(driverName(d.driverId)) + "</td>" +
+            '<td class="money">' +
+            money(d.derivedOutstandingMinor) + "</td>" +
+            '<td class="money">' +
+            money(d.reportedOutstandingMinor) + "</td>" +
+            '<td class="money">' +
+            (d.differenceMinor === 0
+              ? '<span class="chip plain done">متطابق</span>'
+              : '<span class="chip plain problem">' +
+                money(d.differenceMinor) + "</span>") +
+            "</td></tr>").join("") +
+          "</tbody></table></div>"
+        : emptyState({ icon: "cash", title: "لا أرصدة مناديب بعد",
+            body: "حين يبدأ تحصيل النقد عند الاستلام تظهر هنا " +
+              "أرصدة كل مندوب المُعاد حسابها." })) +
+      (v.duplicateSourceKeys && v.duplicateSourceKeys.length
+        ? '<h4 class="w9-subhead">حركات مكررة بمفتاح المصدر نفسه</h4>' +
+          '<div class="w9-list">' +
+          v.duplicateSourceKeys.map((dup) =>
+            '<article class="w9-item"><b class="ltr">' +
+            esc(dup.sourceKey) + "</b>" +
+            '<div class="w9-meta"><span>تكررت ' + num(dup.count) +
+            " مرة</span><span>" +
+            esc(dup.movements.map((m) =>
+              MOVEMENT_TYPE_AR[m.type] || m.type).join("، ")) +
+            "</span></div></article>").join("") + "</div>"
+        : "") +
+      (auditBad.length
+        ? '<h4 class="w9-subhead">اختلاف مجاميع الحركات عن سجل التدقيق</h4>' +
+          '<div class="table-wrap"><table><thead><tr><th>النوع</th>' +
+          "<th>مجموع الحركات</th><th>مجموع سجل التدقيق</th>" +
+          "<th>الفرق</th></tr></thead><tbody>" +
+          auditBad.map((c) =>
+            "<tr><td>" + esc(MOVEMENT_TYPE_AR[c.type] || c.type) +
+            '</td><td class="money">' + money(c.movementsMinor) +
+            '</td><td class="money">' + money(c.auditMinor) +
+            '</td><td class="money">' + money(c.differenceMinor) +
+            "</td></tr>").join("") +
+          "</tbody></table></div>"
+        : "") +
+      (v.movementCounts && Object.keys(v.movementCounts).length
+        ? '<p class="muted w9-checked">الحركات المفحوصة: ' +
+          esc(Object.entries(v.movementCounts).map(([type, n]) =>
+            (MOVEMENT_TYPE_AR[type] || type) + " " + n).join(" · ")) +
+          "</p>"
+        : "");
+  } catch (err) { sectionError(el, err, loadMoneyLedgerVerify); }
+}
+
+async function loadDistanceProvider() {
+  const el = $("distanceProviderBody");
+  const section = $("distanceProviderSection");
+  if (!el || !section) return;
+  el.innerHTML = skeletonRows(2);
+  try {
+    const status = await api("GET", mp("/distance-provider"));
+    section.classList.remove("hidden");
+    /* Read-only status: provider/configured/style only — never a
+       URL or key, and no other field is rendered. */
+    el.innerHTML = status.provider === "http-matrix"
+      ? '<p><span class="chip plain ' +
+        (status.configured ? "done" : "problem") + '">' +
+        (status.configured
+          ? "مصفوفة مسافات خارجية مهيأة"
+          : "مصفوفة مسافات خارجية غير مهيأة") + "</span></p>" +
+        '<p class="muted">تُحسب مسافات الطرق ومددها عبر مزوّد ' +
+        "خارجي لاقتراح ترتيب المسار" +
+        (status.style
+          ? " (نمط الحساب: " + esc(status.style) + ")" : "") +
+        ". الإعداد يتم من إدارة المنصة، ولا تُعرض هنا أي روابط " +
+        "أو مفاتيح.</p>"
+      : '<p><span class="chip plain neutral">' +
+        "تقدير خط مستقيم (Haversine)</span></p>" +
+        '<p class="muted">المسافات الحالية تقدير بخط مستقيم بين ' +
+        "النقاط، يُستخدم لاقتراح ترتيب المسار فقط — ليس مسافة " +
+        "طريق فعلية ولا مدة قيادة. عند تهيئة مزوّد مصفوفة مسافات " +
+        "من إدارة المنصة يظهر هنا.</p>";
+  } catch (err) {
+    if (err.status === 404) {
+      /* Endpoint not deployed yet: hide the whole card. */
+      section.classList.add("hidden");
+      return;
+    }
+    sectionError(el, err, loadDistanceProvider);
+  }
+}
+
 /* ================= boot ================= */
 function renderView() {
   const views = {
@@ -4697,6 +5150,7 @@ function renderView() {
     drivers: renderDrivers, cash: renderCash,
     reports: renderReports, billing: renderBilling,
     integrations: renderIntegrations, settings: renderSettings,
+    integrity: renderIntegrity,
     account: renderAccount, platform: renderPlatform,
     onboarding: renderOnboarding, "day-close": renderDayClose,
   };

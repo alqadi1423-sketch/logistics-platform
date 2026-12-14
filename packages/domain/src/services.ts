@@ -78,6 +78,9 @@ import type {
   SyncConflictAction,
   SyncConflictResolution,
   UsageEvent,
+  ConsumerInboxEntry,
+  DriverLocationPing,
+  GeofenceArrival,
   UsageEventType,
   UsageResource,
 } from "./entities.ts";
@@ -89,6 +92,8 @@ import {
   isOrderReasonCode,
   isStoredProofPhotoRef,
   isValidIanaTimezone,
+  merchantGeofenceRadiusMeters,
+  MAX_GEOFENCE_RADIUS_METERS,
   merchantNotificationPreferences,
   merchantOnboarding,
   merchantProfile,
@@ -108,6 +113,7 @@ import {
 } from "./entities.ts";
 import {
   HaversineDistanceProvider,
+  HttpMatrixDistanceProvider,
   type DistanceProvider,
 } from "./distance.ts";
 import {
@@ -118,8 +124,8 @@ import {
   ValidationError,
 } from "./errors.ts";
 import { CsvParseError, parseCsv } from "./csv.ts";
-import { isValidGeoPoint, type GeoPoint } from "./geo.ts";
-import { assertTransition, type OrderStatus } from "./order.ts";
+import { haversineMeters, isValidGeoPoint, type GeoPoint } from "./geo.ts";
+import { assertTransition, canTransition, type OrderStatus } from "./order.ts";
 import type { Repository } from "./repository.ts";
 import {
   paginateByCursor,
@@ -979,6 +985,8 @@ export interface RetentionPurgeResult {
   notificationsDeleted: number;
   notificationSecretsScrubbed: number;
   driverLocationsDeleted: number;
+  /** Wave 9: retained location-history pings purged (same cutoff). */
+  driverLocationHistoryDeleted: number;
   webhookDeliveriesDeleted: number;
   /**
    * Expired reset/verification tokens purged via the injected auth
@@ -1001,6 +1009,58 @@ export const RETENTION_DEFAULTS = {
   driverLocationDays: 7,
   webhookDeliveryDays: 90,
 } as const;
+
+/**
+ * Wave 9 location-history caps (pattern 13, proposal values, owner
+ * policy pending): at most one retained ping per driver per 15s
+ * (the last-point update itself is never throttled, and geofence
+ * evaluation runs on every ping), at most 10080 retained pings per
+ * driver (7 days at one per minute; oldest trimmed first), and
+ * history reads return at most 500 points.
+ */
+export const LOCATION_HISTORY_MIN_INTERVAL_MS = 15_000;
+export const LOCATION_HISTORY_MAX_PINGS_PER_DRIVER = 10_080;
+export const LOCATION_HISTORY_MAX_READ_LIMIT = 500;
+
+/** One discrepancy found by verifyOrderTimeline (pattern 3). */
+export interface TimelineDiscrepancy {
+  code:
+    | "missing_events"
+    | "invalid_creation_event"
+    | "chain_break"
+    | "illegal_transition"
+    | "missing_actor"
+    | "invalid_timestamp"
+    | "timestamp_regression"
+    | "missing_reason"
+    | "invalid_reason"
+    | "unexpected_reason"
+    | "status_mismatch";
+  eventId: string | null;
+  message: string;
+}
+
+export interface TimelineVerification {
+  merchantId: string;
+  orderId: string;
+  storedStatus: OrderStatus;
+  /** Status rebuilt purely from order_events; null if no events. */
+  rebuiltStatus: OrderStatus | null;
+  eventCount: number;
+  consistent: boolean;
+  discrepancies: TimelineDiscrepancy[];
+  checkedAt: string;
+}
+
+/** Safe distance-provider view: never a URL, credential, or key. */
+export interface DistanceProviderStatus {
+  provider: "haversine" | "http-matrix";
+  configured: boolean;
+  style: string | null;
+}
+
+/** Manager-safe consumer-inbox view: no payload, secrets, or PII. */
+export type ConsumerInboxView = ConsumerInboxEntry;
 
 /** Statuses counting against a driver's maxActiveOrders (G-28). */
 export const ACTIVE_ORDER_STATUSES: readonly OrderStatus[] = [
@@ -1384,7 +1444,6 @@ export class LogisticsService {
       "cancelCheckoutSession",
       "requestRefund",
       "cancelRefund",
-      "applyPaymentEvent",
       "upsertFeatureFlag",
       "closeFinancialPeriod",
       "reopenFinancialPeriod",
@@ -1456,6 +1515,11 @@ export class LogisticsService {
       // itself is one transaction (see generateRecurringOrders).
       "generateRecurringOrders",
       "createOrderFromAddress",
+      // Wave 9: applyPaymentEvent manages its own transactions so
+      // the consumer-inbox `received` row commits before processing
+      // (a crash leaves a resumable received entry, not a lost one),
+      // while application + inbox finalization commit together.
+      "applyPaymentEvent",
     ] as const;
     for (const name of transactional) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -5020,12 +5084,19 @@ export class LogisticsService {
     };
   }
 
-  /** Records the driver's own last known location. */
+  /**
+   * Records the driver's own last known location (Wave 9,
+   * pattern 13). While sharing is on this also appends a throttled,
+   * capped history ping and evaluates the dropoff geofence of the
+   * driver's active assigned orders: entering the merchant radius
+   * (proposal default 150m, 0 = off) records ONE arrival per order
+   * (no re-arm) and audits it; order status never changes.
+   */
   async recordDriverLocation(
     actorId: string,
     merchantId: string,
     input: { lat: number; lng: number },
-  ): Promise<DriverLocation> {
+  ): Promise<DriverLocation & { geofenceArrivals: GeofenceArrival[] }> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     if (actor.role !== "driver") {
       throw new ForbiddenError("Only a driver can record their location");
@@ -5058,15 +5129,308 @@ export class LogisticsService {
     ) {
       throw new ValidationError("lat must be -90..90 and lng -180..180");
     }
+    const at = this.now();
     const location: DriverLocation = {
       driverId: driver.id,
       merchantId,
       lat: input.lat,
       lng: input.lng,
-      at: this.now(),
+      at,
     };
     await this.repo.upsertDriverLocation(location);
-    return location;
+    // Retained history: throttled append + hard per-driver cap.
+    const lastPing = (
+      await this.repo.listDriverLocationPings(merchantId, driver.id, 1)
+    )[0];
+    if (
+      !lastPing ||
+      Date.parse(at) - Date.parse(lastPing.at) >=
+        LOCATION_HISTORY_MIN_INTERVAL_MS
+    ) {
+      await this.repo.insertDriverLocationPing({
+        id: this.idGen(),
+        merchantId,
+        driverId: driver.id,
+        lat: input.lat,
+        lng: input.lng,
+        at,
+      });
+      await this.repo.trimDriverLocationHistory(
+        driver.id,
+        LOCATION_HISTORY_MAX_PINGS_PER_DRIVER,
+      );
+    }
+    // Geofence arrival: once per order, informational only.
+    const geofenceArrivals: GeofenceArrival[] = [];
+    const merchant = await this.repo.getMerchant(merchantId);
+    const radius = merchant ? merchantGeofenceRadiusMeters(merchant) : 0;
+    if (radius > 0) {
+      const active = (await this.repo.listOrdersByMerchant(merchantId)).filter(
+        (order) =>
+          order.driverId === driver.id &&
+          ACTIVE_ORDER_STATUSES.includes(order.status) &&
+          order.dropoffLocation &&
+          isValidGeoPoint(order.dropoffLocation),
+      );
+      for (const order of active) {
+        const distanceMeters = haversineMeters(
+          location,
+          order.dropoffLocation as GeoPoint,
+        );
+        if (distanceMeters > radius) continue;
+        const existing = await this.repo.listGeofenceArrivals(
+          merchantId,
+          order.id,
+        );
+        if (existing.length > 0) continue;
+        const arrival: GeofenceArrival = {
+          id: this.idGen(),
+          merchantId,
+          orderId: order.id,
+          driverId: driver.id,
+          distanceMeters,
+          radiusMeters: radius,
+          at,
+        };
+        await this.repo.insertGeofenceArrival(arrival);
+        await this.recordAudit({
+          merchantId,
+          actorId: actor.id,
+          action: "geofence_arrival_recorded",
+          orderId: order.id,
+          driverId: driver.id,
+          amountMinor: null,
+          note: `distanceMeters=${distanceMeters} radiusMeters=${radius}`,
+          at,
+        });
+        geofenceArrivals.push(arrival);
+      }
+    }
+    return { ...location, geofenceArrivals };
+  }
+
+  /**
+   * Retained location history of one driver (Wave 9). Least
+   * privilege: the driver themself or the merchant manager only —
+   * staff cannot read location history. History recorded while
+   * sharing was on stays readable by those two until the retention
+   * purge (proposal default 7 days); stopping sharing deletes the
+   * last point immediately and stops new pings.
+   */
+  async getDriverLocationHistory(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+    options: { limit?: number } = {},
+  ): Promise<DriverLocationPing[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const driver = await this.repo.getDriver(driverId);
+    if (!driver) {
+      throw new NotFoundError(`Driver ${driverId} not found`);
+    }
+    if (driver.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Driver belongs to a different merchant",
+      );
+    }
+    const isSelf = actor.role === "driver" && actor.id === driver.userId;
+    if (!isSelf && actor.role !== "merchant_manager") {
+      throw new ForbiddenError(
+        "Only the driver themself or the merchant manager can read location history",
+      );
+    }
+    const limit = options.limit ?? 200;
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > LOCATION_HISTORY_MAX_READ_LIMIT
+    ) {
+      throw new ValidationError(
+        `limit must be an integer between 1 and ${LOCATION_HISTORY_MAX_READ_LIMIT}`,
+      );
+    }
+    return this.repo.listDriverLocationPings(merchantId, driverId, limit);
+  }
+
+  /** Geofence arrivals of one order (same visibility as the order). */
+  async listGeofenceArrivals(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<GeofenceArrival[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    await this.requireOrderVisibility(actor, order);
+    return this.repo.listGeofenceArrivals(merchantId, orderId);
+  }
+
+  /**
+   * Event-sourced timeline verification (Wave 9, pattern 3):
+   * rebuilds the order status purely from order_events and checks
+   * chain continuity, transition legality, actor presence,
+   * timestamp order, and canonical reason codes on outcome
+   * transitions. Manager only; never mutates anything.
+   */
+  async verifyOrderTimeline(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<TimelineVerification> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    const events = await this.repo.listOrderEvents(merchantId, orderId);
+    const discrepancies: TimelineDiscrepancy[] = [];
+    const add = (
+      code: TimelineDiscrepancy["code"],
+      eventId: string | null,
+      message: string,
+    ) => discrepancies.push({ code, eventId, message });
+    if (events.length === 0) {
+      add("missing_events", null, "Order has no status events");
+    }
+    let previous: OrderStatusEvent | null = null;
+    for (const [index, event] of events.entries()) {
+      if (!event.actorId || typeof event.actorId !== "string") {
+        add("missing_actor", event.id, "Event has no actorId");
+      }
+      const atMs = Date.parse(event.at);
+      if (!Number.isFinite(atMs)) {
+        add("invalid_timestamp", event.id, `Event at is not a timestamp: ${event.at}`);
+      } else if (previous && Number.isFinite(Date.parse(previous.at)) && atMs < Date.parse(previous.at)) {
+        add("timestamp_regression", event.id, "Event timestamp is earlier than the previous event");
+      }
+      if (index === 0) {
+        if (event.fromStatus !== null || event.toStatus !== "new") {
+          add(
+            "invalid_creation_event",
+            event.id,
+            `First event must be null -> new, got ${event.fromStatus} -> ${event.toStatus}`,
+          );
+        }
+      } else if (previous) {
+        if (event.fromStatus !== previous.toStatus) {
+          add(
+            "chain_break",
+            event.id,
+            `Event fromStatus ${event.fromStatus} does not continue previous toStatus ${previous.toStatus}`,
+          );
+        } else if (
+          event.fromStatus !== null &&
+          !canTransition(event.fromStatus, event.toStatus)
+        ) {
+          add(
+            "illegal_transition",
+            event.id,
+            `Illegal transition ${event.fromStatus} -> ${event.toStatus}`,
+          );
+        }
+      }
+      const outcome = (["failed", "returned", "cancelled"] as const).find(
+        (status) => status === event.toStatus,
+      );
+      if (outcome) {
+        if (!event.reasonCode) {
+          add("missing_reason", event.id, `${outcome} event has no reasonCode`);
+        } else if (!REASON_CODES_BY_STATUS[outcome].includes(event.reasonCode)) {
+          add(
+            "invalid_reason",
+            event.id,
+            `reasonCode ${event.reasonCode} is not valid for ${outcome}`,
+          );
+        }
+      } else if (event.reasonCode) {
+        add(
+          "unexpected_reason",
+          event.id,
+          `reasonCode present on non-outcome transition to ${event.toStatus}`,
+        );
+      }
+      previous = event;
+    }
+    const rebuiltStatus = events.length
+      ? events[events.length - 1].toStatus
+      : null;
+    if (rebuiltStatus !== null && rebuiltStatus !== order.status) {
+      add(
+        "status_mismatch",
+        null,
+        `Rebuilt status ${rebuiltStatus} != stored status ${order.status}`,
+      );
+    }
+    return {
+      merchantId,
+      orderId,
+      storedStatus: order.status,
+      rebuiltStatus,
+      eventCount: events.length,
+      consistent: discrepancies.length === 0,
+      discrepancies,
+      checkedAt: this.now(),
+    };
+  }
+
+  /**
+   * Consumer-inbox entries of one merchant (Wave 9). Manager only.
+   * The view carries ids, type, status, timestamps, detail, and the
+   * payload hash — never a payload, secret, or PII.
+   */
+  async listConsumerInbox(
+    actorId: string,
+    merchantId: string,
+    options: { limit?: number; status?: string } = {},
+  ): Promise<ConsumerInboxView[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const limit = options.limit ?? 200;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new ValidationError("limit must be an integer between 1 and 500");
+    }
+    if (
+      options.status !== undefined &&
+      !["received", "processed", "duplicate", "rejected"].includes(options.status)
+    ) {
+      throw new ValidationError(`Unknown inbox status: ${options.status}`);
+    }
+    const entries = await this.repo.listConsumerInboxEntriesByMerchant(merchantId);
+    return entries
+      .filter((entry) => options.status === undefined || entry.status === options.status)
+      .slice(-limit);
+  }
+
+  /**
+   * Distance-provider status (Wave 9): manager/staff read of which
+   * matrix source route suggestions use. Never returns the provider
+   * URL, credentials, or API key.
+   */
+  async getDistanceProviderStatus(
+    actorId: string,
+    merchantId: string,
+  ): Promise<DistanceProviderStatus> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError(
+        "Only merchant manager/staff can read distance provider status",
+      );
+    }
+    const provider = this.distanceProvider;
+    if (provider instanceof HttpMatrixDistanceProvider) {
+      return {
+        provider: "http-matrix",
+        configured: provider.configured,
+        style: provider.matrixStyle,
+      };
+    }
+    if (provider.provider === "haversine") {
+      return { provider: "haversine", configured: true, style: null };
+    }
+    // Custom injected provider: report the matrix contract it fills,
+    // with its style name only when it is a known wire style.
+    return {
+      provider: "http-matrix",
+      configured: true,
+      style: ["osrm", "graphhopper"].includes(provider.provider)
+        ? provider.provider
+        : null,
+    };
   }
 
   /**
@@ -9944,6 +10308,17 @@ export class LogisticsService {
       auditEntries: await this.repo.listAuditEntriesByMerchant(merchantId),
       dataRequests: await this.repo.listDataRequestsByMerchant(merchantId),
       driverLocations: await this.repo.listDriverLocations(merchantId),
+      driverLocationHistory:
+        await this.repo.listDriverLocationPingsByMerchant(merchantId),
+      consumerInbox:
+        await this.repo.listConsumerInboxEntriesByMerchant(merchantId),
+      geofenceArrivals: (
+        await Promise.all(
+          orders.map((order) =>
+            this.repo.listGeofenceArrivals(merchantId, order.id),
+          ),
+        )
+      ).flat(),
     };
   }
 
@@ -10077,6 +10452,15 @@ export class LogisticsService {
         if (!dryRun) await this.repo.deleteDriverLocation(location.driverId);
       }
     }
+    // Wave 9: retained ping history shares the driver-location
+    // retention knob (proposal default 7 days) and dry-run rule.
+    let driverLocationHistoryDeleted = 0;
+    for (const ping of await this.repo.listDriverLocationPingsByMerchant(merchantId)) {
+      if (Date.parse(ping.at) < locationCutoff) {
+        driverLocationHistoryDeleted += 1;
+        if (!dryRun) await this.repo.deleteDriverLocationPing(ping.id);
+      }
+    }
     let webhookDeliveriesDeleted = 0;
     for (const delivery of await this.repo.listWebhookDeliveries()) {
       if (!inScope(delivery.merchantId)) continue;
@@ -10113,6 +10497,7 @@ export class LogisticsService {
       notificationsDeleted,
       notificationSecretsScrubbed,
       driverLocationsDeleted,
+      driverLocationHistoryDeleted,
       webhookDeliveriesDeleted,
       authTokensPurged,
       authTokensByPurpose,
@@ -10131,6 +10516,7 @@ export class LogisticsService {
           `notifications=${notificationsDeleted} ` +
           `secretsScrubbed=${notificationSecretsScrubbed} ` +
           `locations=${driverLocationsDeleted} ` +
+          `locationHistory=${driverLocationHistoryDeleted} ` +
           `webhookDeliveries=${webhookDeliveriesDeleted} ` +
           `authTokens=${authTokensPurged}`,
         at,
@@ -10149,6 +10535,8 @@ export class LogisticsService {
     profile: MerchantProfile;
     notificationPreferences: MerchantNotificationPreferences;
     timezone: string;
+    /** Wave 9: proposal default 150, 0 = geofence off. */
+    geofenceRadiusMeters: number;
   }> {
     const actor = await this.requireActor(actorId);
     const merchant = await this.requireMerchant(merchantId);
@@ -10163,6 +10551,7 @@ export class LogisticsService {
       profile: merchantProfile(merchant),
       notificationPreferences: merchantNotificationPreferences(merchant),
       timezone: merchantTimezone(merchant),
+      geofenceRadiusMeters: merchantGeofenceRadiusMeters(merchant),
     };
   }
 
@@ -10182,9 +10571,11 @@ export class LogisticsService {
       notificationPreferences?: Partial<MerchantNotificationPreferences>;
       /** IANA timezone for report days (G-14). */
       timezone?: string;
+      /** Wave 9 geofence radius meters; 0 = off, max 10000. */
+      geofenceRadiusMeters?: number;
     },
   ): Promise<Merchant> {
-    await this.requireMerchantManager(actorId, merchantId);
+    const actor = await this.requireMerchantManager(actorId, merchantId);
     const merchant = await this.requireMerchant(merchantId);
     const profile = merchantProfile(merchant);
     if (input.phone !== undefined) {
@@ -10241,8 +10632,20 @@ export class LogisticsService {
         prefs[key as keyof MerchantNotificationPreferences] = value;
       }
     }
+    if (
+      input.geofenceRadiusMeters !== undefined &&
+      (!Number.isInteger(input.geofenceRadiusMeters) ||
+        input.geofenceRadiusMeters < 0 ||
+        input.geofenceRadiusMeters > MAX_GEOFENCE_RADIUS_METERS)
+    ) {
+      throw new ValidationError(
+        `geofenceRadiusMeters must be an integer between 0 and ${MAX_GEOFENCE_RADIUS_METERS}`,
+      );
+    }
     const updated: Merchant = {
       ...merchant,
+      geofenceRadiusMeters:
+        input.geofenceRadiusMeters ?? merchant.geofenceRadiusMeters,
       name:
         input.name === undefined
           ? merchant.name
@@ -10255,6 +10658,23 @@ export class LogisticsService {
       notificationPreferences: prefs,
     };
     await this.repo.updateMerchant(updated);
+    if (
+      input.geofenceRadiusMeters !== undefined &&
+      input.geofenceRadiusMeters !== merchantGeofenceRadiusMeters(merchant)
+    ) {
+      await this.recordAudit({
+        merchantId,
+        actorId: actor.id,
+        action: "merchant_settings_updated",
+        orderId: null,
+        driverId: null,
+        amountMinor: null,
+        note: `geofenceRadiusMeters=${input.geofenceRadiusMeters}`,
+        beforeSummary: `geofenceRadiusMeters=${merchantGeofenceRadiusMeters(merchant)}`,
+        afterSummary: `geofenceRadiusMeters=${input.geofenceRadiusMeters}`,
+        at: this.now(),
+      });
+    }
     return updated;
   }
 
@@ -11752,6 +12172,148 @@ export class LogisticsService {
   }
 
   /**
+   * Idempotent consumer inbox around applyPaymentEventInner
+   * (Wave 9). The canonical inbox entry (provider+eventId unique)
+   * is committed as `received` BEFORE processing, so a crash leaves
+   * a resumable entry: redelivery of a `received` entry resumes
+   * processing instead of being dropped as a duplicate. Once final
+   * (processed/rejected), redelivery records a `duplicate` row and
+   * returns the stored outcome without re-applying. Only the
+   * payload hash is stored. Events that cannot be attributed to a
+   * merchant get merchantId null and are visible to no manager.
+   */
+  async applyPaymentEvent(
+    input: PaymentEventInput,
+  ): Promise<PaymentEventResult> {
+    const provider = requireText(input.provider, "provider", 40);
+    const providerEventId = requireText(
+      input.providerEventId,
+      "providerEventId",
+      160,
+    );
+    const types: PaymentEventType[] = [
+      "checkout.completed",
+      "payment.succeeded",
+      "payment.failed",
+      "refund.succeeded",
+      "refund.failed",
+    ];
+    if (!types.includes(input.type)) {
+      throw new ValidationError(`Unknown payment event type: ${input.type}`);
+    }
+    const at = this.now();
+    const payloadHash = createHash("sha256")
+      .update(canonicalJson(input.payload ?? {
+        provider,
+        providerEventId,
+        type: input.type,
+        checkoutSessionId: input.checkoutSessionId ?? null,
+        refundId: input.refundId ?? null,
+        amountMinor: input.amountMinor ?? null,
+        currency: input.currency ?? null,
+      }))
+      .digest("hex");
+    // Attribute to a merchant up front when possible, so even a
+    // rejected entry is visible to that merchant's manager.
+    let merchantId: string | null = null;
+    if (input.checkoutSessionId) {
+      merchantId =
+        (await this.repo.getCheckoutSession(input.checkoutSessionId))
+          ?.merchantId ?? null;
+    }
+    if (merchantId === null && input.refundId) {
+      merchantId =
+        (await this.repo.getPaymentRefund(input.refundId))?.merchantId ??
+        null;
+    }
+    const canonical = await this.repo.getConsumerInboxEntryByProviderEvent(
+      provider,
+      providerEventId,
+    );
+    const existingEvent = await this.repo.getPaymentEventByProviderId(
+      provider,
+      providerEventId,
+    );
+    if ((canonical && canonical.status !== "received") || existingEvent) {
+      // Final already (or a pre-inbox legacy event): record the
+      // redelivery as duplicate, never re-apply.
+      await this.repo.transaction(async () => {
+        if (canonical && canonical.status === "received" && existingEvent) {
+          await this.repo.updateConsumerInboxEntry({
+            ...canonical,
+            merchantId: existingEvent.merchantId ?? canonical.merchantId,
+            status:
+              existingEvent.outcome === "applied" ? "processed" : "rejected",
+            detail: existingEvent.detail,
+            processedAt: at,
+          });
+        }
+        await this.repo.insertConsumerInboxEntry({
+          id: this.idGen(),
+          merchantId: canonical?.merchantId ?? existingEvent?.merchantId ?? merchantId,
+          provider,
+          eventId: providerEventId,
+          eventType: input.type,
+          payloadHash,
+          status: "duplicate",
+          detail: "redelivery of an already-final event; not re-applied",
+          receivedAt: at,
+          processedAt: at,
+        });
+      });
+      if (existingEvent) return { event: existingEvent, duplicate: true };
+      // Canonical final but no payment record (should not happen:
+      // finalization commits with application). Report duplicate
+      // honestly rather than applying a second time.
+      throw new DomainError(
+        "DUPLICATE_INBOX_EVENT",
+        `Event ${provider}/${providerEventId} already ${canonical?.status}`,
+      );
+    }
+    const entry: ConsumerInboxEntry = canonical ?? {
+      id: this.idGen(),
+      merchantId,
+      provider,
+      eventId: providerEventId,
+      eventType: input.type,
+      payloadHash,
+      status: "received",
+      detail: null,
+      receivedAt: at,
+      processedAt: null,
+    };
+    if (!canonical) {
+      await this.repo.transaction(async () => {
+        await this.repo.insertConsumerInboxEntry(entry);
+      });
+    }
+    try {
+      return await this.repo.transaction(async () => {
+        const result = await this.applyPaymentEventInner(input);
+        await this.repo.updateConsumerInboxEntry({
+          ...entry,
+          merchantId: result.event.merchantId ?? entry.merchantId,
+          status: result.event.outcome === "applied" ? "processed" : "rejected",
+          detail: result.event.detail,
+          processedAt: this.now(),
+        });
+        return result;
+      });
+    } catch (error) {
+      await this.repo.transaction(async () => {
+        await this.repo.updateConsumerInboxEntry({
+          ...entry,
+          status: "rejected",
+          detail:
+            error instanceof Error ? error.message.slice(0, 500) : "rejected",
+          processedAt: this.now(),
+        });
+      });
+      throw error;
+    }
+  }
+
+  /**
    * Applies one signature-verified provider event (the API layer
    * verifies the signature; this method trusts that boundary and
    * enforces everything else). Idempotent on
@@ -11762,7 +12324,7 @@ export class LogisticsService {
    * rejected events and returned, not thrown, so the provider gets
    * an acknowledgement and stops retrying a poison event.
    */
-  async applyPaymentEvent(
+  private async applyPaymentEventInner(
     input: PaymentEventInput,
   ): Promise<PaymentEventResult> {
     const provider = requireText(input.provider, "provider", 40);

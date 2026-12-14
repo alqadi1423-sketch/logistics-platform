@@ -636,3 +636,19 @@ tbody tr.clickable:hover{background:var(--surface-2)}
   border-bottom:1px solid var(--line)}
 .w8-inspect-row span{flex:1}
 .w8-inspect-row input{width:96px;flex:none}
+
+/* ---------- Wave 9: integrity (conflicts, usage, ledger, distance) ---------- */
+.w9-section{margin-bottom:18px}
+.w9-list{display:grid;gap:12px}
+.w9-item{border:1px solid var(--line);border-radius:var(--radius);
+  padding:14px 16px;background:var(--surface)}
+.w9-meta{display:flex;gap:6px 18px;flex-wrap:wrap;color:var(--muted);
+  font-size:13px;margin-top:6px}
+.w9-kv{margin-top:10px}
+.w9-detail{margin-top:10px;background:var(--surface-2);
+  border-radius:var(--radius);padding:10px 12px;font-size:14px}
+.w9-filters{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;
+  margin-bottom:14px}
+.w9-filters .field{margin:0}
+.w9-checked{margin:10px 0}
+.w9-subhead{margin:16px 0 8px}

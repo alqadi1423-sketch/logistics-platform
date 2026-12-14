@@ -16,7 +16,9 @@
     "security:check": "node scripts/security-check.mjs",
     "benchmark": "node scripts/benchmark.mjs",
     "sdk:generate": "node scripts/generate-sdk.mjs",
-    "sdk:check": "node scripts/generate-sdk.mjs --check"
+    "sdk:check": "node scripts/generate-sdk.mjs --check",
+    "export:postgres": "node scripts/export-postgres.mjs",
+    "soak": "node scripts/soak.mjs"
   },
   "type": "module",
   "version": "0.1.0"

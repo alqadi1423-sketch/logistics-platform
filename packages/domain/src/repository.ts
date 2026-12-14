@@ -43,6 +43,9 @@ import type {
   SavedFilter,
   SyncConflict,
   UsageEvent,
+  ConsumerInboxEntry,
+  DriverLocationPing,
+  GeofenceArrival,
 } from "./entities.ts";
 import {
   effectiveMoneySourceKey,
@@ -350,6 +353,43 @@ export interface Repository {
   listSyncConflictsByMerchant(
     merchantId: string,
   ): Promise<SyncConflict[]>;
+
+  // Wave 9 (pattern 13): geofence arrivals, at most one per order
+  // per merchant — insert rejects a second arrival for the order.
+  insertGeofenceArrival(arrival: GeofenceArrival): Promise<void>;
+  listGeofenceArrivals(
+    merchantId: string,
+    orderId: string,
+  ): Promise<GeofenceArrival[]>;
+
+  // Wave 9 (pattern 13): retained location pings. List returns the
+  // most recent `limit` pings in chronological order when a limit
+  // is given. Trim keeps the newest `max` pings of one driver.
+  insertDriverLocationPing(ping: DriverLocationPing): Promise<void>;
+  listDriverLocationPings(
+    merchantId: string,
+    driverId: string,
+    limit?: number,
+  ): Promise<DriverLocationPing[]>;
+  listDriverLocationPingsByMerchant(
+    merchantId?: string,
+  ): Promise<DriverLocationPing[]>;
+  deleteDriverLocationPing(id: string): Promise<void>;
+  trimDriverLocationHistory(driverId: string, max: number): Promise<number>;
+
+  // Wave 9 (idempotent consumer inbox): the canonical entry is
+  // unique on (provider, eventId); `duplicate` rows are exempt so
+  // every redelivery is recorded without being re-applied.
+  insertConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void>;
+  updateConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void>;
+  /** Canonical (non-duplicate) entry for provider+eventId, if any. */
+  getConsumerInboxEntryByProviderEvent(
+    provider: string,
+    eventId: string,
+  ): Promise<ConsumerInboxEntry | null>;
+  listConsumerInboxEntriesByMerchant(
+    merchantId: string,
+  ): Promise<ConsumerInboxEntry[]>;
 
   /**
    * Wave 7 report window (closes the Wave 6 documented limit):
@@ -777,6 +817,9 @@ export class InMemoryRepository implements Repository {
   savedFilters: Map<string, SavedFilter>;
   usageEvents: UsageEvent[];
   syncConflicts: Map<string, SyncConflict>;
+  geofenceArrivals: GeofenceArrival[];
+  driverLocationPings: DriverLocationPing[];
+  consumerInboxEntries: Map<string, ConsumerInboxEntry>;
 
   private transactions = new RepositoryTransactionRunner();
 
@@ -822,6 +865,9 @@ export class InMemoryRepository implements Repository {
     this.savedFilters = new Map();
     this.usageEvents = [];
     this.syncConflicts = new Map();
+    this.geofenceArrivals = [];
+    this.driverLocationPings = [];
+    this.consumerInboxEntries = new Map();
 
   }
 
@@ -874,6 +920,9 @@ export class InMemoryRepository implements Repository {
       "savedFilters",
       "usageEvents",
       "syncConflicts",
+      "geofenceArrivals",
+      "driverLocationPings",
+      "consumerInboxEntries",
     ] as const;
     return this.transactions.run(
       {
@@ -1736,6 +1785,112 @@ export class InMemoryRepository implements Repository {
   ): Promise<SyncConflict[]> {
     return [...this.syncConflicts.values()]
       .filter((conflict) => conflict.merchantId === merchantId)
+      .map(clone);
+  }
+  async insertGeofenceArrival(arrival: GeofenceArrival): Promise<void> {
+    if (
+      this.geofenceArrivals.some(
+        (candidate) =>
+          candidate.merchantId === arrival.merchantId &&
+          candidate.orderId === arrival.orderId,
+      )
+    ) {
+      throw new DomainError(
+        "DUPLICATE_GEOFENCE_ARRIVAL",
+        `Geofence arrival already recorded for order ${arrival.orderId}`,
+      );
+    }
+    this.geofenceArrivals.push(clone(arrival));
+  }
+  async listGeofenceArrivals(
+    merchantId: string,
+    orderId: string,
+  ): Promise<GeofenceArrival[]> {
+    return this.geofenceArrivals
+      .filter(
+        (arrival) =>
+          arrival.merchantId === merchantId && arrival.orderId === orderId,
+      )
+      .map(clone);
+  }
+  async insertDriverLocationPing(ping: DriverLocationPing): Promise<void> {
+    this.driverLocationPings.push(clone(ping));
+  }
+  async listDriverLocationPings(
+    merchantId: string,
+    driverId: string,
+    limit?: number,
+  ): Promise<DriverLocationPing[]> {
+    const rows = this.driverLocationPings.filter(
+      (ping) => ping.merchantId === merchantId && ping.driverId === driverId,
+    );
+    return (limit === undefined ? rows : rows.slice(-limit)).map(clone);
+  }
+  async listDriverLocationPingsByMerchant(
+    merchantId?: string,
+  ): Promise<DriverLocationPing[]> {
+    return this.driverLocationPings
+      .filter(
+        (ping) => merchantId === undefined || ping.merchantId === merchantId,
+      )
+      .map(clone);
+  }
+  async deleteDriverLocationPing(id: string): Promise<void> {
+    this.driverLocationPings = this.driverLocationPings.filter(
+      (ping) => ping.id !== id,
+    );
+  }
+  async trimDriverLocationHistory(
+    driverId: string,
+    max: number,
+  ): Promise<number> {
+    const mine = this.driverLocationPings.filter(
+      (ping) => ping.driverId === driverId,
+    );
+    if (mine.length <= max) return 0;
+    const drop = new Set(mine.slice(0, mine.length - max).map((p) => p.id));
+    this.driverLocationPings = this.driverLocationPings.filter(
+      (ping) => !drop.has(ping.id),
+    );
+    return drop.size;
+  }
+  async insertConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void> {
+    if (
+      entry.status !== "duplicate" &&
+      [...this.consumerInboxEntries.values()].some(
+        (candidate) =>
+          candidate.status !== "duplicate" &&
+          candidate.provider === entry.provider &&
+          candidate.eventId === entry.eventId,
+      )
+    ) {
+      throw new DomainError(
+        "DUPLICATE_INBOX_EVENT",
+        `Consumer inbox already has ${entry.provider}/${entry.eventId}`,
+      );
+    }
+    this.consumerInboxEntries.set(entry.id, clone(entry));
+  }
+  async updateConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void> {
+    this.consumerInboxEntries.set(entry.id, clone(entry));
+  }
+  async getConsumerInboxEntryByProviderEvent(
+    provider: string,
+    eventId: string,
+  ): Promise<ConsumerInboxEntry | null> {
+    const entry = [...this.consumerInboxEntries.values()].find(
+      (candidate) =>
+        candidate.status !== "duplicate" &&
+        candidate.provider === provider &&
+        candidate.eventId === eventId,
+    );
+    return entry ? clone(entry) : null;
+  }
+  async listConsumerInboxEntriesByMerchant(
+    merchantId: string,
+  ): Promise<ConsumerInboxEntry[]> {
+    return [...this.consumerInboxEntries.values()]
+      .filter((entry) => entry.merchantId === merchantId)
       .map(clone);
   }
   async getReportWindowData(

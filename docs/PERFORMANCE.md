@@ -196,3 +196,42 @@ Chaos tests also cover, with no production change needed:
   remains in the server. Wave 6 header/ETag/HEAD rules kept.
 - Batch labels: `POST /merchants/{id}/orders/labels`, one
   request for up to 100 labels with per-order failures.
+
+## Soak (Wave 9)
+
+```sh
+node scripts/soak.mjs                              # 30s default
+node scripts/soak.mjs --duration-ms 60000          # longer soak
+node scripts/soak.mjs --ops 500 --json             # bounded op count
+SOAK_DURATION_MS=10000 SOAK_OPS=0 node scripts/soak.mjs
+node scripts/soak.mjs --check-every 50 --memory-warn-mb 128
+```
+
+`scripts/soak.mjs` runs a sustained mixed workload against the
+domain service in-process over a throwaway WAL SQLite database
+(same pattern as the benchmark): create → assign → pick up → in
+transit → deliver with COD → periodic full handover, plus daily
+report / search / list reads, alternating across 2 merchants and
+4 drivers. Whichever bound (duration, default 30s; or `--ops`) is
+reached first stops the run after the current order cycle.
+
+Every `--check-every` operations (default 100) and at the end it
+checks invariants and exits non-zero on any breach: money-ledger
+derived balances healthy with audit totals matching per merchant
+(`verifyMoneyLedger`), audit hash chain valid, tenant isolation
+(merchant A's manager cannot list merchant B's orders), and usage
+recompute counting exactly the orders created per merchant.
+Memory (`process.memoryUsage` rss + heapUsed) is sampled at start,
+at each invariant check, and at the end; growth past
+`--memory-warn-mb` (default 256) prints a warning rather than
+failing, since GC timing makes a hard memory gate flaky. Output is
+a human summary or `--json` (ops, cycles, per-op and overall
+p50/p95/p99 latency, invariant checks, breaches/warnings, memory
+samples and growth).
+
+`npm test` runs only a tiny smoke (`--ops 60`) asserting the
+summary shape and that invariants pass — never the full soak.
+Like the benchmark, numbers are one machine, single process:
+regression spotting, not a capacity claim. Sustained load against
+the deployed HTTP server still belongs to the pilot environment
+(see `scripts/load-smoke.mjs` for the HTTP smoke).
