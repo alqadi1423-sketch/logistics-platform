@@ -8,7 +8,7 @@
  * Reads the SQLite file READ-ONLY (node:sqlite, no dependencies)
  * inside one read transaction (consistent snapshot) and emits a
  * PostgreSQL SQL dump for the schema in db/postgres/001_schema.sql
- * + 002_wave9_tables.sql. Apply those first, then load the dump.
+ * + 002_wave9_tables.sql + 003_wave12.sql. Apply those first, then load the dump.
  *
  * Honest status: rehearsal tooling. The dump format is verified by
  * apps/api/test/wave9-postgres.test.ts (escaping, ordering,
@@ -63,7 +63,7 @@ import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 
 /**
- * FK-safe load order for every live table (001 + 002). Parents
+ * FK-safe load order for every live table (001 + 002 + 003). Parents
  * before children: merchants -> users -> branches/drivers ->
  * orders -> order children; invoices before credit notes /
  * checkout / refunds; webhook endpoints before deliveries; auth
@@ -94,6 +94,7 @@ export const TABLE_ORDER = [
   "geofence_arrivals",
   "payment_events",
   "consumer_inbox",
+  "order_import_batches",
   "payment_refunds",
   "api_keys",
   "webhook_endpoints",
@@ -317,7 +318,7 @@ export function exportPostgres(db, { strict = false, sourceLabel = "sqlite" } = 
     "-- Treat like the database file: do not commit, paste, or share;",
     "-- delete after the rehearsal/cutover.",
     "-- Prerequisite: db/postgres/001_schema.sql and 002_wave9_tables.sql",
-    "-- applied to this database (schema_migrations versions 1 and 2).",
+    "-- and 003_wave12.sql applied (schema_migrations versions 1, 2, 3).",
     "-- RLS load context: this dump sets app.platform_admin='on' for its",
     "-- transaction (platform context may write every table). Per-merchant",
     "-- alternative for a tenant-scoped partial load: replace that line with",

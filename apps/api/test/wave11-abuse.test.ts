@@ -333,8 +333,8 @@ test("abuse mapped import: tenant gate, row cap, duplicates, formula cells, comm
   assert.equal(({} as any).polluted, undefined);
 
   // Commit without a prior preview is allowed by design (stateless;
-  // same validation), but re-committing the same externalRef is
-  // refused and creates nothing twice.
+  // same validation); Wave 12 re-commit of the same file is a
+  // reported duplicate and creates nothing twice.
   const formulaCsv = [
     header,
     'F-1,"=2+5+cmd|\' /C calc\'!A0",0551111111,Home,"@SUM(A1:A10)",10',
@@ -347,7 +347,9 @@ test("abuse mapped import: tenant gate, row cap, duplicates, formula cells, comm
   const recommit = await call(
     c.base, "POST", mp("/orders/import/commit"), c.manager, body(formulaCsv),
   );
-  assert.equal(recommit.status, 400, recommit.text);
+  assert.equal(recommit.status, 201, recommit.text);
+  assert.equal(recommit.data.duplicate, true);
+  assert.equal(recommit.data.imported, 0);
   assert.equal(await orderCount(), 1);
 
   // Formula-injection cells are stored as text and neutralized on
@@ -408,15 +410,14 @@ test("abuse consumer inbox: auth, replay, oversized, payment-type and signature 
   assert.equal(replay.data.entry.status, "duplicate");
   assert.notEqual(replay.data.entry.id, first.data.entry.id);
 
-  // Cross-tenant redelivery of the same provider/eventId never
-  // returns merchant A's entry (known residual: the canonical key
-  // is platform-wide, so B gets its own duplicate row — see SPEC
-  // threat model; no payload or entry of A is disclosed).
+  // Wave 12: same provider/eventId under merchant B is B's own
+  // event, processed independently; A's entry is never disclosed.
   const cross = await call(
     c.base, "POST", `/merchants/${c.otherId}/consumer-inbox/events`,
     c.otherManager, event,
   );
-  assert.equal(cross.status, 200, cross.text);
+  assert.equal(cross.status, 201, cross.text);
+  assert.equal(cross.data.duplicate, false);
   assert.equal(cross.data.entry.merchantId, c.otherId);
   assert.notEqual(cross.data.entry.id, first.data.entry.id);
   assert.ok(!cross.text.includes("do-not-store"));

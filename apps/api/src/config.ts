@@ -114,6 +114,14 @@ export interface AppConfig {
   distanceProviderUrl: string | null;
   distanceProviderStyle: "osrm" | "graphhopper";
   distanceProviderApiKey: string | null;
+  /** Wave 12 proposal: analytics cache TTL seconds (default 60, 0=off). */
+  analyticsCacheTtlSeconds: number;
+  /** Wave 12 proposal: analytics requests per minute per IP (default 30). */
+  analyticsRateLimitPerMinute: number;
+  /** Wave 12: MFA_REQUIRE_ENCRYPTION=1 fails startup without a key. */
+  mfaRequireEncryption: boolean;
+  /** Non-fatal configuration warnings (never contain secret values). */
+  warnings: string[];
 }
 
 export class ConfigError extends Error {
@@ -407,6 +415,28 @@ export function loadConfig(
     "MFA_SECRET_ENCRYPTION_KEY",
     problems,
   );
+  const mfaRequireEncryption = parseBool(
+    env, "MFA_REQUIRE_ENCRYPTION", false, problems,
+  );
+  const warnings: string[] = [];
+  if (!mfaSecretEncryptionKey && mfaRequireEncryption) {
+    problems.push(
+      "MFA_REQUIRE_ENCRYPTION=1 but MFA_SECRET_ENCRYPTION_KEY is not set: " +
+        "set a 32-byte base64 key or unset MFA_REQUIRE_ENCRYPTION",
+    );
+  } else if (!mfaSecretEncryptionKey && nodeEnv === "production") {
+    warnings.push(
+      "MFA_SECRET_ENCRYPTION_KEY is not set in production: MFA secrets " +
+        "will be stored plain:-prefixed (proposal: set the key and " +
+        "MFA_REQUIRE_ENCRYPTION=1; run scripts/migrate-mfa-secrets.mjs)",
+    );
+  }
+  const analyticsCacheTtlSeconds = parseIntInRange(
+    env, "ANALYTICS_CACHE_TTL_SECONDS", 60, 0, 3600, problems,
+  );
+  const analyticsRateLimitPerMinute = parseIntInRange(
+    env, "ANALYTICS_RATE_LIMIT_PER_MINUTE", 30, 1, 100_000, problems,
+  );
   const mfaIssuer = env.MFA_ISSUER?.trim() ? env.MFA_ISSUER.trim() : "Logistics Platform";
   if (mfaIssuer.length > 64) problems.push("MFA_ISSUER must be at most 64 characters");
   const paymentProvider = env.PAYMENT_PROVIDER?.trim()
@@ -507,5 +537,9 @@ export function loadConfig(
     distanceProviderUrl,
     distanceProviderStyle,
     distanceProviderApiKey,
+    analyticsCacheTtlSeconds,
+    analyticsRateLimitPerMinute,
+    mfaRequireEncryption,
+    warnings,
   };
 }

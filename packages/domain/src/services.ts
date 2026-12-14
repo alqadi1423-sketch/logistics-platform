@@ -258,6 +258,8 @@ export interface ServiceOptions {
    * requires_provider and no money moves.
    */
   paymentProvider?: string | null;
+  /** Wave 12 proposal: analytics result cache TTL ms (default 60s; 0=off). */
+  analyticsCacheTtlMs?: number;
   /**
    * Wave 4 retention hook: expired password-reset / email-
    * verification tokens live in the API auth store, not this
@@ -645,6 +647,10 @@ export interface MappedOrderImportInput {
   codAmountUnit?: "minor" | "major";
   /** How a mapped weightGrams column is denominated. */
   weightUnit?: "grams" | "kilograms";
+  /** Wave 12: caller batch key; default derives from content hash. */
+  batchKey?: string;
+  /** Wave 12: optional preview binding token from preview. */
+  previewToken?: string;
 }
 export interface MappedOrderImportPreview {
   headers: string[];
@@ -656,6 +662,21 @@ export interface MappedOrderImportPreview {
   /** Dry-run validation errors; empty means commit would validate. */
   errors: ImportRowError[];
   valid: boolean;
+  /** Wave 12: SHA-256 of the canonical transformed CSV. */
+  contentHash: string;
+  /** Wave 12: binding token; commit may present it to prove same file. */
+  previewToken: string;
+  /** True when this content was already committed for the merchant. */
+  alreadyImported: boolean;
+}
+
+export interface MappedOrderImportResult {
+  imported: number;
+  orderIds: string[];
+  duplicate: boolean;
+  batchId: string;
+  batchKey: string;
+  contentHash: string;
 }
 
 // ---- Wave 4: operations intelligence ----------------------------------
@@ -1071,6 +1092,17 @@ export interface BulkAssignResult {
   error?: string;
 }
 
+export interface OrderEventChainVerification {
+  merchantId: string;
+  valid: boolean;
+  totalEntries: number;
+  hashedEntries: number;
+  /** Pre-Wave-12 events without a hash, tolerated as legacy. */
+  legacyEntries: number;
+  brokenEntryId: string | null;
+  headHash: string | null;
+}
+
 export interface AuditChainVerification {
   valid: boolean;
   totalEntries: number;
@@ -1428,6 +1460,18 @@ export class LogisticsService {
   authTokenRetention: AuthTokenRetentionPurger | null;
   distanceProvider: DistanceProvider;
   private mutationQueue: Promise<unknown> = Promise.resolve();
+  analyticsCacheTtlMs: number;
+  private analyticsCache = new Map<
+    string,
+    { expiresAtMs: number; result: MerchantAnalytics }
+  >();
+
+  /** Wave 12: order events invalidate that merchant's analytics. */
+  private invalidateAnalyticsCache(merchantId: string): void {
+    for (const key of this.analyticsCache.keys()) {
+      if (key.startsWith(`${merchantId}|`)) this.analyticsCache.delete(key);
+    }
+  }
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
     this.repo = repo;
@@ -1464,6 +1508,13 @@ export class LogisticsService {
     this.sellerName = options.sellerName?.trim() || null;
     this.sellerVatNumber = options.sellerVatNumber?.trim() || null;
     this.paymentProvider = options.paymentProvider?.trim() || null;
+    this.analyticsCacheTtlMs =
+      options.analyticsCacheTtlMs !== undefined &&
+      Number.isInteger(options.analyticsCacheTtlMs) &&
+      options.analyticsCacheTtlMs >= 0 &&
+      options.analyticsCacheTtlMs <= 3_600_000
+        ? options.analyticsCacheTtlMs
+        : 60_000;
     this.authTokenRetention = options.authTokenRetention ?? null;
     this.distanceProvider =
       options.distanceProvider ?? new HaversineDistanceProvider();
@@ -5539,6 +5590,7 @@ export class LogisticsService {
     const canonical = await this.repo.getConsumerInboxEntryByProviderEvent(
       provider,
       eventId,
+      merchantId,
     );
     if (canonical && canonical.status !== "received") {
       // Final already. Record this redelivery under the CALLING
@@ -5559,14 +5611,6 @@ export class LogisticsService {
         await this.repo.insertConsumerInboxEntry(duplicate);
       });
       return { entry: duplicate, duplicate: true };
-    }
-    if (canonical && canonical.merchantId !== merchantId) {
-      // A received leftover owned by another merchant: do not
-      // resume or disclose it.
-      throw new DomainError(
-        "DUPLICATE_INBOX_EVENT",
-        `Event ${provider}/${eventId} is already being processed`,
-      );
     }
     const entry: ConsumerInboxEntry = canonical ?? {
       id: this.idGen(),
@@ -7099,6 +7143,50 @@ export class LogisticsService {
   }
 
   /**
+   * Verifies one merchant's order-event hash chain (Wave 12).
+   * Manager of that merchant or platform admin. Legacy unhashed
+   * events are tolerated and counted; the first hashed event must
+   * anchor to the legacy digest, exactly like the audit chain.
+   */
+  async verifyOrderEventChain(
+    actorId: string,
+    merchantId: string,
+  ): Promise<OrderEventChainVerification> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    let expectedPrev: string | null = null;
+    let hashed = 0;
+    let legacy = 0;
+    let brokenEntryId: string | null = null;
+    for (const event of events) {
+      if (!event.hash) {
+        legacy += 1;
+        expectedPrev = `legacy:${orderEventDigest(event)}`;
+        continue;
+      }
+      hashed += 1;
+      if (
+        brokenEntryId === null &&
+        ((event.prevHash ?? null) !== expectedPrev ||
+          event.hash !== orderEventDigest(event))
+      ) {
+        brokenEntryId = event.id;
+      }
+      expectedPrev = event.hash;
+    }
+    const last = events[events.length - 1];
+    return {
+      merchantId,
+      valid: brokenEntryId === null,
+      totalEntries: events.length,
+      hashedEntries: hashed,
+      legacyEntries: legacy,
+      brokenEntryId,
+      headHash: last?.hash ?? null,
+    };
+  }
+
+  /**
    * Exports audit entries with the chain verification result
    * (G-22). Manager exports own merchant; admin may export one
    * merchant or the whole platform log. The export itself is
@@ -7599,6 +7687,16 @@ export class LogisticsService {
     if (toMs - fromMs > 366 * 24 * 3600 * 1000) {
       throw new ValidationError("analytics window must be at most 366 days");
     }
+    const cacheKey =
+      `${merchantId}|${input.from ?? "default-from"}|` +
+      `${input.to ?? "default-to"}`;
+    if (this.analyticsCacheTtlMs > 0) {
+      const hit = this.analyticsCache.get(cacheKey);
+      if (hit && hit.expiresAtMs > Date.parse(this.now())) {
+        return structuredClone(hit.result);
+      }
+      if (hit) this.analyticsCache.delete(cacheKey);
+    }
     const inWindow = (iso: string) => {
       const ms = Date.parse(iso);
       return ms >= fromMs && ms < toMs;
@@ -7820,7 +7918,7 @@ export class LogisticsService {
       };
     }).sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
 
-    return {
+    const result: MerchantAnalytics = {
       merchantId,
       from,
       to,
@@ -7839,6 +7937,13 @@ export class LogisticsService {
           "null when the driver has no outcomes in the window",
       },
     };
+    if (this.analyticsCacheTtlMs > 0) {
+      this.analyticsCache.set(cacheKey, {
+        expiresAtMs: Date.parse(this.now()) + this.analyticsCacheTtlMs,
+        result: structuredClone(result),
+      });
+    }
+    return result;
   }
 
   /** Manager-only order export rows, oldest first, no secrets. */
@@ -8220,6 +8325,10 @@ export class LogisticsService {
         }
       }
     }
+    const contentHash = mappedImportContentHash(prepared.canonicalCsv);
+    const existing = await this.repo.getOrderImportBatchByContentHash(
+      merchantId, contentHash,
+    );
     return {
       headers: prepared.headers,
       rowCount: prepared.rows.length,
@@ -8228,6 +8337,9 @@ export class LogisticsService {
       sample: prepared.rows.slice(0, 5),
       errors,
       valid: errors.length === 0,
+      contentHash,
+      previewToken: mappedImportPreviewToken(merchantId, contentHash),
+      alreadyImported: existing !== null,
     };
   }
 
@@ -8241,13 +8353,73 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     input: MappedOrderImportInput,
-  ): Promise<{ imported: number; orderIds: string[] }> {
-    await this.requireMerchantManager(actorId, merchantId);
+  ): Promise<MappedOrderImportResult> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
     const prepared = prepareMappedOrderImport(input);
     if (prepared.errors.length > 0) {
       throw new OrderImportError(prepared.errors);
     }
-    return this.importOrders(actorId, merchantId, prepared.canonicalCsv);
+    const contentHash = mappedImportContentHash(prepared.canonicalCsv);
+    if (
+      input.previewToken !== undefined &&
+      input.previewToken !== mappedImportPreviewToken(merchantId, contentHash)
+    ) {
+      throw new ValidationError(
+        "previewToken does not match this import content; preview again",
+      );
+    }
+    const batchKey = input.batchKey
+      ? requireText(input.batchKey, "batchKey", 160)
+      : `sha256:${contentHash}`;
+    const existing =
+      (await this.repo.getOrderImportBatchByKey(merchantId, batchKey)) ??
+      (await this.repo.getOrderImportBatchByContentHash(
+        merchantId, contentHash,
+      ));
+    if (existing) {
+      return {
+        imported: 0,
+        orderIds: existing.orderIds,
+        duplicate: true,
+        batchId: existing.id,
+        batchKey: existing.batchKey,
+        contentHash: existing.contentHash,
+      };
+    }
+    const inputs = await this.validateOrderImport(
+      merchantId, prepared.canonicalCsv,
+    );
+    await this.enforceOrderCreationAllowed(actor, merchantId, inputs.length);
+    const batchId = this.idGen();
+    const orderIds = await this.repo.transaction(async () => {
+      const ids: string[] = [];
+      for (const orderInput of inputs) {
+        const order = await this.createOrderInternal(
+          actor, merchantId, orderInput,
+        );
+        ids.push(order.id);
+      }
+      await this.repo.insertOrderImportBatch({
+        id: batchId,
+        merchantId,
+        batchKey,
+        contentHash,
+        rowCount: inputs.length,
+        imported: ids.length,
+        orderIds: ids,
+        createdBy: actorId,
+        createdAt: this.now(),
+      });
+      return ids;
+    });
+    return {
+      imported: orderIds.length,
+      orderIds,
+      duplicate: false,
+      batchId,
+      batchKey,
+      contentHash,
+    };
   }
 
   /** Merchant's own manager only (export/import). */
@@ -12723,7 +12895,7 @@ export class LogisticsService {
 
   /**
    * Idempotent consumer inbox around applyPaymentEventInner
-   * (Wave 9). The canonical inbox entry (provider+eventId unique)
+   * (Wave 9). The canonical inbox entry (unique per merchant)
    * is committed as `received` BEFORE processing, so a crash leaves
    * a resumable entry: redelivery of a `received` entry resumes
    * processing instead of being dropped as a duplicate. Once final
@@ -12779,11 +12951,27 @@ export class LogisticsService {
     const canonical = await this.repo.getConsumerInboxEntryByProviderEvent(
       provider,
       providerEventId,
+      merchantId,
     );
-    const existingEvent = await this.repo.getPaymentEventByProviderId(
+    let existingEvent = await this.repo.getPaymentEventByProviderId(
       provider,
       providerEventId,
+      merchantId,
     );
+    if (!existingEvent && merchantId !== null) {
+      // Legacy (pre-Wave-12) unattributed row: only treat as this
+      // merchant's duplicate when it references the same session /
+      // refund, so another merchant's event is never disclosed or
+      // used to block this one.
+      const legacy = await this.repo.getPaymentEventByProviderId(
+        provider, providerEventId, null,
+      );
+      if (
+        legacy &&
+        (input.checkoutSessionId &&
+          legacy.checkoutSessionId === input.checkoutSessionId)
+      ) existingEvent = legacy;
+    }
     if ((canonical && canonical.status !== "received") || existingEvent) {
       // Final already (or a pre-inbox legacy event): record the
       // redelivery as duplicate, never re-apply.
@@ -12839,7 +13027,7 @@ export class LogisticsService {
     }
     try {
       return await this.repo.transaction(async () => {
-        const result = await this.applyPaymentEventInner(input);
+        const result = await this.applyPaymentEventInner(input, merchantId);
         await this.repo.updateConsumerInboxEntry({
           ...entry,
           merchantId: result.event.merchantId ?? entry.merchantId,
@@ -12866,8 +13054,8 @@ export class LogisticsService {
   /**
    * Applies one signature-verified provider event (the API layer
    * verifies the signature; this method trusts that boundary and
-   * enforces everything else). Idempotent on
-   * (provider, providerEventId): replays return the stored outcome
+   * enforces everything else). Idempotent per merchant on
+   * (merchantId, provider, providerEventId): replays return the stored outcome
    * and never apply twice. `checkout.completed` alone never pays an
    * invoice — only `payment.succeeded` with the exact session
    * amount/currency does. Business mismatches are recorded as
@@ -12876,6 +13064,7 @@ export class LogisticsService {
    */
   private async applyPaymentEventInner(
     input: PaymentEventInput,
+    merchantScope: string | null = null,
   ): Promise<PaymentEventResult> {
     const provider = requireText(input.provider, "provider", 40);
     const providerEventId = requireText(
@@ -12896,6 +13085,7 @@ export class LogisticsService {
     const existing = await this.repo.getPaymentEventByProviderId(
       provider,
       providerEventId,
+      merchantScope,
     );
     if (existing) {
       return { event: existing, duplicate: true };
@@ -16869,7 +17059,10 @@ export class LogisticsService {
     extraCustomerPayload: Record<string, string | number> = {},
     reasonCode: OrderReasonCode | null = null,
   ): Promise<void> {
-    await this.repo.insertOrderEvent({
+    const lastEvent = await this.repo.getLastOrderEventByMerchant(
+      order.merchantId,
+    );
+    const event: OrderStatusEvent = {
       id: this.idGen(),
       merchantId: order.merchantId,
       orderId: order.id,
@@ -16878,8 +17071,14 @@ export class LogisticsService {
       actorId,
       note,
       reasonCode,
+      prevHash: !lastEvent
+        ? null
+        : (lastEvent.hash ?? `legacy:${orderEventDigest(lastEvent)}`),
       at,
-    });
+    };
+    event.hash = orderEventDigest(event);
+    await this.repo.insertOrderEvent(event);
+    this.invalidateAnalyticsCache(order.merchantId);
     // Merchant notification toggles (Phase F settings).
     const merchant = await this.repo.getMerchant(order.merchantId);
     const prefs = merchant
@@ -17040,6 +17239,24 @@ function canonicalJson(value: unknown): string {
 }
 
 /** SHA-256 over the canonical audit entry, excluding its own hash. */
+function mappedImportContentHash(canonicalCsv: string): string {
+  return createHash("sha256").update(canonicalCsv).digest("hex");
+}
+
+function mappedImportPreviewToken(
+  merchantId: string,
+  contentHash: string,
+): string {
+  return createHash("sha256")
+    .update(`mapped-import-preview:${merchantId}:${contentHash}`)
+    .digest("hex");
+}
+
+function orderEventDigest(event: OrderStatusEvent): string {
+  const { hash: _hash, ...rest } = event;
+  return createHash("sha256").update(canonicalJson(rest)).digest("hex");
+}
+
 function auditEntryDigest(entry: AuditEntry): string {
   const { hash: _hash, ...rest } = entry;
   return createHash("sha256").update(canonicalJson(rest)).digest("hex");

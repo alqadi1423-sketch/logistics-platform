@@ -3147,7 +3147,7 @@ export class LogisticsClient {
   }
 
   /**
-   * GET /merchants/{merchantId}/audit/verify — Verify the audit hash chain for this merchant (manager only)
+   * GET /merchants/{merchantId}/audit/verify — Verify audit + order-event hash chains for this merchant (manager only)
    * @param {object} [args]
    * @param {string} args.merchantId - Path parameter.
    * @param {Record<string, unknown>} [args.query] - Query parameters.

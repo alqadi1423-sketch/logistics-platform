@@ -694,6 +694,57 @@ export class AuthStore {
     }
   }
 
+  /**
+   * Wave 12 migration: encrypt every plain:-stored MFA secret
+   * (enabled + pending) with the configured key, in one
+   * transaction. Idempotent; refuses without a key. Returns counts
+   * only — never secret values.
+   */
+  encryptPlainMfaSecrets(): { migrated: number; alreadyEncrypted: number } {
+    if (!this.mfaEncryptionKey) {
+      throw new Error(
+        "MFA_SECRET_ENCRYPTION_KEY is required to encrypt plain MFA secrets",
+      );
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT user_id, secret_stored, pending_secret_stored FROM auth_mfa",
+      )
+      .all() as any[];
+    let migrated = 0;
+    let alreadyEncrypted = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const update = this.db.prepare(
+        `UPDATE auth_mfa SET secret_stored = ?, pending_secret_stored = ?
+         WHERE user_id = ?`,
+      );
+      for (const row of rows) {
+        const convert = (stored: string | null): string | null => {
+          if (!stored) return stored;
+          if (stored.startsWith("plain:")) {
+            migrated += 1;
+            return this.storeMfaSecret(
+              row.user_id, stored.slice("plain:".length),
+            );
+          }
+          alreadyEncrypted += 1;
+          return stored;
+        };
+        update.run(
+          convert(row.secret_stored),
+          convert(row.pending_secret_stored),
+          row.user_id,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { migrated, alreadyEncrypted };
+  }
+
   mfaStatus(userId: string): {
     enabled: boolean;
     pending: boolean;

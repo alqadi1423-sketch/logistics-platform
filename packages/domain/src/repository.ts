@@ -44,6 +44,7 @@ import type {
   SyncConflict,
   UsageEvent,
   ConsumerInboxEntry,
+  OrderImportBatch,
   DriverLocationPing,
   GeofenceArrival,
 } from "./entities.ts";
@@ -185,6 +186,10 @@ export interface Repository {
 
   /** All status events of a merchant, for reporting. */
   listOrderEventsByMerchant(merchantId: string): Promise<OrderStatusEvent[]>;
+  /** Latest status event of a merchant (Wave 12 hash-chain head). */
+  getLastOrderEventByMerchant(
+    merchantId: string,
+  ): Promise<OrderStatusEvent | null>;
 
   upsertDriverLocation(location: DriverLocation): Promise<void>;
   getDriverLocation(driverId: string): Promise<DriverLocation | null>;
@@ -277,6 +282,7 @@ export interface Repository {
   getPaymentEventByProviderId(
     provider: string,
     providerEventId: string,
+    merchantId?: string | null,
   ): Promise<PaymentEventRecord | null>;
   listPaymentEvents(): Promise<PaymentEventRecord[]>;
   insertPaymentRefund(refund: PaymentRefund): Promise<void>;
@@ -377,19 +383,33 @@ export interface Repository {
   deleteDriverLocationPing(id: string): Promise<void>;
   trimDriverLocationHistory(driverId: string, max: number): Promise<number>;
 
-  // Wave 9 (idempotent consumer inbox): the canonical entry is
-  // unique on (provider, eventId); `duplicate` rows are exempt so
-  // every redelivery is recorded without being re-applied.
+  // Wave 9/12 (idempotent consumer inbox): the canonical entry is
+  // unique per merchant on (merchantId, provider, eventId);
+  // `duplicate` rows are exempt so every redelivery is recorded
+  // without being re-applied.
   insertConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void>;
   updateConsumerInboxEntry(entry: ConsumerInboxEntry): Promise<void>;
-  /** Canonical (non-duplicate) entry for provider+eventId, if any. */
+  /** Canonical (non-duplicate) entry in one merchant scope, if any. */
   getConsumerInboxEntryByProviderEvent(
     provider: string,
     eventId: string,
+    merchantId?: string | null,
   ): Promise<ConsumerInboxEntry | null>;
   listConsumerInboxEntriesByMerchant(
     merchantId: string,
   ): Promise<ConsumerInboxEntry[]>;
+
+  // Wave 12: mapped-import batch dedupe (unique per merchant on
+  // batchKey and contentHash).
+  insertOrderImportBatch(batch: OrderImportBatch): Promise<void>;
+  getOrderImportBatchByKey(
+    merchantId: string,
+    batchKey: string,
+  ): Promise<OrderImportBatch | null>;
+  getOrderImportBatchByContentHash(
+    merchantId: string,
+    contentHash: string,
+  ): Promise<OrderImportBatch | null>;
 
   /**
    * Wave 7 report window (closes the Wave 6 documented limit):
@@ -820,6 +840,7 @@ export class InMemoryRepository implements Repository {
   geofenceArrivals: GeofenceArrival[];
   driverLocationPings: DriverLocationPing[];
   consumerInboxEntries: Map<string, ConsumerInboxEntry>;
+  orderImportBatches: Map<string, OrderImportBatch>;
 
   private transactions = new RepositoryTransactionRunner();
 
@@ -868,6 +889,7 @@ export class InMemoryRepository implements Repository {
     this.geofenceArrivals = [];
     this.driverLocationPings = [];
     this.consumerInboxEntries = new Map();
+    this.orderImportBatches = new Map();
 
   }
 
@@ -923,6 +945,7 @@ export class InMemoryRepository implements Repository {
       "geofenceArrivals",
       "driverLocationPings",
       "consumerInboxEntries",
+      "orderImportBatches",
     ] as const;
     return this.transactions.run(
       {
@@ -1348,6 +1371,17 @@ export class InMemoryRepository implements Repository {
       .map(clone);
   }
 
+  async getLastOrderEventByMerchant(
+    merchantId: string,
+  ): Promise<OrderStatusEvent | null> {
+    for (let i = this.orderEvents.length - 1; i >= 0; i--) {
+      if (this.orderEvents[i].merchantId === merchantId) {
+        return clone(this.orderEvents[i]);
+      }
+    }
+    return null;
+  }
+
   async upsertDriverLocation(location: DriverLocation): Promise<void> {
     this.driverLocations.set(location.driverId, clone(location));
   }
@@ -1597,11 +1631,14 @@ export class InMemoryRepository implements Repository {
   async getPaymentEventByProviderId(
     provider: string,
     providerEventId: string,
+    merchantId?: string | null,
   ): Promise<PaymentEventRecord | null> {
     const event = [...this.paymentEvents.values()].find(
       (candidate) =>
         candidate.provider === provider &&
-        candidate.providerEventId === providerEventId,
+        candidate.providerEventId === providerEventId &&
+        (merchantId === undefined ||
+          (candidate.merchantId ?? null) === merchantId),
     );
     return event ? clone(event) : null;
   }
@@ -1860,6 +1897,7 @@ export class InMemoryRepository implements Repository {
       [...this.consumerInboxEntries.values()].some(
         (candidate) =>
           candidate.status !== "duplicate" &&
+          (candidate.merchantId ?? null) === (entry.merchantId ?? null) &&
           candidate.provider === entry.provider &&
           candidate.eventId === entry.eventId,
       )
@@ -1877,12 +1915,15 @@ export class InMemoryRepository implements Repository {
   async getConsumerInboxEntryByProviderEvent(
     provider: string,
     eventId: string,
+    merchantId?: string | null,
   ): Promise<ConsumerInboxEntry | null> {
     const entry = [...this.consumerInboxEntries.values()].find(
       (candidate) =>
         candidate.status !== "duplicate" &&
         candidate.provider === provider &&
-        candidate.eventId === eventId,
+        candidate.eventId === eventId &&
+        (merchantId === undefined ||
+          (candidate.merchantId ?? null) === merchantId),
     );
     return entry ? clone(entry) : null;
   }
@@ -1892,6 +1933,39 @@ export class InMemoryRepository implements Repository {
     return [...this.consumerInboxEntries.values()]
       .filter((entry) => entry.merchantId === merchantId)
       .map(clone);
+  }
+  async insertOrderImportBatch(batch: OrderImportBatch): Promise<void> {
+    const clash = [...this.orderImportBatches.values()].some(
+      (b) =>
+        b.merchantId === batch.merchantId &&
+        (b.batchKey === batch.batchKey ||
+          b.contentHash === batch.contentHash),
+    );
+    if (clash) {
+      throw new DomainError(
+        "DUPLICATE_IMPORT_BATCH",
+        "This import batch was already committed for this merchant",
+      );
+    }
+    this.orderImportBatches.set(batch.id, clone(batch));
+  }
+  async getOrderImportBatchByKey(
+    merchantId: string,
+    batchKey: string,
+  ): Promise<OrderImportBatch | null> {
+    const batch = [...this.orderImportBatches.values()].find(
+      (b) => b.merchantId === merchantId && b.batchKey === batchKey,
+    );
+    return batch ? clone(batch) : null;
+  }
+  async getOrderImportBatchByContentHash(
+    merchantId: string,
+    contentHash: string,
+  ): Promise<OrderImportBatch | null> {
+    const batch = [...this.orderImportBatches.values()].find(
+      (b) => b.merchantId === merchantId && b.contentHash === contentHash,
+    );
+    return batch ? clone(batch) : null;
   }
   async getReportWindowData(
     merchantId: string,

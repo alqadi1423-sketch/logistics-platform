@@ -210,8 +210,26 @@ export async function runBenchmark({ orders = 10_000, quick = false, keep = fals
     });
     const service = new LogisticsService(repo);
     const analyticsOrders = Math.ceil(orders / merchants);
+    // Wave 12: cold = cache disabled; cached = same window repeat
+    // within the proposal 60s TTL (invalidated by order events).
+    const coldService = new LogisticsService(repo, {
+      analyticsCacheTtlMs: 0,
+    });
     await measure(
-      `merchantAnalytics (m0, ${analyticsOrders} orders, 90d)`,
+      `merchantAnalytics cold (m0, ${analyticsOrders} orders, 90d)`,
+      Math.max(5, Math.floor(iters / 5)),
+      async () => {
+        await coldService.merchantAnalytics("m0-mgr", "m0", {
+          from: iso(0), to: iso(90 * 86_400_000),
+        });
+      },
+      results,
+    );
+    await service.merchantAnalytics("m0-mgr", "m0", {
+      from: iso(0), to: iso(90 * 86_400_000),
+    });
+    await measure(
+      `merchantAnalytics cached (m0, ${analyticsOrders} orders, 90d)`,
       Math.max(5, Math.floor(iters / 5)),
       async () => {
         await service.merchantAnalytics("m0-mgr", "m0", {

@@ -31,7 +31,7 @@ const SQLITE_SOURCES = [
 ];
 // Temporary rename target of the audit_entries migration in
 // sqlite-repository.ts; never a live table.
-const SQLITE_EXCLUDED_TABLES = new Set(["audit_entries_new"]);
+const SQLITE_EXCLUDED_TABLES = new Set(["audit_entries_new", "payment_events_new"]);
 const CONSTRAINT_STARTERS = new Set([
   "primary",
   "unique",

@@ -1,6 +1,7 @@
 # PostgreSQL: schema, RLS, migration manifest (G-16/G-24)
 
-**Honest status:** `001_schema.sql` + `002_wave9_tables.sql` are
+**Honest status:** `001_schema.sql` + `002_wave9_tables.sql` +
+`003_wave12.sql` are
 reviewed schema SQL, and `scripts/export-postgres.mjs` is a tested
 SQLite→PG dump exporter — a migration *rehearsal*, not a running
 PostgreSQL deployment. There is no PostgreSQL driver or repository
@@ -11,7 +12,7 @@ refused at startup with an explanation. SQLite (`DATABASE_PATH`)
 is the live store. Do not describe PostgreSQL/RLS as "done" until
 the checklist and cutover runbook below pass on a real instance.
 
-## What 001 + 002 contain
+## What 001 + 002 + 003 contain
 
 - Every live table mirrored: 001 covered the Wave-2 set (28
   tables); Waves 3–9 then added 25 more to SQLite and the schema
@@ -26,7 +27,9 @@ the checklist and cutover runbook below pass on a real instance.
   `orders.order_number`/`orders.branch_id` and the Wave 6–8
   generated columns (SQLite VIRTUAL → PG `GENERATED ... STORED`
   over `payload->>'...'`) with their composite/source-key unique
-  indexes. Total: 53 live tables plus `schema_migrations`.
+  indexes. `003_wave12.sql` scopes consumer-inbox/payment-event
+  uniqueness per merchant and adds `order_import_batches`.
+  Total: 54 live tables plus `schema_migrations`.
 - Drift guard: `apps/api/test/wave9-postgres.test.ts` parses the
   SQLite DDL (CREATE TABLE + ALTER ADD COLUMN + generated
   columns) and `db/postgres/*.sql`, and fails if any SQLite
@@ -39,7 +42,7 @@ the checklist and cutover runbook below pass on a real instance.
   constraints validate them (status enums, `tracking_token` and
   invoice `number` unique, partial unique
   `(merchant_id, external_ref)`, pending-outbox partial indexes).
-- RLS **enabled + forced** on all 53 tables. Tenant policy:
+- RLS **enabled + forced** on all 54 tables. Tenant policy:
   `merchant_id = current_setting('app.merchant_id', true)` OR
   platform context. Unset context = no rows (fail-closed).
   Special cases: `merchants` (self only), `users` (own row via
@@ -71,6 +74,7 @@ SET LOCAL app.user_id = '<user id>';           -- login/idempotency
 |---|---|---|---|
 | 001 | `001_schema.sql` | Wave-2 tables (28), FK/CHECK/unique, RLS + policies, roles, `schema_migrations` registry | Restore from backup (pre-001 there is no PG data) |
 | 002 | `002_wave9_tables.sql` | Waves 3–9 tables (25), `orders.order_number`/`branch_id`, generated columns + indexes, RLS + policies, grants; records version 2 | Compensating migration or backup restore; forward-only, not idempotent — run once after 001 |
+| 003 | `003_wave12.sql` | Per-merchant inbox/payment uniqueness, `order_import_batches` + RLS/grants; records version 3 | Compensating migration or backup restore; forward-only, run once after 002 |
 
 Rules for 002+:
 

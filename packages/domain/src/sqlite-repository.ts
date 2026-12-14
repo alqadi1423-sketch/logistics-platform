@@ -44,6 +44,7 @@ import type {
   SyncConflict,
   UsageEvent,
   ConsumerInboxEntry,
+  OrderImportBatch,
   DriverLocationPing,
   GeofenceArrival,
 } from "./entities.ts";
@@ -349,8 +350,7 @@ CREATE TABLE IF NOT EXISTS payment_events (
   id TEXT NOT NULL UNIQUE,
   provider TEXT NOT NULL,
   provider_event_id TEXT NOT NULL,
-  payload TEXT NOT NULL,
-  UNIQUE (provider, provider_event_id)
+  payload TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS payment_refunds (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -430,6 +430,17 @@ CREATE TABLE IF NOT EXISTS saved_filters (
   payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_saved_filters_merchant ON saved_filters (merchant_id);
+-- Wave 12: mapped-import batches, unique per merchant on key+hash.
+CREATE TABLE IF NOT EXISTS order_import_batches (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  batch_key TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE (merchant_id, batch_key),
+  UNIQUE (merchant_id, content_hash)
+);
 CREATE TABLE IF NOT EXISTS usage_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
@@ -481,7 +492,8 @@ CREATE TABLE IF NOT EXISTS consumer_inbox (
   payload TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_consumer_inbox_canonical
-  ON consumer_inbox (provider, event_id) WHERE status != 'duplicate';
+  ON consumer_inbox (COALESCE(merchant_id, ''), provider, event_id)
+  WHERE status != 'duplicate';
 CREATE INDEX IF NOT EXISTS idx_consumer_inbox_merchant_seq
   ON consumer_inbox (merchant_id, seq);
 `;
@@ -771,8 +783,43 @@ export class SqliteRepository implements Repository {
       `CREATE INDEX IF NOT EXISTS idx_orders_merchant_branch
        ON orders (merchant_id, branch_id)`,
     );
+    // Wave 12: consumer-inbox / payment-event uniqueness is scoped
+    // per merchant. Legacy databases carry a global unique index
+    // (consumer_inbox) and a table-level UNIQUE (payment_events);
+    // drop/rebuild preserving every row and seq. Unattributed rows
+    // (merchant_id NULL) form their own scope via COALESCE.
+    const inboxIndex = this.db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_consumer_inbox_canonical'",
+    ).get() as any;
+    if (inboxIndex?.sql && !String(inboxIndex.sql).includes("COALESCE")) {
+      this.db.exec(`
+        DROP INDEX idx_consumer_inbox_canonical;
+        CREATE UNIQUE INDEX idx_consumer_inbox_canonical
+          ON consumer_inbox (COALESCE(merchant_id, ''), provider, event_id)
+          WHERE status != 'duplicate';`);
+    }
+    const paymentTable = this.db.prepare(
+      "SELECT sql FROM sqlite_master WHERE type='table' AND name='payment_events'",
+    ).get() as any;
+    if (paymentTable?.sql && /UNIQUE\s*\(\s*provider\s*,\s*provider_event_id\s*\)/i.test(String(paymentTable.sql))) {
+      this.db.exec(`
+        CREATE TABLE payment_events_new (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          provider TEXT NOT NULL,
+          provider_event_id TEXT NOT NULL,
+          payload TEXT NOT NULL
+        );
+        INSERT INTO payment_events_new (seq, id, provider, provider_event_id, payload)
+          SELECT seq, id, provider, provider_event_id, payload FROM payment_events;
+        DROP TABLE payment_events;
+        ALTER TABLE payment_events_new RENAME TO payment_events;`);
+    }
     // Wave 6: generated columns + hot-path composite indexes.
     applyWave6Indexes(this.db);
+    this.db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_events_merchant_provider_event
+        ON payment_events (COALESCE(merchant_id, ''), provider, provider_event_id);`);
     // Wave 8: per-merchant money source-key uniqueness at the
     // database layer too (cross-table uniqueness is checked in
     // assertSourceKeyFree before insert).
@@ -1943,6 +1990,19 @@ export class SqliteRepository implements Repository {
     );
   }
 
+  async getLastOrderEventByMerchant(
+    merchantId: string,
+  ): Promise<OrderStatusEvent | null> {
+    return parse<OrderStatusEvent>(
+      this.db
+        .prepare(
+          `SELECT payload FROM order_events
+           WHERE merchant_id = ? ORDER BY seq DESC LIMIT 1`,
+        )
+        .get(merchantId),
+    );
+  }
+
   async upsertDriverLocation(location: DriverLocation): Promise<void> {
     this.db
       .prepare(
@@ -2391,14 +2451,26 @@ export class SqliteRepository implements Repository {
   async getPaymentEventByProviderId(
     provider: string,
     providerEventId: string,
+    merchantId?: string | null,
   ): Promise<PaymentEventRecord | null> {
+    if (merchantId === undefined) {
+      return parse<PaymentEventRecord>(
+        this.db
+          .prepare(
+            `SELECT payload FROM payment_events
+             WHERE provider = ? AND provider_event_id = ? ORDER BY seq LIMIT 1`,
+          )
+          .get(provider, providerEventId),
+      );
+    }
     return parse<PaymentEventRecord>(
       this.db
         .prepare(
           `SELECT payload FROM payment_events
-           WHERE provider = ? AND provider_event_id = ?`,
+           WHERE COALESCE(merchant_id, '') = ?
+             AND provider = ? AND provider_event_id = ?`,
         )
-        .get(provider, providerEventId),
+        .get(merchantId ?? "", provider, providerEventId),
     );
   }
   async listPaymentEvents(): Promise<PaymentEventRecord[]> {
@@ -2808,6 +2880,7 @@ export class SqliteRepository implements Repository {
       const existing = await this.getConsumerInboxEntryByProviderEvent(
         entry.provider,
         entry.eventId,
+        entry.merchantId ?? null,
       );
       if (existing) {
         throw new DomainError(
@@ -2838,13 +2911,23 @@ export class SqliteRepository implements Repository {
   async getConsumerInboxEntryByProviderEvent(
     provider: string,
     eventId: string,
+    merchantId?: string | null,
   ): Promise<ConsumerInboxEntry | null> {
+    if (merchantId === undefined) {
+      return parse<ConsumerInboxEntry>(
+        this.db
+          .prepare(
+            "SELECT payload FROM consumer_inbox WHERE provider = ? AND event_id = ? AND status != 'duplicate' ORDER BY seq LIMIT 1",
+          )
+          .get(provider, eventId),
+      );
+    }
     return parse<ConsumerInboxEntry>(
       this.db
         .prepare(
-          "SELECT payload FROM consumer_inbox WHERE provider = ? AND event_id = ? AND status != 'duplicate' LIMIT 1",
+          "SELECT payload FROM consumer_inbox WHERE COALESCE(merchant_id, '') = ? AND provider = ? AND event_id = ? AND status != 'duplicate' LIMIT 1",
         )
-        .get(provider, eventId),
+        .get(merchantId ?? "", provider, eventId),
     );
   }
   async listConsumerInboxEntriesByMerchant(
@@ -2856,6 +2939,46 @@ export class SqliteRepository implements Repository {
           "SELECT payload FROM consumer_inbox WHERE merchant_id = ? ORDER BY seq",
         )
         .all(merchantId),
+    );
+  }
+  async insertOrderImportBatch(batch: OrderImportBatch): Promise<void> {
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO order_import_batches
+             (id, merchant_id, batch_key, content_hash, payload)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(batch.id, batch.merchantId, batch.batchKey, batch.contentHash, payloadOf(batch));
+    } catch {
+      throw new DomainError(
+        "DUPLICATE_IMPORT_BATCH",
+        "This import batch was already committed for this merchant",
+      );
+    }
+  }
+  async getOrderImportBatchByKey(
+    merchantId: string,
+    batchKey: string,
+  ): Promise<OrderImportBatch | null> {
+    return parse<OrderImportBatch>(
+      this.db
+        .prepare(
+          "SELECT payload FROM order_import_batches WHERE merchant_id = ? AND batch_key = ?",
+        )
+        .get(merchantId, batchKey),
+    );
+  }
+  async getOrderImportBatchByContentHash(
+    merchantId: string,
+    contentHash: string,
+  ): Promise<OrderImportBatch | null> {
+    return parse<OrderImportBatch>(
+      this.db
+        .prepare(
+          "SELECT payload FROM order_import_batches WHERE merchant_id = ? AND content_hash = ?",
+        )
+        .get(merchantId, contentHash),
     );
   }
   private upsertCustomerAddress(entity: { id: string; merchantId: string }): void {

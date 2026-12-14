@@ -201,6 +201,8 @@ export const DEFAULT_RATE_LIMITS: Record<string, RateLimitRule> = {
   // Wave 3: MFA code guessing + payment webhook floods (G-32/G-31).
   mfa: { limit: 10, windowMs: 5 * 60 * 1000 },
   paymentWebhook: { limit: 120, windowMs: 60 * 1000 },
+  // Wave 12 proposal: analytics is the heaviest read; cap polling.
+  analytics: { limit: 30, windowMs: 60 * 1000 },
 };
 
 /**

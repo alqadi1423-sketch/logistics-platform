@@ -457,7 +457,7 @@ paths:
           text/csv:
             schema: { type: string }
       responses:
-        "201": { description: "{imported, orderIds}" }
+        "201": { description: "{imported, orderIds, duplicate, batchId, batchKey, contentHash}" }
         "400": { description: Row-numbered errors; nothing imported }
   /merchants/{merchantId}/drivers/{driverId}/cod-summary:
     parameters:
@@ -1502,6 +1502,8 @@ paths:
                 defaults: { type: object, additionalProperties: { type: string }, description: "Fallbacks for unmapped/empty canonical fields" }
                 codAmountUnit: { type: string, enum: [minor, major], default: minor }
                 weightUnit: { type: string, enum: [grams, kilograms], default: grams }
+                batchKey: { type: string }
+                previewToken: { type: string }
       responses:
         "200": { description: "{preview: {headers, rowCount, suggestedMapping, mapping, sample, errors, valid}}" }
         "400": { description: Validation error }
@@ -1528,8 +1530,10 @@ paths:
                 defaults: { type: object, additionalProperties: { type: string } }
                 codAmountUnit: { type: string, enum: [minor, major], default: minor }
                 weightUnit: { type: string, enum: [grams, kilograms], default: grams }
+                batchKey: { type: string }
+                previewToken: { type: string }
       responses:
-        "201": { description: "{imported, orderIds}" }
+        "201": { description: "{imported, orderIds, duplicate, batchId, batchKey, contentHash}" }
         "400": { description: "Validation error with row-numbered errors; nothing imported" }
         "401": { description: Unauthorized }
         "403": { description: Forbidden (role/tenant) }
@@ -3076,14 +3080,14 @@ paths:
         "429": { description: Rate limited }
   /merchants/{merchantId}/audit/verify:
     get:
-      summary: Verify the audit hash chain for this merchant (manager only)
+      summary: Verify audit + order-event hash chains for this merchant (manager only)
       parameters:
         - name: merchantId
           in: path
           required: true
           schema: { type: string }
       responses:
-        "200": { description: "{verification}" }
+        "200": { description: "{verification, orderEventVerification}" }
         "400": { description: Validation error }
         "401": { description: Unauthorized }
         "403": { description: Forbidden (role/tenant) }

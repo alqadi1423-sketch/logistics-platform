@@ -225,10 +225,14 @@ linearly with total merchant history, not window size:
   `listOrdersByMerchant` above (~99ms for 10,000 rows alone).
 - Hard bounds today: window at most 366 days (400 beyond),
   manager-of-that-merchant only (staff/driver/other tenant/admin
-  refused), no phone identity in the output. There is **no**
-  analytics-specific rate limit or result cache: a manager
-  polling analytics in a loop burns shared CPU proportional to
-  their own history. Acceptable at Pilot scale (one merchant,
+  refused), no phone identity in the output. Wave 12 added a
+  dedicated analytics rate limit (proposal default 30/min/IP,
+  `ANALYTICS_RATE_LIMIT_PER_MINUTE`) and a result cache (proposal
+  TTL 60s, `ANALYTICS_CACHE_TTL_SECONDS`, 0=off) invalidated by
+  that merchant's order events. Measured 2026-12-14, 1,000-order
+  merchant: before p50 34.3ms; after cold p50 32.1ms, cached
+  p50 0.11ms (n=10 each). The cold scan is unchanged. Acceptable
+  at Pilot scale (one merchant,
   <=2,000 orders/day per SPEC 9.1 implies the scan reaches
   10,000 orders in the first week and ~700,000 in a year, where
   this design would cost seconds per call and must be replaced).

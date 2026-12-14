@@ -716,6 +716,9 @@ export interface OrderStatusEvent {
    * null/absent for other transitions and pre-Wave-1 events.
    */
   reasonCode?: OrderReasonCode | null;
+  /** Wave 12: per-merchant hash chain (like audit); absent = legacy. */
+  prevHash?: string | null;
+  hash?: string;
   at: string;
 }
 
@@ -858,8 +861,11 @@ export type ConsumerInboxStatus =
 
 /**
  * Wave 9 (idempotent consumer inbox): one inbound provider/webhook
- * event as seen by a consumer. The canonical entry is unique on
- * (provider, eventId); a redelivery of an already-final entry is
+ * event as seen by a consumer. Wave 12: the canonical entry is
+ * unique per merchant on (merchantId, provider, eventId) — the same
+ * provider event id under two merchants is two events; unattributed
+ * (merchantId null) rows form their own scope. A redelivery of an
+ * already-final entry is
  * recorded as a separate `duplicate` row (exempt from that
  * uniqueness) and is never re-applied. Only a SHA-256 hash of the
  * payload is stored — never the payload, secrets, or PII.
@@ -877,6 +883,24 @@ export interface ConsumerInboxEntry {
   detail: string | null;
   receivedAt: string;
   processedAt: string | null;
+}
+
+/**
+ * Wave 12: one committed column-mapping import batch. Unique per
+ * merchant on batchKey and on contentHash, so re-committing the
+ * same file (even without externalRef values) is reported as a
+ * duplicate instead of creating the orders twice.
+ */
+export interface OrderImportBatch {
+  id: string;
+  merchantId: string;
+  batchKey: string;
+  contentHash: string;
+  rowCount: number;
+  imported: number;
+  orderIds: string[];
+  createdBy: string;
+  createdAt: string;
 }
 
 export type HandoverAckStatus = "pending" | "acknowledged" | "disputed";

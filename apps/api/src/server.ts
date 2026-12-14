@@ -858,6 +858,10 @@ export function createApp(options: AppOptions = {}): any {
       options.sellerVatNumber ?? config?.sellerVatNumber ?? null,
     paymentProvider:
       options.paymentProvider ?? config?.paymentProvider ?? null,
+    analyticsCacheTtlMs:
+      config?.analyticsCacheTtlSeconds !== undefined
+        ? config.analyticsCacheTtlSeconds * 1000
+        : undefined,
     // Wave 4 retention: expired reset/verification tokens live in
     // the auth store; the domain purge calls this hook (scoped).
     authTokenRetention: ({ dryRun, nowMs, userIds }) =>
@@ -889,6 +893,7 @@ export function createApp(options: AppOptions = {}): any {
     ...(config ? {
       merchant: { limit: config.rateLimitPerMerchantPerMinute, windowMs: 60000 },
       user: { limit: config.rateLimitPerUserPerMinute, windowMs: 60000 },
+      analytics: { limit: config.analyticsRateLimitPerMinute, windowMs: 60000 },
     } : {}),
     ...(options.rateLimits ?? {}),
   });
@@ -2990,6 +2995,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/analytics$/,
       auth: true,
+      rateLimit: "analytics",
       handler: async ({ actorId, params, query }) => ({
         body: {
           analytics: await service.merchantAnalytics(
@@ -3009,7 +3015,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/import\/preview$/,
       auth: true,
-      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit"],
+      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit", "batchKey", "previewToken"],
       maxBodyBytes: MAX_IMPORT_BODY_BYTES,
       handler: async ({ actorId, params, body }) => ({
         body: {
@@ -3025,7 +3031,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/import\/commit$/,
       auth: true,
-      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit"],
+      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit", "batchKey", "previewToken"],
       maxBodyBytes: MAX_IMPORT_BODY_BYTES,
       handler: async ({ actorId, params, body }) => {
         try {
@@ -3845,7 +3851,7 @@ export function createApp(options: AppOptions = {}): any {
         const webhook = await service.replaceWebhookSecret(actorId, params.merchantId, params.webhookId, storedSecret);
         return { body: { webhook, secret } };
       } },
-    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit\/verify$/, auth: true, handler: async ({actorId,params}) => ({ body: { verification: await service.verifyAuditChain(actorId, params.merchantId) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit\/verify$/, auth: true, handler: async ({actorId,params}) => ({ body: { verification: await service.verifyAuditChain(actorId, params.merchantId), orderEventVerification: await service.verifyOrderEventChain(actorId, params.merchantId) } }) },
     { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit\/export$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.exportAuditLog(actorId, params.merchantId) }) },
     { method: "GET", pattern: /^\/admin\/audit\/verify$/, auth: true, handler: async ({actorId}) => ({ body: { verification: await service.verifyAuditChain(actorId) } }) },
     { method: "GET", pattern: /^\/admin\/audit\/export$/, auth: true, handler: async ({actorId}) => ({ body: await service.exportAuditLog(actorId) }) },
@@ -4771,6 +4777,9 @@ if (isMain) {
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);
     process.exit(1);
+  }
+  for (const warning of config.warnings) {
+    console.warn(`Configuration warning: ${warning}`);
   }
   const port = config.port;
   const databasePath = config.databasePath;

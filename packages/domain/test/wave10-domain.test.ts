@@ -114,12 +114,13 @@ test("generic inbox: non-payment event processed once, duplicate recorded, paylo
     }),
     /manager/,
   );
-  // Cross-tenant redelivery records under the caller, never leaks
-  // the owning merchant's entry.
+  // Wave 12: same provider/event under another merchant is that
+  // merchant's own event — processed, never a leak of the first.
   const cross = await c.service.recordConsumerInboxEvent(
     c.otherManager.id, c.other.id, input,
   );
-  assert.equal(cross.duplicate, true);
+  assert.equal(cross.duplicate, false);
+  assert.equal(cross.entry.status, "processed");
   assert.equal(cross.entry.merchantId, c.other.id);
 });
 
@@ -236,11 +237,14 @@ test("mapped import: preview suggests aliases, dry-run validates, commit convert
   assert.equal(first.pickupAddress, "Warehouse, Riyadh");
   assert.equal(first.items[0].quantity, 2);
 
-  // Re-commit is all-or-nothing on duplicate externalRef.
-  await assert.rejects(
-    c.service.commitMappedOrderImport(c.manager.id, c.merchant.id, input),
-    /nothing imported/,
+  // Wave 12: re-commit of the same file is a reported duplicate,
+  // not a second creation (externalRef path unchanged for new files).
+  const recommitted = await c.service.commitMappedOrderImport(
+    c.manager.id, c.merchant.id, input,
   );
+  assert.equal(recommitted.duplicate, true);
+  assert.equal(recommitted.imported, 0);
+  assert.deepEqual(recommitted.orderIds, committed.orderIds);
   assert.equal(
     (await c.service.listOrders(c.manager.id, c.merchant.id)).length, 2,
   );
