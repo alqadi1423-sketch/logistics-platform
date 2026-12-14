@@ -27,6 +27,7 @@ import {
   TenantIsolationError,
   ValidationError,
 } from "./errors.ts";
+import { CsvParseError, parseCsv } from "./csv.ts";
 import { isValidGeoPoint, type GeoPoint } from "./geo.ts";
 import { assertTransition, type OrderStatus } from "./order.ts";
 import type { Repository } from "./repository.ts";
@@ -169,6 +170,125 @@ export interface DailyReport {
   drivers: DriverDailyStats[];
 }
 
+
+export interface DriverWeeklyStats {
+  driverId: string;
+  driverName: string;
+  delivered: number;
+  failed: number;
+  returned: number;
+  codCollectedMinor: number;
+  codHandedOverMinor: number;
+  /** Cumulative collected-minus-handed-over through the week end. */
+  codOutstandingMinor: number;
+}
+
+/**
+ * Pilot weekly metrics (Phase E) for the 7-day UTC window starting at
+ * weekStart (inclusive) — weekEnd is the last day, inclusive. Outcome
+ * counts are distinct orders reaching that status inside the window;
+ * medians are over orders delivered inside the window (null when
+ * none). COD collected/handed-over are inside the window;
+ * codOutstandingMinor is the cumulative position at week end.
+ * Failure reasons come from each failed order's last failed event in
+ * the window ("unspecified" when the driver gave no note).
+ */
+export interface WeeklyReport {
+  merchantId: string;
+  weekStart: string;
+  weekEnd: string;
+  ordersCreated: number;
+  delivered: number;
+  failed: number;
+  returned: number;
+  cancelled: number;
+  /** delivered / (delivered + failed + returned); 0 when no outcomes. */
+  deliverySuccessRate: number;
+  medianAssignedToDeliveredMinutes: number | null;
+  medianCreatedToDeliveredMinutes: number | null;
+  codCollectedMinor: number;
+  codHandedOverMinor: number;
+  codOutstandingMinor: number;
+  pendingReturns: number;
+  failureReasons: { reason: string; count: number }[];
+  drivers: DriverWeeklyStats[];
+}
+
+/** One export row; deliberately contains no tokens or hashes. */
+export interface OrderExportRow {
+  id: string;
+  createdAt: string;
+  updatedAt: string;
+  status: OrderStatus;
+  customerName: string;
+  customerPhone: string;
+  pickupAddress: string;
+  dropoffAddress: string;
+  pickupLat: number | null;
+  pickupLng: number | null;
+  dropoffLat: number | null;
+  dropoffLng: number | null;
+  items: string;
+  weightGrams: number | null;
+  codAmountMinor: number;
+  driverId: string | null;
+  driverName: string | null;
+}
+
+/** Unified COD settlement export row (collection or handover). */
+export interface SettlementExportRow {
+  recordType: "collection" | "handover";
+  id: string;
+  at: string;
+  driverId: string;
+  driverName: string | null;
+  orderId: string | null;
+  expectedMinor: number | null;
+  collectedMinor: number | null;
+  outstandingMinor: number | null;
+  partial: boolean | null;
+  amountMinor: number | null;
+  note: string | null;
+}
+
+export interface ImportRowError {
+  /** 1-based CSV line number (the header is line 1). */
+  row: number;
+  message: string;
+}
+
+/** CSV import failed validation; nothing was imported. */
+export class OrderImportError extends ValidationError {
+  errors: ImportRowError[];
+  constructor(errors: ImportRowError[]) {
+    super(`Order import failed with ${errors.length} error(s); nothing imported`);
+    this.name = "OrderImportError";
+    this.errors = errors;
+  }
+}
+
+export const MAX_IMPORT_ROWS = 500;
+
+/** Documented CSV import columns (Phase E). Required first. */
+export const ORDER_IMPORT_COLUMNS = {
+  required: [
+    "customerName",
+    "customerPhone",
+    "pickupAddress",
+    "dropoffAddress",
+    "itemDescription",
+  ],
+  optional: [
+    "itemQuantity",
+    "weightGrams",
+    "codAmountMinor",
+    "pickupLat",
+    "pickupLng",
+    "dropoffLat",
+    "dropoffLng",
+  ],
+} as const;
+
 /**
  * Phase 1 core: merchants (tenants), users/roles, drivers, and the
  * order lifecycle.
@@ -223,6 +343,7 @@ export class LogisticsService {
       "markOrderReturned",
       "confirmReturnReceipt",
       "markEmailVerified",
+      "importOrders",
     ] as const;
     for (const name of mutating) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -393,6 +514,15 @@ export class LogisticsService {
         `Role ${actor.role} cannot create orders`,
       );
     }
+    return this.createOrderInternal(actor, merchantId, input);
+  }
+
+  /**
+   * Validates a create-order input and returns the normalized fields.
+   * Shared by createOrder and the CSV import (Phase E) so an imported
+   * row is held to exactly the same rules as an API-created order.
+   */
+  private validateCreateOrderInput(input: CreateOrderInput) {
     const codAmountMinor = input.codAmountMinor ?? 0;
     if (
       !Number.isInteger(codAmountMinor) ||
@@ -441,19 +571,7 @@ export class LogisticsService {
       }
       return { description, quantity: item.quantity };
     });
-    const pickupLocation = optionalGeoPoint(
-      input.pickupLocation,
-      "pickupLocation",
-    );
-    const dropoffLocation = optionalGeoPoint(
-      input.dropoffLocation,
-      "dropoffLocation",
-    );
-    const at = this.now();
-    const confirmationCode = this.confirmationCodeGen();
-    const order: Order = {
-      id: this.idGen(),
-      merchantId,
+    return {
       customerName: requireText(input.customerName, "customerName", LIMITS.name),
       customerPhone: requirePhone(input.customerPhone, "customerPhone"),
       pickupAddress: requireText(
@@ -466,11 +584,29 @@ export class LogisticsService {
         "dropoffAddress",
         LIMITS.address,
       ),
-      pickupLocation,
-      dropoffLocation,
+      pickupLocation: optionalGeoPoint(input.pickupLocation, "pickupLocation"),
+      dropoffLocation: optionalGeoPoint(
+        input.dropoffLocation,
+        "dropoffLocation",
+      ),
       items,
       weightGrams: input.weightGrams ?? null,
       codAmountMinor,
+    };
+  }
+
+  private async createOrderInternal(
+    actor: User,
+    merchantId: string,
+    input: CreateOrderInput,
+  ): Promise<Order> {
+    const fields = this.validateCreateOrderInput(input);
+    const at = this.now();
+    const confirmationCode = this.confirmationCodeGen();
+    const order: Order = {
+      id: this.idGen(),
+      merchantId,
+      ...fields,
       status: "new",
       driverId: null,
       trackingToken: this.trackingTokenGen(),
@@ -1385,6 +1521,450 @@ export class LogisticsService {
     };
   }
 
+
+  // ---- pilot metrics, export, import (phase E) -------------------------
+
+  /**
+   * Weekly pilot metrics for the 7-day UTC window starting weekStart.
+   * Merchant manager or platform admin only (staff/drivers excluded:
+   * this is the owner-level review number set).
+   */
+  async weeklyReport(
+    actorId: string,
+    merchantId: string,
+    weekStart: string,
+  ): Promise<WeeklyReport> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    if (!isRealCalendarDate(weekStart)) {
+      throw new ValidationError("weekStart must be a real YYYY-MM-DD date");
+    }
+    const startMs = Date.parse(`${weekStart}T00:00:00.000Z`);
+    const endMs = startMs + 7 * 24 * 60 * 60 * 1000;
+    const weekEnd = new Date(endMs - 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const inWindow = (iso: string) => {
+      const ms = Date.parse(iso);
+      return ms >= startMs && ms < endMs;
+    };
+    const throughWindow = (iso: string) => Date.parse(iso) < endMs;
+
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const returns = await this.repo.listOrderReturnsByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const orderById = new Map(orders.map((order) => [order.id, order]));
+
+    const outcomeIds = (status: OrderStatus) =>
+      new Set(
+        events
+          .filter((event) => event.toStatus === status && inWindow(event.at))
+          .map((event) => event.orderId),
+      );
+    const deliveredIds = outcomeIds("delivered");
+    const failedIds = outcomeIds("failed");
+    const returnedIds = outcomeIds("returned");
+    const cancelledIds = outcomeIds("cancelled");
+    const outcomes = deliveredIds.size + failedIds.size + returnedIds.size;
+
+    // Delivery durations for orders delivered in the window. The
+    // assigned leg starts at the last assignment before delivery
+    // (reassignment restarts the leg the delivering driver owned).
+    const assignedMinutes: number[] = [];
+    const createdMinutes: number[] = [];
+    for (const orderId of deliveredIds) {
+      const order = orderById.get(orderId);
+      const deliveredEvent = events
+        .filter(
+          (event) =>
+            event.orderId === orderId &&
+            event.toStatus === "delivered" &&
+            inWindow(event.at),
+        )
+        .sort((a, b) => a.at.localeCompare(b.at))[0];
+      if (!order || !deliveredEvent) continue;
+      const deliveredMs = Date.parse(deliveredEvent.at);
+      createdMinutes.push((deliveredMs - Date.parse(order.createdAt)) / 60000);
+      const assignedEvent = events
+        .filter(
+          (event) =>
+            event.orderId === orderId &&
+            event.toStatus === "assigned" &&
+            Date.parse(event.at) <= deliveredMs,
+        )
+        .sort((a, b) => b.at.localeCompare(a.at))[0];
+      if (assignedEvent) {
+        assignedMinutes.push(
+          (deliveredMs - Date.parse(assignedEvent.at)) / 60000,
+        );
+      }
+    }
+
+    const sumMinor = <T,>(
+      rows: T[],
+      pick: (row: T) => number,
+      when: (row: T) => boolean,
+    ) => rows.filter(when).reduce((sum, row) => sum + pick(row), 0);
+    const codCollectedMinor = sumMinor(
+      collections,
+      (c) => c.collectedMinor,
+      (c) => inWindow(c.at),
+    );
+    const codHandedOverMinor = sumMinor(
+      handovers,
+      (h) => h.amountMinor,
+      (h) => inWindow(h.at),
+    );
+    const codOutstandingMinor =
+      sumMinor(collections, (c) => c.collectedMinor, (c) =>
+        throughWindow(c.at),
+      ) -
+      sumMinor(handovers, (h) => h.amountMinor, (h) => throughWindow(h.at));
+
+    // Failure reasons: last failed event per failed order in window.
+    const reasonCounts = new Map<string, number>();
+    for (const orderId of failedIds) {
+      const lastFailed = events
+        .filter(
+          (event) =>
+            event.orderId === orderId &&
+            event.toStatus === "failed" &&
+            inWindow(event.at),
+        )
+        .sort((a, b) => b.at.localeCompare(a.at))[0];
+      const reason = lastFailed?.note?.trim() || "unspecified";
+      reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
+    }
+    const failureReasons = [...reasonCounts.entries()]
+      .map(([reason, count]) => ({ reason, count }))
+      .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+
+    const countForDriver = (ids: Set<string>, driverId: string) =>
+      [...ids].filter((orderId) => orderById.get(orderId)?.driverId === driverId)
+        .length;
+    const driverStats: DriverWeeklyStats[] = drivers.map((driver) => {
+      const collected = sumMinor(
+        collections,
+        (c) => c.collectedMinor,
+        (c) => c.driverId === driver.id && inWindow(c.at),
+      );
+      const handed = sumMinor(
+        handovers,
+        (h) => h.amountMinor,
+        (h) => h.driverId === driver.id && inWindow(h.at),
+      );
+      const outstanding =
+        sumMinor(
+          collections,
+          (c) => c.collectedMinor,
+          (c) => c.driverId === driver.id && throughWindow(c.at),
+        ) -
+        sumMinor(
+          handovers,
+          (h) => h.amountMinor,
+          (h) => h.driverId === driver.id && throughWindow(h.at),
+        );
+      return {
+        driverId: driver.id,
+        driverName: driver.name,
+        delivered: countForDriver(deliveredIds, driver.id),
+        failed: countForDriver(failedIds, driver.id),
+        returned: countForDriver(returnedIds, driver.id),
+        codCollectedMinor: collected,
+        codHandedOverMinor: handed,
+        codOutstandingMinor: outstanding,
+      };
+    });
+
+    return {
+      merchantId,
+      weekStart,
+      weekEnd,
+      ordersCreated: orders.filter((order) => inWindow(order.createdAt))
+        .length,
+      delivered: deliveredIds.size,
+      failed: failedIds.size,
+      returned: returnedIds.size,
+      cancelled: cancelledIds.size,
+      deliverySuccessRate: outcomes === 0 ? 0 : deliveredIds.size / outcomes,
+      medianAssignedToDeliveredMinutes: median(assignedMinutes),
+      medianCreatedToDeliveredMinutes: median(createdMinutes),
+      codCollectedMinor,
+      codHandedOverMinor,
+      codOutstandingMinor,
+      pendingReturns: returns.filter(
+        (orderReturn) => orderReturn.status === "pending",
+      ).length,
+      failureReasons,
+      drivers: driverStats,
+    };
+  }
+
+  /** Manager-only order export rows, oldest first, no secrets. */
+  async exportOrders(
+    actorId: string,
+    merchantId: string,
+  ): Promise<OrderExportRow[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const driverName = new Map(drivers.map((d) => [d.id, d.name]));
+    return orders
+      .slice()
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((order) => ({
+        id: order.id,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+        status: order.status,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        pickupAddress: order.pickupAddress,
+        dropoffAddress: order.dropoffAddress,
+        pickupLat: order.pickupLocation?.lat ?? null,
+        pickupLng: order.pickupLocation?.lng ?? null,
+        dropoffLat: order.dropoffLocation?.lat ?? null,
+        dropoffLng: order.dropoffLocation?.lng ?? null,
+        items: order.items
+          .map((item) => `${item.description} x${item.quantity}`)
+          .join("; "),
+        weightGrams: order.weightGrams,
+        codAmountMinor: order.codAmountMinor,
+        driverId: order.driverId,
+        driverName: order.driverId
+          ? (driverName.get(order.driverId) ?? null)
+          : null,
+      }));
+  }
+
+  /** Manager-only COD settlement export rows, oldest first. */
+  async exportSettlements(
+    actorId: string,
+    merchantId: string,
+  ): Promise<SettlementExportRow[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const driverName = new Map(drivers.map((d) => [d.id, d.name]));
+    const rows: SettlementExportRow[] = [
+      ...collections.map((c) => ({
+        recordType: "collection" as const,
+        id: c.id,
+        at: c.at,
+        driverId: c.driverId,
+        driverName: driverName.get(c.driverId) ?? null,
+        orderId: c.orderId,
+        expectedMinor: c.expectedMinor,
+        collectedMinor: c.collectedMinor,
+        outstandingMinor: c.outstandingMinor,
+        partial: c.partial,
+        amountMinor: null,
+        note: null,
+      })),
+      ...handovers.map((h) => ({
+        recordType: "handover" as const,
+        id: h.id,
+        at: h.at,
+        driverId: h.driverId,
+        driverName: driverName.get(h.driverId) ?? null,
+        orderId: null,
+        expectedMinor: null,
+        collectedMinor: null,
+        outstandingMinor: null,
+        partial: null,
+        amountMinor: h.amountMinor,
+        note: h.note,
+      })),
+    ];
+    return rows.sort((a, b) => a.at.localeCompare(b.at));
+  }
+
+  /**
+   * Bulk order import from CSV text (Phase E). Manager only.
+   * All-or-nothing: every row is validated first and any error
+   * (reported with its CSV line number) imports nothing. Columns:
+   * required customerName, customerPhone, pickupAddress,
+   * dropoffAddress, itemDescription; optional itemQuantity (1),
+   * weightGrams, codAmountMinor (0, halalas), pickupLat/Lng,
+   * dropoffLat/Lng (each pair together or neither). One item per
+   * row. At most MAX_IMPORT_ROWS data rows.
+   */
+  async importOrders(
+    actorId: string,
+    merchantId: string,
+    csvText: string,
+  ): Promise<{ imported: number; orderIds: string[] }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    let records;
+    try {
+      records = parseCsv(csvText);
+    } catch (error) {
+      if (error instanceof CsvParseError) {
+        throw new OrderImportError([{ row: error.row, message: error.message }]);
+      }
+      throw error;
+    }
+    if (records.length === 0) {
+      throw new OrderImportError([
+        { row: 1, message: "CSV is empty; a header row is required" },
+      ]);
+    }
+    const header = records[0].cells.map((cell) => cell.trim());
+    const allowed = new Set<string>([
+      ...ORDER_IMPORT_COLUMNS.required,
+      ...ORDER_IMPORT_COLUMNS.optional,
+    ]);
+    const headerErrors: ImportRowError[] = [];
+    const seen = new Set<string>();
+    for (const column of header) {
+      if (!allowed.has(column)) {
+        headerErrors.push({
+          row: 1,
+          message: `Unknown column: ${column || "(empty)"}`,
+        });
+      } else if (seen.has(column)) {
+        headerErrors.push({ row: 1, message: `Duplicate column: ${column}` });
+      }
+      seen.add(column);
+    }
+    for (const column of ORDER_IMPORT_COLUMNS.required) {
+      if (!seen.has(column)) {
+        headerErrors.push({
+          row: 1,
+          message: `Missing required column: ${column}`,
+        });
+      }
+    }
+    if (headerErrors.length > 0) {
+      throw new OrderImportError(headerErrors);
+    }
+    const dataRecords = records.slice(1);
+    if (dataRecords.length === 0) {
+      throw new OrderImportError([
+        { row: 1, message: "CSV has a header but no order rows" },
+      ]);
+    }
+    if (dataRecords.length > MAX_IMPORT_ROWS) {
+      throw new OrderImportError([
+        {
+          row: 1,
+          message: `Too many rows: ${dataRecords.length} (max ${MAX_IMPORT_ROWS})`,
+        },
+      ]);
+    }
+
+    const errors: ImportRowError[] = [];
+    const inputs: CreateOrderInput[] = [];
+    for (const record of dataRecords) {
+      if (record.cells.length !== header.length) {
+        errors.push({
+          row: record.row,
+          message: `Expected ${header.length} fields, got ${record.cells.length}`,
+        });
+        continue;
+      }
+      const value = (column: string) => {
+        const index = header.indexOf(column);
+        return index === -1 ? "" : record.cells[index].trim();
+      };
+      try {
+        const input: CreateOrderInput = {
+          customerName: value("customerName"),
+          customerPhone: value("customerPhone"),
+          pickupAddress: value("pickupAddress"),
+          dropoffAddress: value("dropoffAddress"),
+          items: [
+            {
+              description: value("itemDescription"),
+              quantity: parseOptionalInteger(
+                value("itemQuantity"),
+                "itemQuantity",
+                1,
+              ),
+            },
+          ],
+          weightGrams:
+            value("weightGrams") === ""
+              ? null
+              : parseOptionalInteger(value("weightGrams"), "weightGrams", 0),
+          codAmountMinor: parseOptionalInteger(
+            value("codAmountMinor"),
+            "codAmountMinor",
+            0,
+          ),
+          pickupLocation: parseOptionalPoint(
+            value("pickupLat"),
+            value("pickupLng"),
+            "pickup",
+          ),
+          dropoffLocation: parseOptionalPoint(
+            value("dropoffLat"),
+            value("dropoffLng"),
+            "dropoff",
+          ),
+        };
+        // Same validation as a single API-created order.
+        this.validateCreateOrderInput(input);
+        inputs.push(input);
+      } catch (error) {
+        errors.push({
+          row: record.row,
+          message:
+            error instanceof Error ? error.message : "Invalid row",
+        });
+      }
+    }
+    if (errors.length > 0) {
+      throw new OrderImportError(errors);
+    }
+    const orderIds: string[] = [];
+    for (const input of inputs) {
+      const order = await this.createOrderInternal(actor, merchantId, input);
+      orderIds.push(order.id);
+    }
+    return { imported: orderIds.length, orderIds };
+  }
+
+  /** Merchant's own manager only (export/import). */
+  private async requireMerchantManager(
+    actorId: string,
+    merchantId: string,
+  ): Promise<User> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager") {
+      throw new ForbiddenError("Only a merchant manager can do this");
+    }
+    return actor;
+  }
+
+  /** Merchant's own manager, or the platform admin (weekly metrics). */
+  private async requireManagerOrPlatformAdmin(
+    actorId: string,
+    merchantId: string,
+  ): Promise<User> {
+    await this.requireMerchant(merchantId);
+    const actor = await this.requireActor(actorId);
+    if (actor.role === "platform_admin") {
+      return actor;
+    }
+    if (actor.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Actor does not belong to this merchant",
+      );
+    }
+    if (actor.role !== "merchant_manager") {
+      throw new ForbiddenError(
+        "Only a merchant manager or platform admin can read weekly metrics",
+      );
+    }
+    return actor;
+  }
+
   private async createReturnRecord(
     order: Order,
     reportedBy: string,
@@ -1685,6 +2265,47 @@ function requirePhone(value: string, field = "phone"): string {
     throw new ValidationError(`${field} must be a valid phone number`);
   }
   return phone;
+}
+
+
+function median(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sorted = values.slice().sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1
+    ? sorted[mid]
+    : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/** Strict integer cell: empty yields the fallback, junk is an error. */
+function parseOptionalInteger(
+  value: string,
+  field: string,
+  fallback: number,
+): number {
+  if (value === "") return fallback;
+  if (!/^-?\d+$/.test(value)) {
+    throw new ValidationError(`${field} must be an integer`);
+  }
+  return Number(value);
+}
+
+function parseOptionalPoint(
+  lat: string,
+  lng: string,
+  field: string,
+): GeoPoint | null {
+  if (lat === "" && lng === "") return null;
+  if (lat === "" || lng === "") {
+    throw new ValidationError(
+      `${field}Lat and ${field}Lng must be given together`,
+    );
+  }
+  const point = { lat: Number(lat), lng: Number(lng) };
+  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) {
+    throw new ValidationError(`${field} coordinates must be numbers`);
+  }
+  return point;
 }
 
 function isRealCalendarDate(date: string): boolean {

@@ -15,7 +15,9 @@ import {
   haversineMeters,
   LogisticsService,
   navigationUrl,
+  OrderImportError,
   SqliteRepository,
+  toCsv,
 } from "../../../packages/domain/src/index.ts";
 import {
   createNotificationWorker,
@@ -53,6 +55,8 @@ import {
 const MAX_BODY_BYTES = 64 * 1024;
 /** Deliver route carries a base64 proof photo; decoded cap below. */
 const MAX_DELIVER_BODY_BYTES = 2_500_000;
+/** CSV order import (Phase E): 500 rows fit comfortably. */
+const MAX_IMPORT_BODY_BYTES = 1_000_000;
 const MAX_PROOF_PHOTO_BYTES = 1_500_000;
 const MAX_ID_LENGTH = 128;
 const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -219,6 +223,46 @@ async function readJsonBody(
   return parsed as Record<string, any>;
 }
 
+/** Raw text body for the CSV import route (Phase E). */
+async function readTextBody(req: any, maxBytes: number): Promise<string> {
+  const contentType = String(req.headers["content-type"] ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (contentType !== "text/csv" && contentType !== "text/plain") {
+    throw new HttpError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Request body must be text/csv",
+    );
+  }
+  const declaredLength = Number(req.headers["content-length"] ?? 0);
+  if (declaredLength > maxBytes) {
+    throw new HttpError(413, "PAYLOAD_TOO_LARGE", "Request body too large");
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) {
+      throw new HttpError(413, "PAYLOAD_TOO_LARGE", "Request body too large");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** CSV download response (BOM so Excel renders Arabic correctly). */
+function sendCsv(res: any, filename: string, csv: string): void {
+  const payload = "\uFEFF" + csv;
+  res.writeHead(200, {
+    "content-type": "text/csv; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+    "content-disposition": `attachment; filename="${filename}"`,
+  });
+  res.end(payload);
+}
+
 /** Rejects unknown keys in a nested object / array of objects. */
 function rejectUnknownKeys(
   value: unknown,
@@ -256,6 +300,8 @@ interface Route {
   bodyFields?: readonly string[];
   /** Body size cap override (deliver carries a base64 photo). */
   maxBodyBytes?: number;
+  /** "text" reads a raw CSV body instead of JSON (order import). */
+  bodyKind?: "json" | "text";
   handler: (
     ctx: any,
   ) => Promise<{ status?: number; body?: unknown; raw?: boolean }>;
@@ -1124,6 +1170,123 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Pilot weekly metrics (Phase E): manager/platform only.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/reports\/weekly$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        let weekStart = query.get("weekStart");
+        if (!weekStart) {
+          // Default: Monday of the current UTC week.
+          const now = new Date();
+          const monday = new Date(
+            Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+          );
+          monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
+          weekStart = monday.toISOString().slice(0, 10);
+        }
+        return {
+          body: {
+            report: await service.weeklyReport(
+              actorId,
+              params.merchantId,
+              weekStart,
+            ),
+          },
+        };
+      },
+    },
+    {
+      // Order export (Phase E): manager only, no tokens/hashes.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/export\/orders\.csv$/,
+      auth: true,
+      handler: async ({ actorId, params, res }) => {
+        const rows = await service.exportOrders(actorId, params.merchantId);
+        sendCsv(
+          res,
+          "orders.csv",
+          toCsv(
+            [
+              "id", "createdAt", "updatedAt", "status", "customerName",
+              "customerPhone", "pickupAddress", "dropoffAddress",
+              "pickupLat", "pickupLng", "dropoffLat", "dropoffLng",
+              "items", "weightGrams", "codAmountMinor", "driverId",
+              "driverName",
+            ],
+            rows.map((row) => [
+              row.id, row.createdAt, row.updatedAt, row.status,
+              row.customerName, row.customerPhone, row.pickupAddress,
+              row.dropoffAddress, row.pickupLat, row.pickupLng,
+              row.dropoffLat, row.dropoffLng, row.items, row.weightGrams,
+              row.codAmountMinor, row.driverId, row.driverName,
+            ]),
+          ),
+        );
+        return { raw: true };
+      },
+    },
+    {
+      // COD settlement export (Phase E): manager only.
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/export\/settlements\.csv$/,
+      auth: true,
+      handler: async ({ actorId, params, res }) => {
+        const rows = await service.exportSettlements(
+          actorId,
+          params.merchantId,
+        );
+        sendCsv(
+          res,
+          "settlements.csv",
+          toCsv(
+            [
+              "recordType", "id", "at", "driverId", "driverName",
+              "orderId", "expectedMinor", "collectedMinor",
+              "outstandingMinor", "partial", "amountMinor", "note",
+            ],
+            rows.map((row) => [
+              row.recordType, row.id, row.at, row.driverId, row.driverName,
+              row.orderId, row.expectedMinor, row.collectedMinor,
+              row.outstandingMinor, row.partial, row.amountMinor, row.note,
+            ]),
+          ),
+        );
+        return { raw: true };
+      },
+    },
+    {
+      // Bulk order import (Phase E): manager only, CSV text body,
+      // all-or-nothing with row-numbered errors.
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/import$/,
+      auth: true,
+      bodyKind: "text",
+      maxBodyBytes: MAX_IMPORT_BODY_BYTES,
+      handler: async ({ actorId, params, body }) => {
+        try {
+          const result = await service.importOrders(
+            actorId,
+            params.merchantId,
+            body,
+          );
+          return { status: 201, body: result };
+        } catch (error) {
+          if (error instanceof OrderImportError) {
+            return {
+              status: 400,
+              body: {
+                error: { code: "VALIDATION", message: error.message },
+                errors: error.errors,
+              },
+            };
+          }
+          throw error;
+        }
+      },
+    },
+    {
       // Proof photo file (Phase D). Authorized exactly like reading
       // the order: merchant members, or the assigned driver.
       method: "GET",
@@ -1482,9 +1645,11 @@ export function createApp(options: AppOptions = {}): any {
 
       const body =
         req.method === "POST" || req.method === "PUT" || req.method === "PATCH"
-          ? await readJsonBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
+          ? route.bodyKind === "text"
+            ? await readTextBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
+            : await readJsonBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
           : {};
-      if (route.bodyFields) {
+      if (route.bodyFields && route.bodyKind !== "text") {
         for (const key of Object.keys(body)) {
           if (!route.bodyFields.includes(key)) {
             throw new HttpError(400, "VALIDATION", `Unknown field: ${key}`);

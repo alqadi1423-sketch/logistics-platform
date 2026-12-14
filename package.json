@@ -11,7 +11,8 @@
     "test": "node --test \"packages/domain/test/*.test.ts\" \"apps/api/test/*.test.ts\"",
     "backup": "node apps/api/src/backup.ts",
     "backup:retention": "node scripts/backup.mjs",
-    "load:smoke": "node scripts/load-smoke.mjs"
+    "load:smoke": "node scripts/load-smoke.mjs",
+    "onboard": "node scripts/onboard-merchant.mjs"
   },
   "type": "module",
   "version": "0.1.0"
