@@ -293,6 +293,10 @@ export class SqliteRepository implements Repository {
       .run(driver.id, driver.merchantId, driver.userId, payloadOf(driver));
   }
 
+  async updateDriver(driver: Driver): Promise<void> {
+    await this.insertDriver(driver);
+  }
+
   async getDriver(id: string): Promise<Driver | null> {
     return parse<Driver>(
       this.db.prepare("SELECT payload FROM drivers WHERE id = ?").get(id),

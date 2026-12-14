@@ -1,14 +1,28 @@
 import { createServer } from "node:http";
-import { mkdirSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DomainError,
+  haversineMeters,
   LogisticsService,
+  navigationUrl,
   SqliteRepository,
 } from "../../../packages/domain/src/index.ts";
+import {
+  createNotificationWorker,
+  LogNotificationProvider,
+  type NotificationProvider,
+  type NotificationWorker,
+} from "./notifications.ts";
 import {
   AuthStore,
   RESET_TOKEN_TTL_MS,
@@ -37,6 +51,9 @@ import {
  */
 
 const MAX_BODY_BYTES = 64 * 1024;
+/** Deliver route carries a base64 proof photo; decoded cap below. */
+const MAX_DELIVER_BODY_BYTES = 2_500_000;
+const MAX_PROOF_PHOTO_BYTES = 1_500_000;
 const MAX_ID_LENGTH = 128;
 const ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 
@@ -57,7 +74,9 @@ const SECURITY_HEADERS: Record<string, string> = {
   "referrer-policy": "no-referrer",
   "x-frame-options": "DENY",
   "cross-origin-resource-policy": "same-origin",
-  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+  // Driver view (Phase D) needs camera capture + geolocation on
+  // this origin only; everything else stays denied.
+  "permissions-policy": "camera=(self), microphone=(), geolocation=(self)",
   "cache-control": "no-store",
 };
 
@@ -157,13 +176,16 @@ function sendError(res: any, status: number, code: string, message: string): voi
   sendJson(res, status, { error: { code, message } });
 }
 
-async function readJsonBody(req: any): Promise<Record<string, any>> {
+async function readJsonBody(
+  req: any,
+  maxBytes: number = MAX_BODY_BYTES,
+): Promise<Record<string, any>> {
   const contentType = String(req.headers["content-type"] ?? "")
     .split(";")[0]
     .trim()
     .toLowerCase();
   const declaredLength = Number(req.headers["content-length"] ?? 0);
-  if (declaredLength > MAX_BODY_BYTES) {
+  if (declaredLength > maxBytes) {
     throw new HttpError(413, "PAYLOAD_TOO_LARGE", "Request body too large");
   }
   if (declaredLength > 0 && contentType !== "application/json") {
@@ -177,7 +199,7 @@ async function readJsonBody(req: any): Promise<Record<string, any>> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_BODY_BYTES) {
+    if (size > maxBytes) {
       throw new HttpError(413, "PAYLOAD_TOO_LARGE", "Request body too large");
     }
     chunks.push(chunk);
@@ -218,6 +240,9 @@ function rejectUnknownKeys(
 /** Orders never expose the confirmation-code hash over HTTP. */
 function publicOrder(order: any): any {
   const { confirmationCodeHash, ...rest } = order;
+  // Normalize Phase D coordinates for pre-Phase-D stored orders.
+  rest.pickupLocation = rest.pickupLocation ?? null;
+  rest.dropoffLocation = rest.dropoffLocation ?? null;
   return rest;
 }
 
@@ -229,7 +254,11 @@ interface Route {
   rateLimit?: string;
   /** Allowlist of JSON body fields; anything else is rejected. */
   bodyFields?: readonly string[];
-  handler: (ctx: any) => Promise<{ status?: number; body: unknown }>;
+  /** Body size cap override (deliver carries a base64 photo). */
+  maxBodyBytes?: number;
+  handler: (
+    ctx: any,
+  ) => Promise<{ status?: number; body?: unknown; raw?: boolean }>;
 }
 
 export interface AppOptions {
@@ -256,6 +285,19 @@ export interface AppOptions {
   /** Dev-only token surfacing; refused in production (config.ts). */
   devAuthTokens?: boolean;
   sessionTtlMs?: number;
+  /**
+   * Proof-of-delivery photo directory. Default: `proofs/` next to
+   * the database file (a temp dir for :memory:). Config: PROOFS_DIR.
+   */
+  proofsDir?: string;
+  /**
+   * Notification provider instance (tests inject a fake), or
+   * "log"/"none". Default from config; without config, "none" so
+   * tests never drain the outbox implicitly.
+   */
+  notificationProvider?: NotificationProvider | "log" | "none";
+  publicBaseUrl?: string;
+  notificationRetryBaseMs?: number;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -296,6 +338,70 @@ export function createApp(options: AppOptions = {}): any {
   );
   sessionCleanup.unref?.();
 
+  // Proof-of-delivery photos (Phase D): files named by content hash
+  // under proofsDir; the order proof record stores `proofs/<hash>.<ext>`.
+  const proofsDir =
+    options.proofsDir ??
+    config?.proofsDir ??
+    (databasePath === ":memory:"
+      ? mkdtempSync(join(tmpdir(), "logistics-proofs-"))
+      : join(dirname(databasePath), "proofs"));
+  mkdirSync(proofsDir, { recursive: true });
+
+  // Idempotency keys for offline driver sync (Phase D). Persisted so
+  // a replay after a server restart still deduplicates. Only
+  // successful merchant/driver mutations are stored — never auth
+  // responses (they carry tokens/access keys). Pruned after 7 days.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+      actor_id TEXT NOT NULL,
+      key TEXT NOT NULL,
+      method TEXT NOT NULL,
+      path TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      status INTEGER NOT NULL,
+      response TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (actor_id, key)
+    );
+  `);
+  db.prepare("DELETE FROM idempotency_keys WHERE created_at < ?").run(
+    new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
+  );
+  // Serialize idempotent executions so two parallel replays of the
+  // same key cannot both run the mutation.
+  let idempotencyQueue: Promise<unknown> = Promise.resolve();
+  function withIdempotencyLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = idempotencyQueue.then(fn, fn);
+    idempotencyQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  // Notification worker (Phase D): created when a provider is
+  // configured, started only by the main entry (never in tests).
+  const providerOption =
+    options.notificationProvider ?? config?.notificationProvider ?? "none";
+  const notificationProvider: NotificationProvider | null =
+    providerOption === "none"
+      ? null
+      : providerOption === "log"
+        ? new LogNotificationProvider(logger ?? undefined)
+        : providerOption;
+  const notificationWorker: NotificationWorker | null =
+    notificationProvider === null
+      ? null
+      : createNotificationWorker({
+          service,
+          repo,
+          provider: notificationProvider,
+          publicBaseUrl: options.publicBaseUrl ?? config?.publicBaseUrl ?? "",
+          retryBaseMs: options.notificationRetryBaseMs,
+          logger,
+        });
+
   const publicDir = join(
     dirname(fileURLToPath(import.meta.url)),
     "../../web/public",
@@ -311,12 +417,22 @@ export function createApp(options: AppOptions = {}): any {
     }
   }
   const indexHtml = loadAsset("index.html")?.body ?? null;
+  const driverHtml = loadAsset("driver.html")?.body ?? null;
+  const trackHtml = loadAsset("track.html")?.body ?? null;
   const staticAssets: Record<
     string,
     { asset: { body: string; etag: string } | null; contentType: string }
   > = {
     "/app.js": {
       asset: loadAsset("app.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/driver.js": {
+      asset: loadAsset("driver.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/track.js": {
+      asset: loadAsset("track.js"),
       contentType: "text/javascript; charset=utf-8",
     },
     "/style.css": {
@@ -403,6 +519,75 @@ export function createApp(options: AppOptions = {}): any {
       VERIFY_TOKEN_TTL_MS,
     );
     return devAuthTokens ? { devToken: token } : {};
+  }
+
+  /**
+   * Validates and stores an uploaded proof photo (base64). Strict:
+   * declared type must match the magic bytes, decoded size capped,
+   * file named by content hash so the stored reference reveals
+   * nothing and identical photos deduplicate. Returns the photoRef.
+   */
+  function storeProofPhoto(proof: any): string {
+    const types: Record<string, { ext: string; magic: (b: Buffer) => boolean }> =
+      {
+        "image/jpeg": {
+          ext: "jpg",
+          magic: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+        },
+        "image/png": {
+          ext: "png",
+          magic: (b) =>
+            b.length > 8 &&
+            b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
+        },
+        "image/webp": {
+          ext: "webp",
+          magic: (b) =>
+            b.length > 12 &&
+            b.toString("ascii", 0, 4) === "RIFF" &&
+            b.toString("ascii", 8, 12) === "WEBP",
+        },
+      };
+    const spec = types[String(proof?.photoContentType ?? "")];
+    if (!spec) {
+      throw new HttpError(
+        400,
+        "VALIDATION",
+        "photoContentType must be image/jpeg, image/png, or image/webp",
+      );
+    }
+    const base64 = proof?.photoBase64;
+    if (
+      typeof base64 !== "string" ||
+      base64.length === 0 ||
+      base64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+    ) {
+      throw new HttpError(400, "VALIDATION", "photoBase64 must be valid base64");
+    }
+    const bytes = Buffer.from(base64, "base64");
+    if (bytes.length === 0 || bytes.length > MAX_PROOF_PHOTO_BYTES) {
+      throw new HttpError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Proof photo must be at most ${MAX_PROOF_PHOTO_BYTES} bytes`,
+      );
+    }
+    if (!spec.magic(bytes)) {
+      throw new HttpError(
+        400,
+        "VALIDATION",
+        "Proof photo content does not match its declared type",
+      );
+    }
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    const filename = `${hash}.${spec.ext}`;
+    try {
+      writeFileSync(join(proofsDir, filename), bytes, { flag: "wx" });
+    } catch (error: any) {
+      if (error?.code !== "EEXIST") throw error;
+    }
+    return `proofs/${filename}`;
   }
 
   const routes: Route[] = [
@@ -710,14 +895,18 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
-      bodyFields: ["customerName", "customerPhone", "pickupAddress", "dropoffAddress", "items", "weightGrams", "codAmountMinor"],
+      bodyFields: ["customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor"],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(body.items, ["description", "quantity"], "items");
+        rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
+        rejectUnknownKeys(body.dropoffLocation, ["lat", "lng"], "dropoffLocation");
         const order = await service.createOrder(actorId, params.merchantId, {
           customerName: body.customerName,
           customerPhone: body.customerPhone,
           pickupAddress: body.pickupAddress,
           dropoffAddress: body.dropoffAddress,
+          pickupLocation: body.pickupLocation ?? null,
+          dropoffLocation: body.dropoffLocation ?? null,
           items: body.items,
           weightGrams: body.weightGrams ?? null,
           codAmountMinor: body.codAmountMinor ?? 0,
@@ -805,15 +994,26 @@ export function createApp(options: AppOptions = {}): any {
         /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/deliver$/,
       auth: true,
       rateLimit: "deliver",
+      maxBodyBytes: MAX_DELIVER_BODY_BYTES,
       bodyFields: ["proof", "collectedMinor", "allowPartial", "note"],
       handler: async ({ actorId, params, body }) => {
-        rejectUnknownKeys(body.proof, ["type", "code", "photoRef"], "proof");
+        rejectUnknownKeys(
+          body.proof,
+          ["type", "code", "photoRef", "photoBase64", "photoContentType"],
+          "proof",
+        );
+        // Photo upload (Phase D): validate + store the file here,
+        // the domain only ever sees the resulting reference.
+        let proof = body.proof;
+        if (proof?.type === "photo" && proof.photoBase64 !== undefined) {
+          proof = { type: "photo", photoRef: storeProofPhoto(proof) };
+        }
         const result = await service.deliverOrder(
           actorId,
           params.merchantId,
           params.orderId,
           {
-            proof: body.proof,
+            proof,
             collectedMinor: body.collectedMinor,
             allowPartial: body.allowPartial,
             note: body.note ?? null,
@@ -924,15 +1124,175 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Proof photo file (Phase D). Authorized exactly like reading
+      // the order: merchant members, or the assigned driver.
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/proof-photo$/,
+      auth: true,
+      handler: async ({ actorId, params, res }) => {
+        const proofs = await service.listOrderProofs(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
+        const photo = proofs.find(
+          (proof) => proof.type === "photo" && proof.photoRef !== null,
+        );
+        const match = photo?.photoRef?.match(
+          /^proofs\/([a-f0-9]{64})\.(jpg|png|webp)$/,
+        );
+        if (!match) {
+          throw new HttpError(404, "NOT_FOUND", "No proof photo for this order");
+        }
+        let bytes: Buffer;
+        try {
+          bytes = readFileSync(join(proofsDir, `${match[1]}.${match[2]}`));
+        } catch {
+          throw new HttpError(404, "NOT_FOUND", "Proof photo file missing");
+        }
+        const contentTypes: Record<string, string> = {
+          jpg: "image/jpeg",
+          png: "image/png",
+          webp: "image/webp",
+        };
+        res.writeHead(200, {
+          "content-type": contentTypes[match[2]],
+          "content-length": bytes.length,
+          "content-disposition": "inline",
+        });
+        res.end(bytes);
+        return { raw: true };
+      },
+    },
+    {
+      // Driver field view data (Phase D): own orders only, active
+      // first, with distance estimate + navigation links.
+      method: "GET",
+      pattern: /^\/driver\/today$/,
+      auth: true,
+      handler: async ({ actorId }) => {
+        const { driver, orders } = await service.listDriverToday(actorId);
+        const location = await repo.getDriverLocation(driver.id);
+        return {
+          body: {
+            driver: {
+              id: driver.id,
+              merchantId: driver.merchantId,
+              name: driver.name,
+              locationSharing: driver.locationSharing === true,
+            },
+            location,
+            orders: orders.map((order) => ({
+              // Driver never needs the customer's tracking token.
+              ...publicOrder({ ...order, trackingToken: undefined }),
+              trackingToken: undefined,
+              distanceMeters:
+                location && order.dropoffLocation
+                  ? haversineMeters(location, order.dropoffLocation)
+                  : null,
+              navigationUrl: navigationUrl(
+                order.dropoffLocation,
+                order.dropoffAddress,
+              ),
+              pickupNavigationUrl: navigationUrl(
+                order.pickupLocation,
+                order.pickupAddress,
+              ),
+            })),
+          },
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/driver\/location-sharing$/,
+      auth: true,
+      bodyFields: ["enabled"],
+      handler: async ({ actorId, body }) => {
+        const actor = await repo.getUser(actorId);
+        if (!actor?.merchantId) {
+          throw new HttpError(403, "FORBIDDEN", "Only a driver has location sharing");
+        }
+        const driver = await service.setDriverLocationSharing(
+          actorId,
+          actor.merchantId,
+          body.enabled,
+        );
+        return {
+          body: { ok: true, locationSharing: driver.locationSharing === true },
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/driver\/location$/,
+      auth: true,
+      bodyFields: ["lat", "lng"],
+      handler: async ({ actorId, body }) => {
+        const actor = await repo.getUser(actorId);
+        if (!actor?.merchantId) {
+          throw new HttpError(403, "FORBIDDEN", "Only a driver can send location");
+        }
+        const location = await service.recordDriverLocation(
+          actorId,
+          actor.merchantId,
+          { lat: body.lat, lng: body.lng },
+        );
+        return { body: { location } };
+      },
+    },
+    {
+      // Merchant reads a driver's last location + age (manager or
+      // the driver themself; enforced in the domain service).
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/location$/,
+      auth: true,
+      handler: async ({ actorId, params }) => {
+        const location = await service.getDriverLocation(
+          actorId,
+          params.merchantId,
+          params.driverId,
+        );
+        const driver = await repo.getDriver(params.driverId);
+        return {
+          body: {
+            location,
+            ageSeconds: location
+              ? Math.max(
+                  0,
+                  Math.round((Date.now() - Date.parse(location.at)) / 1000),
+                )
+              : null,
+            locationSharing: driver?.locationSharing === true,
+          },
+        };
+      },
+    },
+    {
       method: "GET",
       pattern: /^\/track\/(?<token>[^/]+)$/,
       rateLimit: "track",
       auth: false,
-      handler: async ({ params }) => ({
-        body: {
-          tracking: await service.getPublicTracking(params.token),
-        },
-      }),
+      handler: async ({ params, req, res }) => {
+        // Browsers get the polished tracking page (Phase D); API
+        // clients (Accept: application/json or */*) get JSON.
+        const accept = String(req.headers.accept ?? "");
+        if (accept.includes("text/html") && trackHtml !== null) {
+          res.writeHead(200, {
+            "content-type": "text/html; charset=utf-8",
+            "content-length": Buffer.byteLength(trackHtml),
+          });
+          res.end(trackHtml);
+          return { raw: true };
+        }
+        return {
+          body: {
+            tracking: await service.getPublicTracking(params.token),
+          },
+        };
+      },
     },
   ];
 
@@ -969,18 +1329,22 @@ export function createApp(options: AppOptions = {}): any {
       }
 
       if (
-        (path === "/" || path === "/index.html") &&
+        (path === "/" ||
+          path === "/index.html" ||
+          path === "/driver" ||
+          path === "/driver.html") &&
         (req.method === "GET" || req.method === "HEAD")
       ) {
-        if (indexHtml === null) {
-          sendError(res, 404, "NOT_FOUND", "Dashboard not built");
+        const page = path.startsWith("/driver") ? driverHtml : indexHtml;
+        if (page === null) {
+          sendError(res, 404, "NOT_FOUND", "Page not built");
           return;
         }
         res.writeHead(200, {
           "content-type": "text/html; charset=utf-8",
-          "content-length": Buffer.byteLength(indexHtml),
+          "content-length": Buffer.byteLength(page),
         });
-        res.end(req.method === "HEAD" ? undefined : indexHtml);
+        res.end(req.method === "HEAD" ? undefined : page);
         return;
       }
       if (
@@ -1118,7 +1482,7 @@ export function createApp(options: AppOptions = {}): any {
 
       const body =
         req.method === "POST" || req.method === "PUT" || req.method === "PATCH"
-          ? await readJsonBody(req)
+          ? await readJsonBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
           : {};
       if (route.bodyFields) {
         for (const key of Object.keys(body)) {
@@ -1127,17 +1491,90 @@ export function createApp(options: AppOptions = {}): any {
           }
         }
       }
-      const result = await route.handler({
-        actorId,
-        token,
-        authVia,
-        params,
-        body,
-        query: url.searchParams,
-        req,
-        res,
-      });
-      sendJson(res, result.status ?? 200, result.body);
+      const execute = () =>
+        route.handler({
+          actorId,
+          token,
+          authVia,
+          params,
+          body,
+          query: url.searchParams,
+          req,
+          res,
+        });
+
+      // Idempotent replay for offline driver sync (Phase D): a
+      // repeated Idempotency-Key with the identical request returns
+      // the stored success response without re-running the mutation
+      // (no double delivery, no double COD). Same key with a
+      // different request is a clear 409 conflict. Only successful
+      // merchant/driver mutations are stored.
+      const idempotencyKey = req.headers["idempotency-key"];
+      const idempotent =
+        req.method === "POST" &&
+        route.auth &&
+        actorId !== null &&
+        (path.startsWith("/merchants/") || path.startsWith("/driver/")) &&
+        typeof idempotencyKey === "string" &&
+        idempotencyKey.length > 0;
+      if (idempotent) {
+        if (!/^[A-Za-z0-9_-]{8,128}$/.test(idempotencyKey)) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            "Idempotency-Key must be 8-128 chars of [A-Za-z0-9_-]",
+          );
+        }
+        const requestHash = createHash("sha256")
+          .update(`${req.method} ${path}\n${JSON.stringify(body)}`)
+          .digest("hex");
+        await withIdempotencyLock(async () => {
+          const existing: any = db
+            .prepare(
+              "SELECT request_hash, status, response FROM idempotency_keys WHERE actor_id = ? AND key = ?",
+            )
+            .get(actorId, idempotencyKey);
+          if (existing) {
+            if (existing.request_hash !== requestHash) {
+              throw new HttpError(
+                409,
+                "CONFLICT",
+                "Idempotency-Key was already used with a different request",
+              );
+            }
+            res.setHeader("idempotent-replay", "true");
+            sendJson(res, existing.status, JSON.parse(existing.response));
+            return;
+          }
+          const result = await execute();
+          const status = result.status ?? 200;
+          if (!result.raw && status >= 200 && status < 300) {
+            db.prepare(
+              `INSERT INTO idempotency_keys
+                 (actor_id, key, method, path, request_hash, status, response, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).run(
+              actorId,
+              idempotencyKey,
+              req.method,
+              path,
+              requestHash,
+              status,
+              JSON.stringify(result.body ?? {}),
+              new Date().toISOString(),
+            );
+          }
+          if (!result.raw) {
+            sendJson(res, status, result.body);
+          }
+        });
+        return;
+      }
+
+      const result = await execute();
+      if (!result.raw) {
+        sendJson(res, result.status ?? 200, result.body);
+      }
     } catch (error) {
       if (res.headersSent) {
         res.end();
@@ -1186,6 +1623,7 @@ export function createApp(options: AppOptions = {}): any {
     closed = true;
     shuttingDown = true;
     clearInterval(sessionCleanup);
+    notificationWorker?.stop();
     if (server.listening) {
       const drained = new Promise<void>((resolve) =>
         server.close(() => resolve()),
@@ -1209,6 +1647,9 @@ export function createApp(options: AppOptions = {}): any {
     db,
     close,
     isShuttingDown: () => shuttingDown,
+    /** Null when NOTIFICATION_PROVIDER=none (outbox accumulates). */
+    notifications: notificationWorker,
+    proofsDir,
   };
 }
 
@@ -1225,11 +1666,23 @@ if (isMain) {
   }
   const port = config.port;
   const databasePath = config.databasePath;
-  const { server, close } = createApp({
+  const { server, close, notifications } = createApp({
     config,
     databasePath,
     logger: (line) => console.log(line),
   });
+  if (notifications) {
+    notifications.start(config.notificationIntervalSeconds * 1000);
+    console.log(
+      `Notification worker started (provider: ${config.notificationProvider}, ` +
+        `every ${config.notificationIntervalSeconds}s).`,
+    );
+  } else {
+    console.log(
+      "Notification worker off (NOTIFICATION_PROVIDER=none); " +
+        "outbox accumulates until a real provider is chosen.",
+    );
+  }
   let signalCount = 0;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.on(signal, () => {

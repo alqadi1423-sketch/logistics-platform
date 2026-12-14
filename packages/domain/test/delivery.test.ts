@@ -445,6 +445,19 @@ test("outbox dispatcher: sends, scrubs secrets, retries, then marks failed", asy
 
 test("driver location: self records; self and manager read; others refused", async () => {
   const ctx = await setup();
+  // Opt-in (Phase D): recording is refused until sharing is enabled.
+  await assert.rejects(
+    ctx.service.recordDriverLocation(ctx.driverA.userId, ctx.merchantA.id, {
+      lat: 24.7136,
+      lng: 46.6753,
+    }),
+    /Location sharing is off/,
+  );
+  await ctx.service.setDriverLocationSharing(
+    ctx.driverA.userId,
+    ctx.merchantA.id,
+    true,
+  );
   const recorded = await ctx.service.recordDriverLocation(
     ctx.driverA.userId,
     ctx.merchantA.id,

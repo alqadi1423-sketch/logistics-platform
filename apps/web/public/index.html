@@ -92,7 +92,10 @@
       <div><label for="coItem">وصف الأصناف</label><input id="coItem" maxlength="300" placeholder="مثال: صندوقان"></div>
       <div><label for="coQty">الكمية</label><input id="coQty" type="number" min="1" value="1"></div>
       <div><label for="coCod">مبلغ التحصيل عند الاستلام (ريال)</label><input id="coCod" type="number" min="0" step="0.01" value="0"></div>
+      <div><label for="coLat">خط عرض موقع التسليم (اختياري)</label><input id="coLat" type="number" step="any" min="-90" max="90" dir="ltr" placeholder="24.7136"></div>
+      <div><label for="coLng">خط طول موقع التسليم (اختياري)</label><input id="coLng" type="number" step="any" min="-180" max="180" dir="ltr" placeholder="46.6753"></div>
     </div>
+    <p class="muted">الإحداثيات اختيارية؛ تساعد المندوب على الملاحة وتقدير المسافة. اتركها فارغة إن لم تعرفها.</p>
     <button id="createOrderBtn">إنشاء الطلب</button>
   </section>
 
@@ -100,7 +103,7 @@
     <h2>المناديب والتحصيل</h2>
     <div class="table-wrap">
     <table>
-      <thead><tr><th>المندوب</th><th>الجوال</th><th>المستحق عليه</th><th>تسليم نقد للمتجر (ريال)</th></tr></thead>
+      <thead><tr><th>المندوب</th><th>الجوال</th><th>المستحق عليه</th><th>آخر موقع</th><th>تسليم نقد للمتجر (ريال)</th></tr></thead>
       <tbody id="driversBody"></tbody>
     </table>
     </div>

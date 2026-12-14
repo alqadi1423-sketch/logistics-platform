@@ -1,4 +1,5 @@
 export * from "./entities.ts";
+export * from "./geo.ts";
 export * from "./errors.ts";
 export * from "./order.ts";
 export * from "./repository.ts";

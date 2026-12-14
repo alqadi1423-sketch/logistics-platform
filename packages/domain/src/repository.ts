@@ -34,6 +34,7 @@ export interface Repository {
   countUsersByRole(role: Role): Promise<number>;
 
   insertDriver(driver: Driver): Promise<void>;
+  updateDriver(driver: Driver): Promise<void>;
   getDriver(id: string): Promise<Driver | null>;
   getDriverByUserId(userId: string): Promise<Driver | null>;
   listDriversByMerchant(merchantId: string): Promise<Driver[]>;
@@ -161,6 +162,10 @@ export class InMemoryRepository implements Repository {
   }
 
   async insertDriver(driver: Driver): Promise<void> {
+    this.drivers.set(driver.id, clone(driver));
+  }
+
+  async updateDriver(driver: Driver): Promise<void> {
     this.drivers.set(driver.id, clone(driver));
   }
 

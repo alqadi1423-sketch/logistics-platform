@@ -20,6 +20,23 @@ export interface AppConfig {
    * Refused in production.
    */
   devAuthTokens: boolean;
+  /**
+   * Notification channel (Phase D): "log" drains the outbox to the
+   * log (development only in effect — it delivers nothing), "none"
+   * leaves the outbox accumulating until a real WhatsApp/SMS
+   * provider is chosen. Default: log outside production, none in
+   * production. See docs/NOTIFICATIONS.md.
+   */
+  notificationProvider: "log" | "none";
+  /** Seconds between outbox drain passes when a provider is on. */
+  notificationIntervalSeconds: number;
+  /** Public base URL for tracking links in notifications; "" = relative. */
+  publicBaseUrl: string;
+  /**
+   * Directory for proof-of-delivery photos. Default: a `proofs`
+   * folder next to the database file (inside the data volume).
+   */
+  proofsDir: string | null;
 }
 
 export class ConfigError extends Error {
@@ -118,6 +135,35 @@ export function loadConfig(
     problems,
   );
 
+  const providerRaw = (env.NOTIFICATION_PROVIDER ?? "").trim().toLowerCase();
+  let notificationProvider: AppConfig["notificationProvider"] =
+    nodeEnv === "production" ? "none" : "log";
+  if (providerRaw === "log" || providerRaw === "none") {
+    notificationProvider = providerRaw;
+  } else if (providerRaw !== "") {
+    problems.push(
+      `NOTIFICATION_PROVIDER must be log|none, got "${env.NOTIFICATION_PROVIDER}" ` +
+        "(a real WhatsApp/SMS provider is not implemented yet — docs/NOTIFICATIONS.md)",
+    );
+  }
+  const notificationIntervalSeconds = parseIntInRange(
+    env,
+    "NOTIFICATION_INTERVAL_SECONDS",
+    30,
+    5,
+    3600,
+    problems,
+  );
+
+  const publicBaseUrl = (env.PUBLIC_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  if (publicBaseUrl !== "" && !/^https?:\/\/[^\s/]+/.test(publicBaseUrl)) {
+    problems.push(
+      `PUBLIC_BASE_URL must be an http(s) URL, got "${env.PUBLIC_BASE_URL}"`,
+    );
+  }
+
+  const proofsDir = env.PROOFS_DIR?.trim() ? env.PROOFS_DIR.trim() : null;
+
   if (problems.length > 0) {
     throw new ConfigError(problems);
   }
@@ -131,5 +177,9 @@ export function loadConfig(
     enableHsts,
     sessionTtlMs: sessionTtlSeconds * 1000,
     devAuthTokens,
+    notificationProvider,
+    notificationIntervalSeconds,
+    publicBaseUrl,
+    proofsDir,
   };
 }

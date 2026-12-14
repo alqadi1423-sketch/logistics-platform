@@ -1,4 +1,7 @@
+import type { GeoPoint } from "./geo.ts";
 import type { OrderStatus } from "./order.ts";
+
+export type { GeoPoint };
 
 export type Role =
   | "platform_admin"
@@ -34,6 +37,13 @@ export interface Driver {
   phone: string;
   vehicle: string | null;
   active: boolean;
+  /**
+   * Location-sharing opt-in (Phase D). Defaults to false; the driver
+   * turns it on explicitly in the driver view and can turn it off at
+   * any time. Location updates are refused while it is off. Only the
+   * last known point is kept — no track history.
+   */
+  locationSharing?: boolean;
   createdAt: string;
 }
 
@@ -49,6 +59,9 @@ export interface Order {
   customerPhone: string;
   pickupAddress: string;
   dropoffAddress: string;
+  /** Optional WGS84 coordinates for pickup/dropoff (Phase D). */
+  pickupLocation?: GeoPoint | null;
+  dropoffLocation?: GeoPoint | null;
   items: OrderItem[];
   weightGrams: number | null;
   /** Cash to collect on delivery, integer minor units (halalas). */
@@ -133,6 +146,11 @@ export interface Notification {
   lastError: string | null;
   createdAt: string;
   sentAt: string | null;
+  /**
+   * Earliest time the dispatcher may retry after a failure
+   * (exponential backoff, Phase D). Null/absent = due immediately.
+   */
+  nextAttemptAt?: string | null;
 }
 
 /** Last known location of a driver, scoped to their merchant. */

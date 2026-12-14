@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>مهام المندوب اليوم</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>مهامي اليوم</h1>
+  <div>
+    <span id="who" class="hidden"></span>
+    <button id="logoutBtn" class="secondary small hidden">خروج</button>
+  </div>
+</header>
+<main class="narrow-main">
+  <div id="msg" class="msg"></div>
+  <div id="queueBanner" class="queue-banner hidden"></div>
+  <div id="conflictBanner" class="conflict-banner hidden"></div>
+
+  <section id="loginSection" class="hidden">
+    <h2>دخول المندوب</h2>
+    <label for="loginEmail">البريد</label>
+    <input id="loginEmail" dir="ltr" autocomplete="username">
+    <label for="loginPassword">كلمة المرور</label>
+    <input id="loginPassword" type="password" dir="ltr" autocomplete="current-password">
+    <button id="passwordLoginBtn" class="big-btn">دخول</button>
+    <hr>
+    <label for="accessKey">أو بمفتاح الوصول</label>
+    <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
+    <button id="keyLoginBtn" class="big-btn secondary">دخول بالمفتاح</button>
+  </section>
+
+  <section id="shiftSection" class="hidden">
+    <div class="toggle-row">
+      <div>
+        <b>مشاركة موقعي مع المتجر</b>
+        <div class="muted">اختيارية. عند تفعيلها يرى مدير متجرك آخر موقع لك أثناء الوردية فقط، ويمكنك إيقافها في أي وقت.</div>
+      </div>
+      <input type="checkbox" id="sharingToggle">
+    </div>
+    <p id="locationState" class="muted"></p>
+    <button id="refreshBtn" class="big-btn secondary">تحديث المهام</button>
+    <button id="syncBtn" class="big-btn secondary hidden">مزامنة الإجراءات المعلقة</button>
+  </section>
+
+  <div id="ordersList"></div>
+  <p id="ordersEmpty" class="muted hidden">لا مهام مسندة إليك الآن.</p>
+</main>
+<script src="/driver.js" defer></script>
+</body>
+</html>

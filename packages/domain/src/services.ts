@@ -27,6 +27,7 @@ import {
   TenantIsolationError,
   ValidationError,
 } from "./errors.ts";
+import { isValidGeoPoint, type GeoPoint } from "./geo.ts";
 import { assertTransition, type OrderStatus } from "./order.ts";
 import type { Repository } from "./repository.ts";
 import {
@@ -129,6 +130,9 @@ export interface CreateOrderInput {
   customerPhone: string;
   pickupAddress: string;
   dropoffAddress: string;
+  /** Optional WGS84 coordinates; both lat and lng, in range. */
+  pickupLocation?: GeoPoint | null;
+  dropoffLocation?: GeoPoint | null;
   items: OrderItem[];
   weightGrams?: number | null;
   codAmountMinor?: number;
@@ -214,6 +218,7 @@ export class LogisticsService {
       "deliverOrder",
       "dispatchNotifications",
       "recordDriverLocation",
+      "setDriverLocationSharing",
       "recordCodHandover",
       "markOrderReturned",
       "confirmReturnReceipt",
@@ -339,6 +344,7 @@ export class LogisticsService {
       phone: requirePhone(input.phone),
       vehicle: optionalText(input.vehicle, "vehicle", LIMITS.vehicle),
       active: true,
+      locationSharing: false,
       createdAt: this.now(),
     };
     await this.repo.insertDriver(driver);
@@ -435,6 +441,14 @@ export class LogisticsService {
       }
       return { description, quantity: item.quantity };
     });
+    const pickupLocation = optionalGeoPoint(
+      input.pickupLocation,
+      "pickupLocation",
+    );
+    const dropoffLocation = optionalGeoPoint(
+      input.dropoffLocation,
+      "dropoffLocation",
+    );
     const at = this.now();
     const confirmationCode = this.confirmationCodeGen();
     const order: Order = {
@@ -452,6 +466,8 @@ export class LogisticsService {
         "dropoffAddress",
         LIMITS.address,
       ),
+      pickupLocation,
+      dropoffLocation,
       items,
       weightGrams: input.weightGrams ?? null,
       codAmountMinor,
@@ -784,15 +800,23 @@ export class LogisticsService {
   /**
    * Delivers pending outbox notifications through the injected sender.
    * A failure increments the retry count; the record stays pending
-   * until maxAttempts is reached, then it is marked failed. Sensitive
-   * payload values are scrubbed after a successful send.
+   * until maxAttempts is reached, then it is marked failed. With
+   * retryBaseMs > 0 a failed record is deferred with exponential
+   * backoff (base, 2*base, 4*base, ... capped at 1h) and skipped by
+   * dispatches until its nextAttemptAt is due. Sensitive payload
+   * values are scrubbed after a successful send.
    */
   async dispatchNotifications(
     sender: NotificationSender,
-    options: { limit?: number; maxAttempts?: number } = {},
+    options: {
+      limit?: number;
+      maxAttempts?: number;
+      retryBaseMs?: number;
+    } = {},
   ): Promise<DispatchResult> {
     const limit = options.limit ?? 50;
     const maxAttempts = options.maxAttempts ?? 3;
+    const retryBaseMs = options.retryBaseMs ?? 0;
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
       throw new ValidationError("limit must be an integer between 1 and 500");
     }
@@ -805,6 +829,16 @@ export class LogisticsService {
         "maxAttempts must be an integer between 1 and 10",
       );
     }
+    if (
+      !Number.isInteger(retryBaseMs) ||
+      retryBaseMs < 0 ||
+      retryBaseMs > 3_600_000
+    ) {
+      throw new ValidationError(
+        "retryBaseMs must be an integer between 0 and 3600000",
+      );
+    }
+    const nowMs = Date.parse(this.now());
     const pending = await this.repo.listPendingNotifications(limit);
     const result: DispatchResult = {
       attempted: 0,
@@ -813,6 +847,12 @@ export class LogisticsService {
       retrying: 0,
     };
     for (const notification of pending) {
+      const dueAt = notification.nextAttemptAt
+        ? Date.parse(notification.nextAttemptAt)
+        : NaN;
+      if (Number.isFinite(dueAt) && dueAt > nowMs) {
+        continue; // Still backing off; not an attempt.
+      }
       result.attempted += 1;
       notification.attempts += 1;
       try {
@@ -820,6 +860,7 @@ export class LogisticsService {
         notification.status = "sent";
         notification.sentAt = this.now();
         notification.lastError = null;
+        notification.nextAttemptAt = null;
         delete notification.payload.confirmationCode;
         delete notification.payload.trackingToken;
         result.sent += 1;
@@ -829,9 +870,20 @@ export class LogisticsService {
         ).slice(0, 500);
         if (notification.attempts >= maxAttempts) {
           notification.status = "failed";
+          notification.nextAttemptAt = null;
           result.failed += 1;
         } else {
           notification.status = "pending";
+          notification.nextAttemptAt =
+            retryBaseMs > 0
+              ? new Date(
+                  nowMs +
+                    Math.min(
+                      retryBaseMs * 2 ** (notification.attempts - 1),
+                      3_600_000,
+                    ),
+                ).toISOString()
+              : null;
           result.retrying += 1;
         }
       }
@@ -894,6 +946,13 @@ export class LogisticsService {
     if (!driver) {
       throw new NotFoundError("Driver profile not found");
     }
+    // Opt-in (Phase D): no location is recorded until the driver
+    // explicitly enables sharing, and none after they disable it.
+    if (driver.locationSharing !== true) {
+      throw new ForbiddenError(
+        "Location sharing is off; enable it before sending location",
+      );
+    }
     if (
       input === null ||
       typeof input !== "object" ||
@@ -945,6 +1004,94 @@ export class LogisticsService {
       );
     }
     return this.repo.getDriverLocation(driverId);
+  }
+
+  /**
+   * Driver toggles location sharing (opt-in, Phase D). Turning it
+   * off stops future updates immediately; the last known point is
+   * kept with its timestamp so the merchant can see it is stale.
+   * Only the driver themself can change this — never the merchant.
+   */
+  async setDriverLocationSharing(
+    actorId: string,
+    merchantId: string,
+    enabled: boolean,
+  ): Promise<Driver> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "driver") {
+      throw new ForbiddenError(
+        "Only a driver can change their location sharing",
+      );
+    }
+    if (typeof enabled !== "boolean") {
+      throw new ValidationError("enabled must be a boolean");
+    }
+    const driver = await this.repo.getDriverByUserId(actor.id);
+    if (!driver) {
+      throw new NotFoundError("Driver profile not found");
+    }
+    driver.locationSharing = enabled;
+    await this.repo.updateDriver(driver);
+    return driver;
+  }
+
+  /**
+   * The driver's field view (Phase D): their own assigned orders
+   * only, active work first (in_transit, picked_up, assigned,
+   * failed), then today's delivered/returned for context. Older
+   * completed orders are not the driver's business anymore.
+   */
+  async listDriverToday(
+    actorId: string,
+  ): Promise<{ driver: Driver; orders: Order[] }> {
+    const actor = await this.requireActor(actorId);
+    if (actor.role !== "driver" || actor.merchantId === null) {
+      throw new ForbiddenError("Only a driver has a field view");
+    }
+    const driver = await this.repo.getDriverByUserId(actor.id);
+    if (!driver) {
+      throw new NotFoundError("Driver profile not found");
+    }
+    const today = this.now().slice(0, 10);
+    const priority: Partial<Record<OrderStatus, number>> = {
+      in_transit: 0,
+      picked_up: 1,
+      assigned: 2,
+      failed: 3,
+      delivered: 4,
+      returned: 5,
+    };
+    const orders = (await this.repo.listOrdersByMerchant(actor.merchantId))
+      .filter((order) => order.driverId === driver.id)
+      .filter(
+        (order) =>
+          priority[order.status] !== undefined &&
+          (priority[order.status]! <= 3 ||
+            order.updatedAt.slice(0, 10) === today),
+      )
+      .sort((a, b) => {
+        const byPriority =
+          (priority[a.status] ?? 9) - (priority[b.status] ?? 9);
+        if (byPriority !== 0) return byPriority;
+        return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+      });
+    return { driver, orders };
+  }
+
+  /**
+   * Delivery proofs of one order. Merchant members may read them;
+   * a driver only for their own assigned order. The API layer uses
+   * this to authorize serving the proof photo file.
+   */
+  async listOrderProofs(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<ProofOfDelivery[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    await this.requireOrderVisibility(actor, order);
+    return this.repo.listProofsByOrder(merchantId, orderId);
   }
 
   // ---- money, returns, reports (phase 3) -------------------------------
@@ -1468,8 +1615,26 @@ export class LogisticsService {
       lastError: null,
       createdAt: at,
       sentAt: null,
+      nextAttemptAt: null,
     });
   }
+}
+
+/** Optional coordinates: absent/null is fine; present must be a valid point. */
+function optionalGeoPoint(
+  value: GeoPoint | null | undefined,
+  field: string,
+): GeoPoint | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  if (!isValidGeoPoint(value)) {
+    throw new ValidationError(
+      `${field} must be {lat: -90..90, lng: -180..180}`,
+    );
+  }
+  // Copy only the two fields; never store caller-supplied extras.
+  return { lat: value.lat, lng: value.lng };
 }
 
 function requireText(value: string, field: string, maxLength: number): string {

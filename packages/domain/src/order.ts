@@ -1,3 +1,5 @@
+import { ValidationError } from "./errors.ts";
+
 export type OrderStatus =
   | "new"
   | "assigned"
@@ -25,7 +27,10 @@ export function canTransition(from: OrderStatus, to: OrderStatus): boolean {
 
 export function assertTransition(from: OrderStatus, to: OrderStatus): void {
   if (!canTransition(from, to)) {
-    throw new Error(`Invalid order transition: ${from} -> ${to}`);
+    // ValidationError (not a plain Error) so the API maps an
+    // impossible transition to 400, never 500 — e.g. an offline
+    // replay that arrives after the order already moved on.
+    throw new ValidationError(`Invalid order transition: ${from} -> ${to}`);
   }
 }
 

@@ -116,12 +116,16 @@ export async function seedDemo(
       dropoffAddress: string,
       description: string,
       codAmountMinor: number,
+      dropoffLocation?: { lat: number; lng: number },
     ): Promise<any> {
       return service.createOrder(staff.id, merchantId, {
         customerName,
         customerPhone: "0555000000",
         pickupAddress: PICKUP,
         dropoffAddress,
+        // Demo coordinates (Riyadh) so the driver view shows
+        // navigation links and distance estimates.
+        dropoffLocation: dropoffLocation ?? null,
         items: [{ description, quantity: 1 }],
         weightGrams: 800,
         codAmountMinor,
@@ -168,7 +172,7 @@ export async function seedDemo(
     // 2. Assigned to driver 1, not yet picked up.
     record(
       await driveTo(
-        await makeOrder("عميل تجريبي ٢", "حي الياسمين، الرياض", "قهوة مختصة", 8500),
+        await makeOrder("عميل تجريبي ٢", "حي الياسمين، الرياض", "قهوة مختصة", 8500, { lat: 24.8136, lng: 46.6385 }),
         driver1,
         [],
       ),
@@ -184,7 +188,7 @@ export async function seedDemo(
     // 4. In transit with driver 2 — its tracking token is printed.
     const inTransit = record(
       await driveTo(
-        await makeOrder("عميل تجريبي ٤", "حي العليا، الرياض", "جهاز إلكتروني", 45000),
+        await makeOrder("عميل تجريبي ٤", "حي العليا، الرياض", "جهاز إلكتروني", 45000, { lat: 24.6941, lng: 46.6856 }),
         driver2,
         ["picked_up", "in_transit"],
       ),

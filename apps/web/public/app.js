@@ -41,7 +41,10 @@ function render() {
   $("authSection").classList.toggle("hidden", loggedIn);
   $("logoutBtn").classList.toggle("hidden", !loggedIn);
   $("who").classList.toggle("hidden", !loggedIn);
-  if (loggedIn) $("who").textContent = me.name + " — " + (ROLE_AR[me.role] || me.role);
+  if (loggedIn) {
+    $("who").innerHTML = esc(me.name) + " — " + esc(ROLE_AR[me.role] || me.role) +
+      (me.role === "driver" ? ' · <a href="/driver">واجهة مهام المندوب</a>' : "");
+  }
   $("adminSection").classList.toggle("hidden", !(loggedIn && me.role === "platform_admin"));
   $("accountSection").classList.toggle("hidden", !loggedIn);
   if (loggedIn) {
@@ -67,7 +70,23 @@ async function refreshDrivers() {
       ? '<input type="number" min="0" step="0.01" class="inline-input" id="ho-' + esc(d.id) + '"> ' +
         '<button class="small" data-handover="' + esc(d.id) + '">تسجيل التسليم</button>'
       : "—";
-    rows.push("<tr><td>" + esc(d.name) + "</td><td dir='ltr'>" + esc(d.phone) + "</td><td>" + outstanding + "</td><td>" + handoverCell + "</td></tr>");
+    // Last known location (Phase D): manager or the driver themself
+    // only; sharing is the driver's opt-in, age shows staleness.
+    let locationCell = "—";
+    try {
+      const loc = await api("GET", merchantPath("/drivers/" + encodeURIComponent(d.id) + "/location"));
+      if (loc.location) {
+        const age = loc.ageSeconds < 60 ? "الآن"
+          : loc.ageSeconds < 3600 ? "قبل " + Math.round(loc.ageSeconds / 60) + " دقيقة"
+          : "قبل " + Math.round(loc.ageSeconds / 3600) + " ساعة";
+        locationCell = '<a target="_blank" rel="noopener" href="https://www.google.com/maps/dir/?api=1&destination=' +
+          loc.location.lat + "," + loc.location.lng + '">على الخريطة</a> (' + age +
+          (loc.locationSharing ? "" : "، المشاركة متوقفة") + ")";
+      } else {
+        locationCell = loc.locationSharing ? "بانتظار أول موقع" : "المشاركة متوقفة";
+      }
+    } catch {}
+    rows.push("<tr><td>" + esc(d.name) + "</td><td dir='ltr'>" + esc(d.phone) + "</td><td>" + outstanding + "</td><td>" + locationCell + "</td><td>" + handoverCell + "</td></tr>");
   }
   $("driversBody").innerHTML = rows.join("");
   document.querySelectorAll("[data-handover]").forEach((btn) => btn.onclick = async () => {
@@ -102,6 +121,9 @@ function orderActions(o) {
   if (["picked_up","in_transit","failed"].includes(o.status) && (isDriver || isManager)) {
     btns.push('<button class="small danger" data-act="return" data-id="' + esc(o.id) + '">مرتجع</button>');
   }
+  if (o.status === "delivered") {
+    btns.push('<button class="small secondary" data-act="proof" data-id="' + esc(o.id) + '">صورة الإثبات</button>');
+  }
   return btns.join(" ");
 }
 
@@ -127,6 +149,13 @@ async function orderAction(act, orderId) {
     else if (act === "return") {
       const reason = prompt("سبب الإرجاع:"); if (!reason) return;
       await api("POST", base + "/return", { reason });
+    }
+    else if (act === "proof") {
+      const res = await fetch(base + "/proof-photo", { credentials: "same-origin" });
+      if (!res.ok) throw new Error("لا صورة إثبات لهذا الطلب (قد يكون التسليم برمز التأكيد).");
+      const url = URL.createObjectURL(await res.blob());
+      window.open(url, "_blank");
+      return;
     }
     else await api("POST", base + "/status", { to: act === "cancel" ? "cancelled" : act });
     showMsg("تم تحديث الطلب.", true);
@@ -216,9 +245,12 @@ $("createManagerBtn").onclick = async () => {
 };
 $("createOrderBtn").onclick = async () => {
   try {
+    const lat = parseFloat($("coLat").value), lng = parseFloat($("coLng").value);
     const data = await api("POST", merchantPath("/orders"), {
       customerName: $("coCustomer").value, customerPhone: $("coPhone").value,
       pickupAddress: $("coPickup").value, dropoffAddress: $("coDropoff").value,
+      ...(Number.isFinite(lat) && Number.isFinite(lng)
+        ? { dropoffLocation: { lat, lng } } : {}),
       items: [{ description: $("coItem").value, quantity: parseInt($("coQty").value, 10) || 1 }],
       codAmountMinor: Math.round(parseFloat($("coCod").value || "0") * 100),
     });
