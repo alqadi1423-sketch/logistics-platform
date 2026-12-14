@@ -40,11 +40,12 @@ npm run backup -- /path/to/backup.db
 | `merchants(id, payload)` | `merchants(id uuid PK, name text, created_at timestamptz)` |
 | `users(id, merchant_id, role, email, payload)` | `users(id uuid PK, merchant_id uuid FK, role text CHECK, email citext UNIQUE, name text, email_verified bool, created_at)` |
 | `drivers(id, merchant_id, user_id UNIQUE, payload)` | أعمدة كاملة + FK للمتجر والمستخدم |
-| `orders(..., status, tracking_token UNIQUE, payload)` | أعمدة كاملة؛ `items` جدول `order_items` أو `jsonb`؛ مبالغ `bigint` هللات |
+| `orders(..., status, tracking_token UNIQUE, external_ref, payload)` + فهرس فريد جزئي `(merchant_id, external_ref)` | أعمدة كاملة؛ `items` جدول `order_items` أو `jsonb`؛ مبالغ `bigint` هللات |
 | `order_events`, `proofs_of_delivery`, `cod_collections`, `cod_handovers`, `audit_entries` | جداول append-only بأعمدة كاملة وفهارس `(merchant_id, order_id/driver_id)` |
 | `notifications(merchant_id, status, payload)` | + فهرس جزئي `WHERE status='pending'` للموزع |
 | `order_returns`, `driver_locations` | أعمدة كاملة؛ الموقع `lat/lng double` أو PostGIS عند الحاجة |
 | `auth_credentials`, `auth_passwords`, `auth_sessions`, `auth_tokens`, `auth_email_outbox` | نفس الأسماء؛ `password_hash text` (scrypt كما هو)، انتهاءات `timestamptz` |
+| `api_keys(merchant_id, key_hash UNIQUE, payload)`, `webhook_endpoints(merchant_id, payload)`, `webhook_deliveries(merchant_id, endpoint_id, status, payload)` (التكامل) | أعمدة كاملة؛ `key_hash` تجزئة فقط، وسر توقيع الـ Webhook عمود محمي (يلزم لحساب HMAC) مع فهرس جزئي `WHERE status='pending'` لعامل الإرسال |
 | `plans(slug UNIQUE, payload)`, `subscriptions(merchant_id UNIQUE, status, payload)`, `invoices(merchant_id, status, number UNIQUE, payload)` (المرحلة و) | أعمدة كاملة؛ حدود الباقة أعمدة `int` قابلة لـ NULL (غير محدود)، مبالغ الفواتير `bigint` هللات، `audit_entries.merchant_id` قابل لـ NULL لإجراءات المنصة |
 
 مبادئ الترحيل: عزل المتاجر يبقى في طبقة الخدمة أولًا، وتُضاف سياسات

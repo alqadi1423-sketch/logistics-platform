@@ -136,6 +136,11 @@ DATABASE_PATH=./data/demo.db npm start
   يكشف وجود البريد · `GET /plans` — كتالوج الباقات العام
 - `GET .../subscription` · `GET|POST .../settings` ·
   `GET .../invoices` · `GET .../invoices/:id[.html]`
+- `POST|GET .../api-keys` · `POST .../api-keys/:id/revoke` —
+  مفاتيح API للمتجر (مدير فقط، السر مرة واحدة)
+- `POST|GET .../webhooks` · `POST|DELETE .../webhooks/:id` ·
+  `POST .../webhooks/:id/test` · `GET .../webhook-deliveries`
+- `GET .../orders/by-external-ref/:ref` — بحث بمرجع المتجر
 - `GET /admin/merchants|totals|plans|invoices|audit` ·
   `POST /admin/merchants/:id/suspend|reactivate|extend-trial|change-plan|cancel-subscription|generate-invoice` ·
   `POST /admin/invoices/:id/issue|pay|void` ·
@@ -235,6 +240,35 @@ DATABASE_PATH=./data/demo.db npm start
   SLA — كلها موسومة مسودة تحتاج مراجعة قانونية، لا نصوص معتمدة.
 - الإعدادات: `SIGNUP_ENABLED`، `TRIAL_DAYS`، `VAT_RATE_BPS`،
   `REQUIRE_EMAIL_VERIFICATION_FOR_ORDERS` في `.env.example`.
+
+## التكامل مع المتاجر (API وWebhooks)
+
+- **مفاتيح API للمتجر** من قسم «التكامل مع متجرك» في لوحة المدير:
+  سر `lk_...` يظهر مرة واحدة ويُحفظ مجزأً SHA-256، بصلاحيات
+  `orders:read` / `orders:write` / `reports:read` فقط، لمتجره
+  وحده وعلى نقاط الطلبات والتقرير اليومي فقط (لا لوحة ولا إدارة)،
+  مع حد معدل لكل مفتاح (٣٠٠/دقيقة افتراضيًا)، وتسجيل آخر استخدام،
+  وإلغاء فوري، وسجل تدقيق للإنشاء والإلغاء.
+- **`externalRef`** مرجع الطلب في نظام المتجر: اختياري وفريد داخل
+  المتجر (تكراره يرد 400 فلا طلبات مكررة عند إعادة الإرسال)،
+  يُقبل في إنشاء الطلب والاستيراد CSV، ويُبحث به عبر
+  `GET .../orders/by-external-ref/:ref`، ويظهر في تصدير الطلبات.
+- **Webhooks** موقعة HMAC-SHA256 (`x-webhook-signature` على
+  `timestamp.body` مع نافذة إعادة تشغيل موثقة) لأحداث
+  `order.created` و`order.status_changed` و`order.delivered`
+  و`order.failed` و`cod.handed_over`، بصندوق إرسال وإعادة محاولة
+  بتراجع أسي وسجل إرسال (حالة/محاولات/آخر خطأ) وتعطيل تلقائي
+  بعد فشل متكرر وزر اختبار. حماية SSRF: HTTPS فقط (HTTP للتطوير
+  المحلي بـ `WEBHOOK_ALLOW_HTTP=1` ويُرفض في الإنتاج)، ورفض
+  العناوين الخاصة/المحلية ونتائج DNS الداخلية عند التسجيل وكل
+  إرسال، وعدم اتباع التحويلات. الحمولة بلا رمز تتبع أو تأكيد.
+  سر التوقيع يظهر مرة واحدة ولا يعود في أي رد؛ لأنه يلزم لحساب
+  التوقيع فهو محفوظ في قاعدة البيانات — تُعامل كملف أسرار.
+- دليل المطوّرين بالعربية مع أمثلة curl والتحقق من التوقيع في
+  [docs/API.md](docs/API.md)، والمواصفة الكاملة في
+  [docs/openapi.yaml](docs/openapi.yaml) (OpenAPI 3.1).
+- الإعدادات: `WEBHOOK_ALLOW_HTTP` و`WEBHOOK_INTERVAL_SECONDS`
+  في `.env.example`.
 
 ## الأمان والتصليب (المرحلة أ)
 

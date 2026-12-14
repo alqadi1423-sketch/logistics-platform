@@ -97,4 +97,6 @@ export const DEFAULT_RATE_LIMITS: Record<string, RateLimitRule> = {
   // Phase F self-service signup: account-creation abuse cap per IP.
   // A CAPTCHA is still a deployment dependency (docs/BILLING.md).
   signup: { limit: 5, windowMs: 60 * 60 * 1000 },
+  // Integrations: per merchant API key (keyed by key id, not IP).
+  apiKey: { limit: 300, windowMs: 60 * 1000 },
 };

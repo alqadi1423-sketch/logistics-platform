@@ -1,4 +1,5 @@
 import type {
+  ApiKey,
   AuditEntry,
   CodCollection,
   CodHandover,
@@ -9,6 +10,8 @@ import type {
   Plan,
   Subscription,
   Notification,
+  WebhookDelivery,
+  WebhookEndpoint,
   NotificationStatus,
   Order,
   OrderReturn,
@@ -112,6 +115,39 @@ export interface Repository {
 
   upsertDriverLocation(location: DriverLocation): Promise<void>;
   getDriverLocation(driverId: string): Promise<DriverLocation | null>;
+
+  /** Store-integration lookup; externalRef is unique per merchant. */
+  getOrderByExternalRef(
+    merchantId: string,
+    externalRef: string,
+  ): Promise<Order | null>;
+
+  // Integrations: merchant API keys and webhooks.
+  insertApiKey(apiKey: ApiKey): Promise<void>;
+  updateApiKey(apiKey: ApiKey): Promise<void>;
+  getApiKey(id: string): Promise<ApiKey | null>;
+  /** Auth lookup by SHA-256 hash of the presented secret. */
+  getApiKeyByHash(keyHash: string): Promise<ApiKey | null>;
+  listApiKeysByMerchant(merchantId: string): Promise<ApiKey[]>;
+
+  insertWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void>;
+  updateWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void>;
+  deleteWebhookEndpoint(id: string): Promise<void>;
+  getWebhookEndpoint(id: string): Promise<WebhookEndpoint | null>;
+  listWebhookEndpointsByMerchant(
+    merchantId: string,
+  ): Promise<WebhookEndpoint[]>;
+
+  insertWebhookDelivery(delivery: WebhookDelivery): Promise<void>;
+  updateWebhookDelivery(delivery: WebhookDelivery): Promise<void>;
+  listWebhookDeliveriesByMerchant(
+    merchantId: string,
+    limit: number,
+  ): Promise<WebhookDelivery[]>;
+  /** Oldest pending deliveries across merchants, for the worker. */
+  listPendingWebhookDeliveries(limit: number): Promise<WebhookDelivery[]>;
+  /** Drops still-pending deliveries of a deleted endpoint. */
+  deletePendingWebhookDeliveries(endpointId: string): Promise<void>;
 }
 
 function clone<T>(value: T): T {
@@ -134,6 +170,9 @@ export class InMemoryRepository implements Repository {
   plans: Map<string, Plan>;
   subscriptions: Map<string, Subscription>;
   invoices: Map<string, Invoice>;
+  apiKeys: Map<string, ApiKey>;
+  webhookEndpoints: Map<string, WebhookEndpoint>;
+  webhookDeliveries: Map<string, WebhookDelivery>;
 
   constructor() {
     this.merchants = new Map();
@@ -151,6 +190,9 @@ export class InMemoryRepository implements Repository {
     this.plans = new Map();
     this.subscriptions = new Map();
     this.invoices = new Map();
+    this.apiKeys = new Map();
+    this.webhookEndpoints = new Map();
+    this.webhookDeliveries = new Map();
   }
 
   async insertMerchant(merchant: Merchant): Promise<void> {
@@ -470,5 +512,104 @@ export class InMemoryRepository implements Repository {
   async getDriverLocation(driverId: string): Promise<DriverLocation | null> {
     const location = this.driverLocations.get(driverId);
     return location ? clone(location) : null;
+  }
+
+  async getOrderByExternalRef(
+    merchantId: string,
+    externalRef: string,
+  ): Promise<Order | null> {
+    const order = [...this.orders.values()].find(
+      (candidate) =>
+        candidate.merchantId === merchantId &&
+        candidate.externalRef === externalRef,
+    );
+    return order ? clone(order) : null;
+  }
+
+  async insertApiKey(apiKey: ApiKey): Promise<void> {
+    this.apiKeys.set(apiKey.id, clone(apiKey));
+  }
+
+  async updateApiKey(apiKey: ApiKey): Promise<void> {
+    this.apiKeys.set(apiKey.id, clone(apiKey));
+  }
+
+  async getApiKey(id: string): Promise<ApiKey | null> {
+    const apiKey = this.apiKeys.get(id);
+    return apiKey ? clone(apiKey) : null;
+  }
+
+  async getApiKeyByHash(keyHash: string): Promise<ApiKey | null> {
+    const apiKey = [...this.apiKeys.values()].find(
+      (candidate) => candidate.keyHash === keyHash,
+    );
+    return apiKey ? clone(apiKey) : null;
+  }
+
+  async listApiKeysByMerchant(merchantId: string): Promise<ApiKey[]> {
+    return [...this.apiKeys.values()]
+      .filter((apiKey) => apiKey.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async insertWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void> {
+    this.webhookEndpoints.set(endpoint.id, clone(endpoint));
+  }
+
+  async updateWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void> {
+    this.webhookEndpoints.set(endpoint.id, clone(endpoint));
+  }
+
+  async deleteWebhookEndpoint(id: string): Promise<void> {
+    this.webhookEndpoints.delete(id);
+  }
+
+  async getWebhookEndpoint(id: string): Promise<WebhookEndpoint | null> {
+    const endpoint = this.webhookEndpoints.get(id);
+    return endpoint ? clone(endpoint) : null;
+  }
+
+  async listWebhookEndpointsByMerchant(
+    merchantId: string,
+  ): Promise<WebhookEndpoint[]> {
+    return [...this.webhookEndpoints.values()]
+      .filter((endpoint) => endpoint.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async insertWebhookDelivery(delivery: WebhookDelivery): Promise<void> {
+    this.webhookDeliveries.set(delivery.id, clone(delivery));
+  }
+
+  async updateWebhookDelivery(delivery: WebhookDelivery): Promise<void> {
+    this.webhookDeliveries.set(delivery.id, clone(delivery));
+  }
+
+  async listWebhookDeliveriesByMerchant(
+    merchantId: string,
+    limit: number,
+  ): Promise<WebhookDelivery[]> {
+    return [...this.webhookDeliveries.values()]
+      .filter((delivery) => delivery.merchantId === merchantId)
+      .slice(-limit)
+      .reverse()
+      .map(clone);
+  }
+
+  async listPendingWebhookDeliveries(
+    limit: number,
+  ): Promise<WebhookDelivery[]> {
+    return [...this.webhookDeliveries.values()]
+      .filter((delivery) => delivery.status === "pending")
+      .slice(0, limit)
+      .map(clone);
+  }
+
+  async deletePendingWebhookDeliveries(endpointId: string): Promise<void> {
+    for (const [id, delivery] of this.webhookDeliveries) {
+      if (delivery.endpointId === endpointId && delivery.status === "pending") {
+        this.webhookDeliveries.delete(id);
+      }
+    }
   }
 }

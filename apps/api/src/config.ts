@@ -51,6 +51,14 @@ export interface AppConfig {
    * merchants (default true; admin-onboarded merchants exempt).
    */
   requireEmailVerificationForOrders: boolean;
+  /**
+   * Allow http:// webhook URLs (integrations). Local development
+   * only; refused in production — webhook payloads and signatures
+   * must travel over TLS.
+   */
+  webhookAllowHttp: boolean;
+  /** Seconds between webhook delivery drain passes. */
+  webhookIntervalSeconds: number;
 }
 
 export class ConfigError extends Error {
@@ -187,6 +195,21 @@ export function loadConfig(
     true,
     problems,
   );
+  const webhookAllowHttp = parseBool(env, "WEBHOOK_ALLOW_HTTP", false, problems);
+  if (webhookAllowHttp && nodeEnv === "production") {
+    problems.push(
+      "WEBHOOK_ALLOW_HTTP must never be enabled in production " +
+        "(webhook URLs must be https)",
+    );
+  }
+  const webhookIntervalSeconds = parseIntInRange(
+    env,
+    "WEBHOOK_INTERVAL_SECONDS",
+    15,
+    5,
+    3600,
+    problems,
+  );
 
   if (problems.length > 0) {
     throw new ConfigError(problems);
@@ -209,5 +232,7 @@ export function loadConfig(
     trialDays,
     vatRateBps,
     requireEmailVerificationForOrders,
+    webhookAllowHttp,
+    webhookIntervalSeconds,
   };
 }

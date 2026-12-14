@@ -37,7 +37,8 @@
 ## استيراد الطلبات من CSV
 
 - الأعمدة المطلوبة: `customerName, customerPhone, pickupAddress,
-  dropoffAddress, itemDescription`، والاختيارية: `itemQuantity,
+  dropoffAddress, itemDescription`، والاختيارية: `externalRef`
+  (رقم الطلب في متجرك، فريد داخل متجرك) و`itemQuantity,
   weightGrams, codAmountMinor` (بالهللات) وإحداثيات
   `pickupLat/Lng, dropoffLat/Lng` (كل زوج معًا).
 - منتج واحد في كل صف، وبحد أقصى ٥٠٠ صف في الملف.

@@ -5,6 +5,9 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import type {
+  ApiKey,
+  ApiKeyScope,
+  ApiKeyView,
   AuditAction,
   AuditEntry,
   CodCollection,
@@ -26,11 +29,19 @@ import type {
   Role,
   Subscription,
   User,
+  WebhookDelivery,
+  WebhookEndpoint,
+  WebhookEndpointView,
+  WebhookEventType,
 } from "./entities.ts";
 import {
+  API_KEY_SCOPES,
+  apiKeyView,
   merchantNotificationPreferences,
   merchantProfile,
   merchantStatus,
+  WEBHOOK_EVENT_TYPES,
+  webhookEndpointView,
 } from "./entities.ts";
 import {
   DomainError,
@@ -77,6 +88,9 @@ export const LIMITS = {
   paymentReference: 120,
   invoiceNote: 500,
   monthlyPriceMinor: 100_000_000,
+  externalRef: 120,
+  apiKeyName: 80,
+  webhookUrl: 500,
 } as const;
 
 const ROLES: readonly Role[] = [
@@ -152,6 +166,15 @@ export interface PublicTrackingView {
 /** Injected by the API layer; throws to signal a failed send. */
 export type NotificationSender = (notification: Notification) => Promise<void>;
 
+/**
+ * Injected by the API layer; returns the receiver's HTTP status
+ * code (2xx = delivered) or throws on network/SSRF failure.
+ */
+export type WebhookSender = (
+  delivery: WebhookDelivery,
+  endpoint: WebhookEndpoint,
+) => Promise<number>;
+
 export interface DispatchResult {
   attempted: number;
   sent: number;
@@ -161,6 +184,8 @@ export interface DispatchResult {
 }
 
 export interface CreateOrderInput {
+  /** Merchant store reference; unique per merchant when present. */
+  externalRef?: string | null;
   customerName: string;
   customerPhone: string;
   pickupAddress: string;
@@ -263,6 +288,7 @@ export interface OrderExportRow {
   dropoffLat: number | null;
   dropoffLng: number | null;
   items: string;
+  externalRef: string | null;
   weightGrams: number | null;
   codAmountMinor: number;
   driverId: string | null;
@@ -313,6 +339,7 @@ export const ORDER_IMPORT_COLUMNS = {
     "itemDescription",
   ],
   optional: [
+    "externalRef",
     "itemQuantity",
     "weightGrams",
     "codAmountMinor",
@@ -767,6 +794,11 @@ export class LogisticsService {
       return { description, quantity: item.quantity };
     });
     return {
+      externalRef: optionalText(
+        input.externalRef,
+        "externalRef",
+        LIMITS.externalRef,
+      ),
       customerName: requireText(input.customerName, "customerName", LIMITS.name),
       customerPhone: requirePhone(input.customerPhone, "customerPhone"),
       pickupAddress: requireText(
@@ -791,11 +823,22 @@ export class LogisticsService {
   }
 
   private async createOrderInternal(
-    actor: User,
+    actor: { id: string },
     merchantId: string,
     input: CreateOrderInput,
   ): Promise<Order> {
     const fields = this.validateCreateOrderInput(input);
+    if (fields.externalRef !== null) {
+      const existing = await this.repo.getOrderByExternalRef(
+        merchantId,
+        fields.externalRef,
+      );
+      if (existing) {
+        throw new ValidationError(
+          `externalRef already exists for this merchant: ${fields.externalRef}`,
+        );
+      }
+    }
     const at = this.now();
     const confirmationCode = this.confirmationCodeGen();
     const order: Order = {
@@ -1485,6 +1528,19 @@ export class LogisticsService {
       note: handover.note,
       at: handover.at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId,
+      "cod.handed_over",
+      {
+        handover: {
+          id: handover.id,
+          driverId: handover.driverId,
+          amountMinor: handover.amountMinor,
+          at: handover.at,
+        },
+      },
+      handover.at,
+    );
     return handover;
   }
 
@@ -1645,6 +1701,13 @@ export class LogisticsService {
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can read reports");
     }
+    return this.dailyReportInternal(merchantId, date);
+  }
+
+  private async dailyReportInternal(
+    merchantId: string,
+    date: string,
+  ): Promise<DailyReport> {
     if (!isRealCalendarDate(date)) {
       throw new ValidationError("date must be a real YYYY-MM-DD date");
     }
@@ -1930,6 +1993,7 @@ export class LogisticsService {
         items: order.items
           .map((item) => `${item.description} x${item.quantity}`)
           .join("; "),
+        externalRef: order.externalRef ?? null,
         weightGrams: order.weightGrams,
         codAmountMinor: order.codAmountMinor,
         driverId: order.driverId,
@@ -2059,6 +2123,7 @@ export class LogisticsService {
 
     const errors: ImportRowError[] = [];
     const inputs: CreateOrderInput[] = [];
+    const inputRows: number[] = [];
     for (const record of dataRecords) {
       if (record.cells.length !== header.length) {
         errors.push({
@@ -2073,6 +2138,7 @@ export class LogisticsService {
       };
       try {
         const input: CreateOrderInput = {
+          externalRef: value("externalRef") === "" ? null : value("externalRef"),
           customerName: value("customerName"),
           customerPhone: value("customerPhone"),
           pickupAddress: value("pickupAddress"),
@@ -2110,6 +2176,7 @@ export class LogisticsService {
         // Same validation as a single API-created order.
         this.validateCreateOrderInput(input);
         inputs.push(input);
+        inputRows.push(record.row);
       } catch (error) {
         errors.push({
           row: record.row,
@@ -2117,6 +2184,27 @@ export class LogisticsService {
             error instanceof Error ? error.message : "Invalid row",
         });
       }
+    }
+    // externalRef must be unique within the file and against the
+    // merchant's existing orders, or the all-or-nothing import
+    // would fail halfway through creation.
+    const seenRefs = new Map<string, number>();
+    for (let i = 0; i < inputs.length; i += 1) {
+      const ref = inputs[i].externalRef;
+      if (!ref) continue;
+      const row = inputRows[i];
+      if (seenRefs.has(ref)) {
+        errors.push({
+          row,
+          message: `externalRef duplicates row ${seenRefs.get(ref)}: ${ref}`,
+        });
+      } else if (await this.repo.getOrderByExternalRef(merchantId, ref)) {
+        errors.push({
+          row,
+          message: `externalRef already exists for this merchant: ${ref}`,
+        });
+      }
+      seenRefs.set(ref, row);
     }
     if (errors.length > 0) {
       throw new OrderImportError(errors);
@@ -3501,6 +3589,575 @@ export class LogisticsService {
     return updated;
   }
 
+  // ---- integrations: API keys, webhooks, externalRef ------------------
+
+  /**
+   * Creates a merchant API key (manager only). The plaintext secret
+   * is returned exactly once; only its SHA-256 hash is stored.
+   */
+  async createApiKey(
+    actorId: string,
+    merchantId: string,
+    input: { name: string; scopes: ApiKeyScope[] },
+  ): Promise<{ apiKey: ApiKeyView; secret: string }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const name = requireText(input.name, "name", LIMITS.apiKeyName);
+    const scopes = requireApiKeyScopes(input.scopes);
+    const secret = `lk_${randomBytes(32).toString("base64url")}`;
+    const at = this.now();
+    const apiKey: ApiKey = {
+      id: this.idGen(),
+      merchantId,
+      name,
+      prefix: secret.slice(0, 11),
+      keyHash: hashSecretValue(secret),
+      scopes,
+      createdBy: actor.id,
+      createdAt: at,
+      lastUsedAt: null,
+      revokedAt: null,
+    };
+    await this.repo.insertApiKey(apiKey);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "api_key_created",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `API key "${name}" (${apiKey.prefix}…) scopes: ${scopes.join(", ")}`,
+      at,
+    });
+    return { apiKey: apiKeyView(apiKey), secret };
+  }
+
+  async listApiKeys(
+    actorId: string,
+    merchantId: string,
+  ): Promise<ApiKeyView[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const keys = await this.repo.listApiKeysByMerchant(merchantId);
+    return keys.map(apiKeyView);
+  }
+
+  /** Revokes a key immediately; revoking twice is a clear error. */
+  async revokeApiKey(
+    actorId: string,
+    merchantId: string,
+    keyId: string,
+  ): Promise<ApiKeyView> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const apiKey = await this.requireApiKeyInMerchant(merchantId, keyId);
+    if (apiKey.revokedAt !== null) {
+      throw new ValidationError("API key was already revoked");
+    }
+    const at = this.now();
+    apiKey.revokedAt = at;
+    await this.repo.updateApiKey(apiKey);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "api_key_revoked",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `API key "${apiKey.name}" (${apiKey.prefix}…) revoked`,
+      at,
+    });
+    return apiKeyView(apiKey);
+  }
+
+  private async requireApiKeyInMerchant(
+    merchantId: string,
+    keyId: string,
+  ): Promise<ApiKey> {
+    const apiKey = await this.repo.getApiKey(keyId);
+    if (!apiKey) {
+      throw new NotFoundError(`API key ${keyId} not found`);
+    }
+    if (apiKey.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "API key belongs to a different merchant",
+      );
+    }
+    return apiKey;
+  }
+
+  /**
+   * Authenticates a presented `lk_...` secret. Returns the key
+   * record (merchant + scopes) or null; revoked keys never
+   * authenticate. Updates lastUsedAt on success. The caller (HTTP
+   * layer) still enforces scope, merchant match, suspension, and
+   * per-key rate limiting.
+   */
+  async authenticateApiKey(secret: unknown): Promise<ApiKey | null> {
+    if (
+      typeof secret !== "string" ||
+      !secret.startsWith("lk_") ||
+      secret.length > 256
+    ) {
+      return null;
+    }
+    const hash = hashSecretValue(secret);
+    const apiKey = await this.repo.getApiKeyByHash(hash);
+    const matches = hashesEqual(apiKey?.keyHash ?? DUMMY_SECRET_HASH, hash);
+    if (!apiKey || !matches || apiKey.revokedAt !== null) {
+      return null;
+    }
+    apiKey.lastUsedAt = this.now();
+    await this.repo.updateApiKey(apiKey);
+    return apiKey;
+  }
+
+  // API-key-scoped operations. The HTTP layer has already verified
+  // the key, its scope, and that the path merchant is the key's
+  // merchant; these methods re-check merchant existence/suspension
+  // and plan limits so a key can never outlive its merchant's state.
+
+  private async requireMerchantForApiKey(
+    merchantId: string,
+  ): Promise<Merchant> {
+    const merchant = await this.requireMerchant(merchantId);
+    if (merchantStatus(merchant) === "suspended") {
+      throw suspendedError();
+    }
+    return merchant;
+  }
+
+  async apiCreateOrder(
+    apiKey: ApiKey,
+    input: CreateOrderInput,
+  ): Promise<Order> {
+    await this.requireMerchantForApiKey(apiKey.merchantId);
+    // Plan limits apply; the email-verification gate does not (the
+    // key was issued by the merchant's manager from the dashboard).
+    await this.enforcePlanLimit(apiKey.merchantId, "orders", 1);
+    return this.createOrderInternal(
+      { id: `api-key:${apiKey.id}` },
+      apiKey.merchantId,
+      input,
+    );
+  }
+
+  async apiListOrders(apiKey: ApiKey): Promise<Order[]> {
+    await this.requireMerchantForApiKey(apiKey.merchantId);
+    return this.repo.listOrdersByMerchant(apiKey.merchantId);
+  }
+
+  async apiGetOrder(apiKey: ApiKey, orderId: string): Promise<Order> {
+    await this.requireMerchantForApiKey(apiKey.merchantId);
+    return this.requireOrderInMerchant(apiKey.merchantId, orderId);
+  }
+
+  async apiGetOrderByExternalRef(
+    apiKey: ApiKey,
+    externalRef: string,
+  ): Promise<Order> {
+    await this.requireMerchantForApiKey(apiKey.merchantId);
+    return this.requireOrderByExternalRef(apiKey.merchantId, externalRef);
+  }
+
+  async apiDailyReport(apiKey: ApiKey, date: string): Promise<DailyReport> {
+    await this.requireMerchantForApiKey(apiKey.merchantId);
+    return this.dailyReportInternal(apiKey.merchantId, date);
+  }
+
+  /** Dashboard lookup by the merchant's own store reference. */
+  async getOrderByExternalRef(
+    actorId: string,
+    merchantId: string,
+    externalRef: string,
+  ): Promise<Order> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderByExternalRef(
+      merchantId,
+      externalRef,
+    );
+    await this.requireOrderVisibility(actor, order);
+    return order;
+  }
+
+  private async requireOrderByExternalRef(
+    merchantId: string,
+    externalRef: string,
+  ): Promise<Order> {
+    const ref = requireText(externalRef, "externalRef", LIMITS.externalRef);
+    const order = await this.repo.getOrderByExternalRef(merchantId, ref);
+    if (!order) {
+      throw new NotFoundError(`Order with externalRef ${ref} not found`);
+    }
+    return order;
+  }
+
+  /**
+   * Registers a webhook endpoint (manager only). The signing secret
+   * is returned exactly once and never again. URL shape is checked
+   * here; SSRF/DNS checks live in the HTTP layer (webhooks.ts),
+   * which also re-checks at delivery time.
+   */
+  async createWebhookEndpoint(
+    actorId: string,
+    merchantId: string,
+    input: { url: string; events: WebhookEventType[] },
+    options: { allowHttp?: boolean } = {},
+  ): Promise<{ webhook: WebhookEndpointView; secret: string }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const url = requireWebhookUrl(input.url, options.allowHttp === true);
+    const events = requireWebhookEvents(input.events);
+    const at = this.now();
+    const endpoint: WebhookEndpoint = {
+      id: this.idGen(),
+      merchantId,
+      url,
+      events,
+      secret: `whsec_${randomBytes(32).toString("base64url")}`,
+      enabled: true,
+      disabledReason: null,
+      consecutiveFailures: 0,
+      createdBy: actor.id,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.repo.insertWebhookEndpoint(endpoint);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "webhook_created",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `Webhook ${url} events: ${events.join(", ")}`,
+      at,
+    });
+    return { webhook: webhookEndpointView(endpoint), secret: endpoint.secret };
+  }
+
+  async listWebhookEndpoints(
+    actorId: string,
+    merchantId: string,
+  ): Promise<WebhookEndpointView[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const endpoints =
+      await this.repo.listWebhookEndpointsByMerchant(merchantId);
+    return endpoints.map(webhookEndpointView);
+  }
+
+  /**
+   * Updates url/events/enabled. Re-enabling clears the failure
+   * counter and disabled reason (the manager's explicit retry).
+   */
+  async updateWebhookEndpoint(
+    actorId: string,
+    merchantId: string,
+    endpointId: string,
+    input: {
+      url?: string;
+      events?: WebhookEventType[];
+      enabled?: boolean;
+    },
+    options: { allowHttp?: boolean } = {},
+  ): Promise<WebhookEndpointView> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const endpoint = await this.requireWebhookInMerchant(
+      merchantId,
+      endpointId,
+    );
+    if (input.url !== undefined) {
+      endpoint.url = requireWebhookUrl(input.url, options.allowHttp === true);
+    }
+    if (input.events !== undefined) {
+      endpoint.events = requireWebhookEvents(input.events);
+    }
+    if (input.enabled !== undefined) {
+      if (typeof input.enabled !== "boolean") {
+        throw new ValidationError("enabled must be a boolean");
+      }
+      endpoint.enabled = input.enabled;
+      if (input.enabled) {
+        endpoint.disabledReason = null;
+        endpoint.consecutiveFailures = 0;
+      }
+    }
+    const at = this.now();
+    endpoint.updatedAt = at;
+    await this.repo.updateWebhookEndpoint(endpoint);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "webhook_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note:
+        `Webhook ${endpoint.url} enabled=${endpoint.enabled} ` +
+        `events: ${endpoint.events.join(", ")}`,
+      at,
+    });
+    return webhookEndpointView(endpoint);
+  }
+
+  /** Deletes an endpoint and its still-pending deliveries. */
+  async deleteWebhookEndpoint(
+    actorId: string,
+    merchantId: string,
+    endpointId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const endpoint = await this.requireWebhookInMerchant(
+      merchantId,
+      endpointId,
+    );
+    await this.repo.deletePendingWebhookDeliveries(endpoint.id);
+    await this.repo.deleteWebhookEndpoint(endpoint.id);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "webhook_deleted",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `Webhook ${endpoint.url} deleted`,
+      at: this.now(),
+    });
+  }
+
+  private async requireWebhookInMerchant(
+    merchantId: string,
+    endpointId: string,
+  ): Promise<WebhookEndpoint> {
+    const endpoint = await this.repo.getWebhookEndpoint(endpointId);
+    if (!endpoint) {
+      throw new NotFoundError(`Webhook ${endpointId} not found`);
+    }
+    if (endpoint.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Webhook belongs to a different merchant",
+      );
+    }
+    return endpoint;
+  }
+
+  /** Recent deliveries for the manager's delivery log (newest first). */
+  async listWebhookDeliveries(
+    actorId: string,
+    merchantId: string,
+    limit: number = 50,
+  ): Promise<WebhookDelivery[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new ValidationError("limit must be an integer between 1 and 200");
+    }
+    return this.repo.listWebhookDeliveriesByMerchant(merchantId, limit);
+  }
+
+  /**
+   * Enqueues a signed test ping to one endpoint (manager only) so
+   * the merchant can verify their receiver + signature handling.
+   * Works even while the endpoint is disabled.
+   */
+  async sendWebhookTestPing(
+    actorId: string,
+    merchantId: string,
+    endpointId: string,
+  ): Promise<WebhookDelivery> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const endpoint = await this.requireWebhookInMerchant(
+      merchantId,
+      endpointId,
+    );
+    const at = this.now();
+    const delivery: WebhookDelivery = {
+      id: this.idGen(),
+      merchantId,
+      endpointId: endpoint.id,
+      event: "webhook.test",
+      payload: {
+        event: "webhook.test",
+        createdAt: at,
+        merchantId,
+        data: { message: "Test ping from the logistics platform" },
+      },
+      status: "pending",
+      attempts: 0,
+      lastError: null,
+      lastStatusCode: null,
+      nextAttemptAt: null,
+      createdAt: at,
+      deliveredAt: null,
+    };
+    delivery.payload.id = delivery.id;
+    await this.repo.insertWebhookDelivery(delivery);
+    return delivery;
+  }
+
+  /** Fans an event out to the merchant's enabled, subscribed endpoints. */
+  private async enqueueWebhookEvent(
+    merchantId: string,
+    event: WebhookEventType,
+    data: Record<string, unknown>,
+    at: string,
+  ): Promise<void> {
+    const endpoints =
+      await this.repo.listWebhookEndpointsByMerchant(merchantId);
+    for (const endpoint of endpoints) {
+      if (!endpoint.enabled || !endpoint.events.includes(event)) {
+        continue;
+      }
+      const delivery: WebhookDelivery = {
+        id: this.idGen(),
+        merchantId,
+        endpointId: endpoint.id,
+        event,
+        payload: { event, createdAt: at, merchantId, data },
+        status: "pending",
+        attempts: 0,
+        lastError: null,
+        lastStatusCode: null,
+        nextAttemptAt: null,
+        createdAt: at,
+        deliveredAt: null,
+      };
+      delivery.payload.id = delivery.id;
+      await this.repo.insertWebhookDelivery(delivery);
+    }
+  }
+
+  /**
+   * Delivers pending webhook deliveries through the injected sender
+   * (HTTP + SSRF checks live in apps/api/src/webhooks.ts). The
+   * sender returns the HTTP status code; 2xx is success, anything
+   * else (or a throw) is a failure with exponential backoff.
+   * Exhausted deliveries increment the endpoint's consecutive
+   * failures; reaching autoDisableAfter disables the endpoint and
+   * audit-logs it. Any success resets the counter.
+   */
+  async dispatchWebhooks(
+    sender: WebhookSender,
+    options: {
+      limit?: number;
+      maxAttempts?: number;
+      retryBaseMs?: number;
+      autoDisableAfter?: number;
+    } = {},
+  ): Promise<DispatchResult> {
+    const limit = options.limit ?? 50;
+    const maxAttempts = options.maxAttempts ?? 5;
+    const retryBaseMs = options.retryBaseMs ?? 30_000;
+    const autoDisableAfter = options.autoDisableAfter ?? 5;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+      throw new ValidationError("limit must be an integer between 1 and 500");
+    }
+    if (
+      !Number.isInteger(maxAttempts) ||
+      maxAttempts < 1 ||
+      maxAttempts > 10
+    ) {
+      throw new ValidationError(
+        "maxAttempts must be an integer between 1 and 10",
+      );
+    }
+    if (
+      !Number.isInteger(retryBaseMs) ||
+      retryBaseMs < 0 ||
+      retryBaseMs > 3_600_000
+    ) {
+      throw new ValidationError(
+        "retryBaseMs must be an integer between 0 and 3600000",
+      );
+    }
+    const nowMs = Date.parse(this.now());
+    const pending = await this.repo.listPendingWebhookDeliveries(limit);
+    let attempted = 0;
+    let sent = 0;
+    let failed = 0;
+    let retrying = 0;
+    for (const delivery of pending) {
+      if (
+        delivery.nextAttemptAt !== null &&
+        Date.parse(delivery.nextAttemptAt) > nowMs
+      ) {
+        retrying += 1;
+        continue;
+      }
+      const endpoint = await this.repo.getWebhookEndpoint(delivery.endpointId);
+      if (!endpoint) {
+        delivery.status = "failed";
+        delivery.lastError = "Endpoint deleted";
+        await this.repo.updateWebhookDelivery(delivery);
+        failed += 1;
+        continue;
+      }
+      attempted += 1;
+      delivery.attempts += 1;
+      let statusCode: number | null = null;
+      let errorMessage: string | null = null;
+      try {
+        statusCode = await sender(delivery, endpoint);
+        if (statusCode < 200 || statusCode >= 300) {
+          errorMessage = `Receiver responded HTTP ${statusCode}`;
+        }
+      } catch (error) {
+        errorMessage =
+          error instanceof Error ? error.message : "Delivery failed";
+      }
+      delivery.lastStatusCode = statusCode;
+      if (errorMessage === null) {
+        delivery.status = "delivered";
+        delivery.deliveredAt = this.now();
+        delivery.lastError = null;
+        delivery.nextAttemptAt = null;
+        await this.repo.updateWebhookDelivery(delivery);
+        if (endpoint.consecutiveFailures !== 0) {
+          endpoint.consecutiveFailures = 0;
+          endpoint.updatedAt = this.now();
+          await this.repo.updateWebhookEndpoint(endpoint);
+        }
+        sent += 1;
+        continue;
+      }
+      delivery.lastError = errorMessage.slice(0, 500);
+      if (delivery.attempts >= maxAttempts) {
+        delivery.status = "failed";
+        delivery.nextAttemptAt = null;
+        await this.repo.updateWebhookDelivery(delivery);
+        failed += 1;
+        endpoint.consecutiveFailures += 1;
+        endpoint.updatedAt = this.now();
+        if (
+          endpoint.enabled &&
+          endpoint.consecutiveFailures >= autoDisableAfter
+        ) {
+          endpoint.enabled = false;
+          endpoint.disabledReason =
+            `Auto-disabled after ${endpoint.consecutiveFailures} ` +
+            "consecutive failed deliveries";
+          await this.repo.updateWebhookEndpoint(endpoint);
+          await this.recordAudit({
+            merchantId: endpoint.merchantId,
+            actorId: "system",
+            action: "webhook_auto_disabled",
+            orderId: null,
+            driverId: null,
+            amountMinor: null,
+            note: `Webhook ${endpoint.url}: ${endpoint.disabledReason}`,
+            at: this.now(),
+          });
+        } else {
+          await this.repo.updateWebhookEndpoint(endpoint);
+        }
+      } else {
+        const backoffMs = Math.min(
+          retryBaseMs * 2 ** (delivery.attempts - 1),
+          3_600_000,
+        );
+        delivery.nextAttemptAt = new Date(nowMs + backoffMs).toISOString();
+        await this.repo.updateWebhookDelivery(delivery);
+        retrying += 1;
+      }
+    }
+    return { attempted, sent, failed, retrying };
+  }
+
   // ---- guards ----------------------------------------------------------
 
   private async requireActor(actorId: string): Promise<User> {
@@ -3674,6 +4331,32 @@ export class LogisticsService {
         orderId: order.id,
         status: to,
       }, at);
+    }
+    // Webhooks (integrations): creation fires order.created only;
+    // every later transition fires order.status_changed, plus the
+    // specific outcome event for delivered/failed.
+    const orderData = {
+      order: {
+        id: order.id,
+        externalRef: order.externalRef ?? null,
+        status: to,
+        previousStatus: from,
+        driverId: order.driverId,
+        codAmountMinor: order.codAmountMinor,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+      },
+    };
+    if (from === null) {
+      await this.enqueueWebhookEvent(order.merchantId, "order.created", orderData, at);
+    } else {
+      await this.enqueueWebhookEvent(order.merchantId, "order.status_changed", orderData, at);
+      if (to === "delivered") {
+        await this.enqueueWebhookEvent(order.merchantId, "order.delivered", orderData, at);
+      }
+      if (to === "failed") {
+        await this.enqueueWebhookEvent(order.merchantId, "order.failed", orderData, at);
+      }
     }
   }
 
@@ -3921,4 +4604,70 @@ function hashesEqual(a: string, b: string): boolean {
 
 function hashConfirmationCode(code: string): string {
   return createHash("sha256").update(code).digest("hex");
+}
+
+const DUMMY_SECRET_HASH = hashSecretValue("dummy-secret-for-constant-time-compare");
+
+function hashSecretValue(secret: string): string {
+  return createHash("sha256").update(secret).digest("hex");
+}
+
+function requireApiKeyScopes(scopes: ApiKeyScope[]): ApiKeyScope[] {
+  if (!Array.isArray(scopes) || scopes.length === 0) {
+    throw new ValidationError(
+      `scopes must be a non-empty array of: ${API_KEY_SCOPES.join(", ")}`,
+    );
+  }
+  const unique = [...new Set(scopes)];
+  for (const scope of unique) {
+    if (!API_KEY_SCOPES.includes(scope)) {
+      throw new ValidationError(`Unknown API key scope: ${String(scope)}`);
+    }
+  }
+  return unique;
+}
+
+function requireWebhookEvents(events: WebhookEventType[]): WebhookEventType[] {
+  if (!Array.isArray(events) || events.length === 0) {
+    throw new ValidationError(
+      `events must be a non-empty array of: ${WEBHOOK_EVENT_TYPES.join(", ")}`,
+    );
+  }
+  const unique = [...new Set(events)];
+  for (const event of unique) {
+    if (!WEBHOOK_EVENT_TYPES.includes(event)) {
+      throw new ValidationError(`Unknown webhook event: ${String(event)}`);
+    }
+  }
+  return unique;
+}
+
+/**
+ * Webhook URL shape: https (http only when the deployment explicitly
+ * allows it for local development), no embedded credentials, a real
+ * hostname. Private/loopback targets and DNS results are rejected
+ * by the SSRF guard in the API layer at create and delivery time.
+ */
+function requireWebhookUrl(value: string, allowHttp: boolean): string {
+  const url = requireText(value, "url", LIMITS.webhookUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ValidationError("url must be a valid https URL");
+  }
+  if (parsed.protocol !== "https:" && !(allowHttp && parsed.protocol === "http:")) {
+    throw new ValidationError(
+      allowHttp
+        ? "url must be an http(s) URL"
+        : "url must be an https URL",
+    );
+  }
+  if (parsed.username || parsed.password) {
+    throw new ValidationError("url must not contain credentials");
+  }
+  if (!parsed.hostname) {
+    throw new ValidationError("url must contain a hostname");
+  }
+  return url;
 }

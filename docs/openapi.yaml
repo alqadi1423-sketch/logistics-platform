@@ -1,0 +1,942 @@
+openapi: 3.1.0
+info:
+  title: Logistics Platform API
+  version: 0.1.0
+  description: |
+    منصة لوجستية وتوصيل للمتاجر وشركات التوصيل.
+    دليل البدء السريع بالعربية في docs/API.md.
+
+    المصادقة:
+    - جلسة مستخدم: `Authorization: Bearer <session token>` من POST /login
+      (أو كوكي httpOnly للوحة التحكم مع ترويسة x-csrf-token للتعديلات).
+    - مفتاح API للمتجر: `Authorization: Bearer lk_...` بصلاحيات محدودة
+      (orders:read / orders:write / reports:read)، لمتجره فقط، وعلى
+      نقاط محددة فقط موسومة في هذا الملف.
+
+    المال دائمًا بالهللات (أعداد صحيحة، minor units). الأخطاء بشكل
+    `{error: {code, message, messageAr?}}`.
+servers:
+  - url: http://localhost:3000
+    description: Local development
+security:
+  - bearerSession: []
+tags:
+  - name: auth
+  - name: orders
+  - name: drivers
+  - name: reports
+  - name: integrations
+  - name: admin
+paths:
+  /health:
+    get:
+      tags: [auth]
+      summary: Liveness probe (no auth)
+      security: []
+      responses:
+        "200": { description: Process is up }
+  /ready:
+    get:
+      tags: [auth]
+      summary: Readiness probe — DB answers and not shutting down (no auth)
+      security: []
+      responses:
+        "200": { description: Ready }
+        "503": { description: Not ready }
+  /bootstrap:
+    post:
+      tags: [auth]
+      summary: Create the platform admin (first run only)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10 }
+      responses:
+        "201": { description: "{user, accessKey, token}" }
+        "409": { description: Admin already exists }
+  /login:
+    post:
+      tags: [auth]
+      summary: Login by email+password or by access key
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+                accessKey: { type: string }
+                userId: { type: string }
+      responses:
+        "200": { description: "{user, token} + session/csrf cookies" }
+        "401": { description: Invalid credentials }
+        "429": { description: Rate limited }
+  /logout:
+    post:
+      tags: [auth]
+      summary: Revoke the current session
+      responses:
+        "200": { description: "{ok: true}" }
+  /me:
+    get:
+      tags: [auth]
+      summary: Current user
+      responses:
+        "200": { description: "{user}" }
+  /auth/password/set:
+    post:
+      tags: [auth]
+      summary: Set a password for the first time
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, minLength: 10, maxLength: 128 }
+      responses:
+        "200": { description: "{ok: true}" }
+        "409": { description: Password already set }
+  /auth/password/change:
+    post:
+      tags: [auth]
+      summary: Change password (revokes other sessions)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string }
+                newPassword: { type: string, minLength: 10, maxLength: 128 }
+      responses:
+        "200": { description: "{ok: true}" }
+        "401": { description: Invalid current password }
+  /auth/password-reset/request:
+    post:
+      tags: [auth]
+      summary: Request a password reset (always 202)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "202": { description: Accepted (no account-existence leak) }
+  /auth/password-reset/confirm:
+    post:
+      tags: [auth]
+      summary: Confirm a password reset with the emailed token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, newPassword]
+              properties:
+                token: { type: string }
+                newPassword: { type: string, minLength: 10, maxLength: 128 }
+      responses:
+        "200": { description: "{ok: true}" }
+        "400": { description: Invalid or expired token }
+  /auth/email-verification/request:
+    post:
+      tags: [auth]
+      summary: Request an email-verification token
+      responses:
+        "202": { description: Accepted }
+  /auth/email-verification/confirm:
+    post:
+      tags: [auth]
+      summary: Confirm email verification
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200": { description: "{ok: true, user}" }
+        "400": { description: Invalid or expired token }
+  /plans:
+    get:
+      tags: [auth]
+      summary: Public plan catalogue (active plans)
+      security: []
+      responses:
+        "200": { description: "{plans}" }
+  /signup:
+    post:
+      tags: [auth]
+      summary: Self-service merchant signup (generic response)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [merchantName, managerName, email, password]
+              properties:
+                merchantName: { type: string }
+                managerName: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, minLength: 10 }
+      responses:
+        "202": { description: Accepted }
+        "429": { description: Rate limited }
+  /merchants:
+    post:
+      tags: [admin]
+      summary: Create a merchant (platform admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+      responses:
+        "201": { description: "{merchant}" }
+  /merchants/{merchantId}/users:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Create a merchant user (admin bootstraps manager; then manager)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, role]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                role:
+                  type: string
+                  enum: [merchant_manager, merchant_staff]
+                password: { type: string, minLength: 10 }
+      responses:
+        "201": { description: "{user, accessKey}" }
+    get:
+      tags: [admin]
+      summary: List merchant users (members)
+      responses:
+        "200": { description: "{users}" }
+  /merchants/{merchantId}/drivers:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [drivers]
+      summary: Create a driver (manager)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, phone]
+              properties:
+                name: { type: string }
+                email: { type: string, format: email }
+                phone: { type: string }
+                vehicle: { type: [string, "null"] }
+                password: { type: string, minLength: 10 }
+      responses:
+        "201": { description: "{driver, accessKey}" }
+    get:
+      tags: [drivers]
+      summary: List drivers (members)
+      responses:
+        "200": { description: "{drivers}" }
+  /merchants/{merchantId}/orders:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [orders]
+      summary: Create an order (manager/staff, or API key orders:write)
+      description: |
+        externalRef is the store's own reference: optional, unique per
+        merchant; a duplicate is a 400, so retries cannot double-create.
+      security:
+        - bearerSession: []
+        - merchantApiKey: [orders:write]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrder"
+      responses:
+        "201": { description: "{order}" }
+        "400": { description: Validation (incl. duplicate externalRef) }
+        "403": { description: Forbidden / missing scope / plan limit }
+        "429": { description: API-key rate limit }
+    get:
+      tags: [orders]
+      summary: List orders (members; drivers see own; API key orders:read)
+      security:
+        - bearerSession: []
+        - merchantApiKey: [orders:read]
+      responses:
+        "200": { description: "{orders}" }
+  /merchants/{merchantId}/orders/by-external-ref/{externalRef}:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: externalRef
+        in: path
+        required: true
+        schema: { type: string, maxLength: 120 }
+    get:
+      tags: [orders]
+      summary: Look up an order by the store's externalRef (orders:read)
+      security:
+        - bearerSession: []
+        - merchantApiKey: [orders:read]
+      responses:
+        "200": { description: "{order}" }
+        "404": { description: No order with that externalRef }
+  /merchants/{merchantId}/orders/{orderId}:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [orders]
+      summary: Get one order (orders:read)
+      security:
+        - bearerSession: []
+        - merchantApiKey: [orders:read]
+      responses:
+        "200": { description: "{order}" }
+        "404": { description: Not found }
+  /merchants/{merchantId}/orders/{orderId}/assign:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Assign a driver (manager)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driverId]
+              properties:
+                driverId: { type: string }
+      responses:
+        "200": { description: "{order}" }
+  /merchants/{merchantId}/orders/{orderId}/unassign:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Unassign the driver (manager)
+      responses:
+        "200": { description: "{order}" }
+  /merchants/{merchantId}/orders/{orderId}/status:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Advance order status (assigned driver; manager cancels/returns)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to]
+              properties:
+                to:
+                  type: string
+                  enum: [picked_up, in_transit, failed, returned, cancelled]
+                note: { type: [string, "null"] }
+      responses:
+        "200": { description: "{order}" }
+  /merchants/{merchantId}/orders/{orderId}/deliver:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Deliver with proof (assigned driver, from in_transit)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [proof]
+              properties:
+                proof:
+                  type: object
+                  required: [type]
+                  properties:
+                    type:
+                      type: string
+                      enum: [confirmation_code, photo]
+                    code: { type: string }
+                    photoRef: { type: string }
+                    photoBase64: { type: string }
+                    photoContentType:
+                      type: string
+                      enum: [image/jpeg, image/png, image/webp]
+                collectedMinor: { type: integer, minimum: 0 }
+                allowPartial: { type: boolean }
+                note: { type: [string, "null"] }
+      responses:
+        "200": { description: "{order, proof, cod}" }
+  /merchants/{merchantId}/orders/{orderId}/return:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Mark returned with reason (driver or manager)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+                conditionNote: { type: [string, "null"] }
+      responses:
+        "201": { description: "{return}" }
+  /merchants/{merchantId}/orders/import:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [orders]
+      summary: Bulk CSV order import (manager; all-or-nothing)
+      description: |
+        Columns: customerName, customerPhone, pickupAddress,
+        dropoffAddress, itemDescription (required); externalRef,
+        itemQuantity, weightGrams, codAmountMinor, pickupLat/Lng,
+        dropoffLat/Lng (optional). Max 500 rows.
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string }
+      responses:
+        "201": { description: "{imported, orderIds}" }
+        "400": { description: Row-numbered errors; nothing imported }
+  /merchants/{merchantId}/drivers/{driverId}/cod-summary:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [drivers]
+      summary: Driver COD position (collected / handed over / outstanding)
+      responses:
+        "200": { description: "{summary}" }
+  /merchants/{merchantId}/drivers/{driverId}/handovers:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Record cash handed back by the driver (manager)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amountMinor]
+              properties:
+                amountMinor: { type: integer, minimum: 1 }
+                note: { type: [string, "null"] }
+      responses:
+        "201": { description: "{handover}" }
+  /merchants/{merchantId}/returns/pending:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [orders]
+      summary: Returns awaiting receipt confirmation
+      responses:
+        "200": { description: "{returns}" }
+  /merchants/{merchantId}/returns:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [orders]
+      summary: All returns
+      responses:
+        "200": { description: "{returns}" }
+  /merchants/{merchantId}/returns/{returnId}/confirm:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: returnId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [orders]
+      summary: Confirm returned goods received (manager)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                conditionNote: { type: [string, "null"] }
+      responses:
+        "200": { description: "{return}" }
+  /merchants/{merchantId}/reports/daily:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: date
+        in: query
+        schema: { type: string, format: date }
+        description: YYYY-MM-DD (UTC); default today
+    get:
+      tags: [reports]
+      summary: Daily closing report (manager/staff, or API key reports:read)
+      security:
+        - bearerSession: []
+        - merchantApiKey: [reports:read]
+      responses:
+        "200": { description: "{report}" }
+  /merchants/{merchantId}/reports/weekly:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: weekStart
+        in: query
+        schema: { type: string, format: date }
+        description: YYYY-MM-DD; default Monday of current UTC week
+    get:
+      tags: [reports]
+      summary: Weekly pilot metrics (manager or platform admin)
+      responses:
+        "200": { description: "{report}" }
+  /merchants/{merchantId}/export/orders.csv:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [reports]
+      summary: Orders CSV export (manager; no tokens/hashes)
+      responses:
+        "200":
+          description: CSV file
+          content:
+            text/csv:
+              schema: { type: string }
+  /merchants/{merchantId}/export/settlements.csv:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [reports]
+      summary: COD settlements CSV export (manager)
+      responses:
+        "200":
+          description: CSV file
+          content:
+            text/csv:
+              schema: { type: string }
+  /driver/today:
+    get:
+      tags: [drivers]
+      summary: Driver's assigned orders for today (driver session)
+      responses:
+        "200": { description: "{driver, location, orders}" }
+  /driver/location-sharing:
+    post:
+      tags: [drivers]
+      summary: Driver opt-in/out of location sharing
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        "200": { description: "{ok, locationSharing}" }
+  /driver/location:
+    post:
+      tags: [drivers]
+      summary: Post current driver location (sharing must be on)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [lat, lng]
+              properties:
+                lat: { type: number, minimum: -90, maximum: 90 }
+                lng: { type: number, minimum: -180, maximum: 180 }
+      responses:
+        "200": { description: "{location}" }
+  /track/{token}:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [orders]
+      summary: Public customer tracking (HTML for browsers, JSON for API)
+      security: []
+      responses:
+        "200": { description: "{tracking}" }
+        "404": { description: Unknown token }
+  /merchants/{merchantId}/api-keys:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [integrations]
+      summary: Create a merchant API key (manager; secret shown once)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, scopes]
+              properties:
+                name: { type: string, maxLength: 80 }
+                scopes:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    enum: [orders:read, orders:write, reports:read]
+      responses:
+        "201":
+          description: "{apiKey, secret} — secret is returned only here"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  apiKey: { $ref: "#/components/schemas/ApiKey" }
+                  secret: { type: string, example: lk_... }
+    get:
+      tags: [integrations]
+      summary: List API keys (manager; never secret or hash)
+      responses:
+        "200":
+          description: "{apiKeys}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  apiKeys:
+                    type: array
+                    items: { $ref: "#/components/schemas/ApiKey" }
+  /merchants/{merchantId}/api-keys/{keyId}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: keyId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [integrations]
+      summary: Revoke an API key immediately (manager)
+      responses:
+        "200": { description: "{apiKey}" }
+  /merchants/{merchantId}/webhooks:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [integrations]
+      summary: Register a webhook endpoint (manager; secret shown once)
+      description: |
+        URL must be https and resolve only to public IPs (SSRF guard,
+        re-checked at delivery). Events: order.created,
+        order.status_changed, order.delivered, order.failed,
+        cod.handed_over. Deliveries are signed:
+        x-webhook-signature = sha256=HMAC(secret, timestamp + "." + body).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, events]
+              properties:
+                url: { type: string, format: uri }
+                events:
+                  type: array
+                  minItems: 1
+                  items: { $ref: "#/components/schemas/WebhookEvent" }
+      responses:
+        "201":
+          description: "{webhook, secret} — secret is returned only here"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhook: { $ref: "#/components/schemas/Webhook" }
+                  secret: { type: string, example: whsec_... }
+        "400": { description: Invalid URL / non-public target / bad event }
+    get:
+      tags: [integrations]
+      summary: List webhook endpoints (manager; never the secret)
+      responses:
+        "200":
+          description: "{webhooks}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  webhooks:
+                    type: array
+                    items: { $ref: "#/components/schemas/Webhook" }
+  /merchants/{merchantId}/webhooks/{webhookId}:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: webhookId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [integrations]
+      summary: Update url/events/enabled (manager; re-enable resets failures)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string, format: uri }
+                events:
+                  type: array
+                  minItems: 1
+                  items: { $ref: "#/components/schemas/WebhookEvent" }
+                enabled: { type: boolean }
+      responses:
+        "200": { description: "{webhook}" }
+    delete:
+      tags: [integrations]
+      summary: Delete a webhook endpoint and its pending deliveries (manager)
+      responses:
+        "200": { description: "{ok: true}" }
+  /merchants/{merchantId}/webhooks/{webhookId}/test:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: webhookId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [integrations]
+      summary: Send a signed webhook.test ping now (manager)
+      responses:
+        "202":
+          description: "{delivery} after the first attempt"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  delivery: { $ref: "#/components/schemas/WebhookDelivery" }
+  /merchants/{merchantId}/webhook-deliveries:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: limit
+        in: query
+        schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    get:
+      tags: [integrations]
+      summary: Recent webhook deliveries, newest first (manager)
+      responses:
+        "200":
+          description: "{deliveries}"
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deliveries:
+                    type: array
+                    items: { $ref: "#/components/schemas/WebhookDelivery" }
+components:
+  securitySchemes:
+    bearerSession:
+      type: http
+      scheme: bearer
+      description: Session token from POST /login
+    merchantApiKey:
+      type: http
+      scheme: bearer
+      description: |
+        Merchant API key (lk_...) with scopes. Only valid on endpoints
+        that declare the matching scope, and only for its own merchant.
+  parameters:
+    MerchantId:
+      name: merchantId
+      in: path
+      required: true
+      schema: { type: string }
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    GeoPoint:
+      type: object
+      required: [lat, lng]
+      properties:
+        lat: { type: number, minimum: -90, maximum: 90 }
+        lng: { type: number, minimum: -180, maximum: 180 }
+    CreateOrder:
+      type: object
+      required: [customerName, customerPhone, pickupAddress, dropoffAddress, items]
+      properties:
+        externalRef:
+          type: [string, "null"]
+          maxLength: 120
+          description: Store's own reference; unique per merchant
+        customerName: { type: string, maxLength: 120 }
+        customerPhone: { type: string }
+        pickupAddress: { type: string, maxLength: 500 }
+        dropoffAddress: { type: string, maxLength: 500 }
+        pickupLocation:
+          oneOf:
+            - $ref: "#/components/schemas/GeoPoint"
+            - { type: "null" }
+        dropoffLocation:
+          oneOf:
+            - $ref: "#/components/schemas/GeoPoint"
+            - { type: "null" }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [description, quantity]
+            properties:
+              description: { type: string, maxLength: 300 }
+              quantity: { type: integer, minimum: 1 }
+        weightGrams: { type: [integer, "null"], minimum: 1 }
+        codAmountMinor:
+          type: integer
+          minimum: 0
+          description: Cash on delivery, halalas
+    Order:
+      type: object
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        externalRef: { type: [string, "null"] }
+        customerName: { type: string }
+        customerPhone: { type: string }
+        pickupAddress: { type: string }
+        dropoffAddress: { type: string }
+        status:
+          type: string
+          enum: [new, assigned, picked_up, in_transit, delivered, failed, returned, cancelled]
+        driverId: { type: [string, "null"] }
+        codAmountMinor: { type: integer }
+        trackingToken: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    ApiKey:
+      type: object
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        name: { type: string }
+        prefix:
+          type: string
+          description: Non-secret head of the secret, e.g. lk_a1b2c3d4
+        scopes:
+          type: array
+          items:
+            type: string
+            enum: [orders:read, orders:write, reports:read]
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+        revokedAt: { type: [string, "null"], format: date-time }
+    WebhookEvent:
+      type: string
+      enum: [order.created, order.status_changed, order.delivered, order.failed, cod.handed_over]
+    Webhook:
+      type: object
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        url: { type: string, format: uri }
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/WebhookEvent" }
+        enabled: { type: boolean }
+        disabledReason: { type: [string, "null"] }
+        consecutiveFailures: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    WebhookDelivery:
+      type: object
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        endpointId: { type: string }
+        event:
+          type: string
+          description: Subscribed event, or webhook.test for test pings
+        payload: { type: object }
+        status:
+          type: string
+          enum: [pending, delivered, failed]
+        attempts: { type: integer }
+        lastError: { type: [string, "null"] }
+        lastStatusCode: { type: [integer, "null"] }
+        nextAttemptAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+        deliveredAt: { type: [string, "null"], format: date-time }

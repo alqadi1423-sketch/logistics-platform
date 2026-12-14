@@ -1,5 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ApiKey,
   AuditEntry,
   CodCollection,
   CodHandover,
@@ -10,6 +11,8 @@ import type {
   Plan,
   Subscription,
   Notification,
+  WebhookDelivery,
+  WebhookEndpoint,
   NotificationStatus,
   Order,
   OrderReturn,
@@ -67,8 +70,11 @@ CREATE TABLE IF NOT EXISTS orders (
   merchant_id TEXT NOT NULL,
   status TEXT NOT NULL,
   tracking_token TEXT NOT NULL UNIQUE,
+  external_ref TEXT,
   payload TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_external_ref
+  ON orders (merchant_id, external_ref) WHERE external_ref IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_orders_merchant ON orders (merchant_id);
 CREATE INDEX IF NOT EXISTS idx_orders_merchant_status
   ON orders (merchant_id, status);
@@ -176,6 +182,35 @@ CREATE TABLE IF NOT EXISTS invoices (
 );
 CREATE INDEX IF NOT EXISTS idx_invoices_merchant
   ON invoices (merchant_id, status);
+CREATE TABLE IF NOT EXISTS api_keys (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_merchant
+  ON api_keys (merchant_id);
+CREATE TABLE IF NOT EXISTS webhook_endpoints (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_endpoints_merchant
+  ON webhook_endpoints (merchant_id);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  endpoint_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_merchant
+  ON webhook_deliveries (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status
+  ON webhook_deliveries (status);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -261,6 +296,32 @@ export class SqliteRepository implements Repository {
         }
       }
     }
+    // Idempotent migration for pre-integrations databases:
+    // orders.external_ref is the store lookup column (payload stays
+    // canonical), unique per merchant when present.
+    const orderColumns = this.db
+      .prepare("PRAGMA table_info(orders)")
+      .all() as any[];
+    if (!orderColumns.some((c) => c.name === "external_ref")) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN external_ref TEXT");
+      const rows = this.db
+        .prepare("SELECT id, payload FROM orders WHERE external_ref IS NULL")
+        .all() as any[];
+      const update = this.db.prepare(
+        "UPDATE orders SET external_ref = ? WHERE id = ?",
+      );
+      for (const row of rows) {
+        try {
+          update.run(JSON.parse(row.payload).externalRef ?? null, row.id);
+        } catch {
+          // Corrupt payload: leave null; payload remains canonical.
+        }
+      }
+    }
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_external_ref
+       ON orders (merchant_id, external_ref) WHERE external_ref IS NOT NULL`,
+    );
   }
 
   close(): void {
@@ -524,12 +585,14 @@ export class SqliteRepository implements Repository {
   upsertOrder(order: Order): void {
     this.db
       .prepare(
-        `INSERT INTO orders (id, merchant_id, status, tracking_token, payload)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO orders
+           (id, merchant_id, status, tracking_token, external_ref, payload)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            merchant_id = excluded.merchant_id,
            status = excluded.status,
            tracking_token = excluded.tracking_token,
+           external_ref = excluded.external_ref,
            payload = excluded.payload`,
       )
       .run(
@@ -537,6 +600,7 @@ export class SqliteRepository implements Repository {
         order.merchantId,
         order.status,
         order.trackingToken,
+        order.externalRef ?? null,
         payloadOf(order),
       );
   }
@@ -861,5 +925,174 @@ export class SqliteRepository implements Repository {
         .prepare("SELECT payload FROM driver_locations WHERE driver_id = ?")
         .get(driverId),
     );
+  }
+
+  async getOrderByExternalRef(
+    merchantId: string,
+    externalRef: string,
+  ): Promise<Order | null> {
+    return parse<Order>(
+      this.db
+        .prepare(
+          `SELECT payload FROM orders
+           WHERE merchant_id = ? AND external_ref = ?`,
+        )
+        .get(merchantId, externalRef),
+    );
+  }
+
+  async insertApiKey(apiKey: ApiKey): Promise<void> {
+    this.upsertApiKey(apiKey);
+  }
+
+  async updateApiKey(apiKey: ApiKey): Promise<void> {
+    this.upsertApiKey(apiKey);
+  }
+
+  upsertApiKey(apiKey: ApiKey): void {
+    this.db
+      .prepare(
+        `INSERT INTO api_keys (id, merchant_id, key_hash, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           key_hash = excluded.key_hash,
+           payload = excluded.payload`,
+      )
+      .run(apiKey.id, apiKey.merchantId, apiKey.keyHash, payloadOf(apiKey));
+  }
+
+  async getApiKey(id: string): Promise<ApiKey | null> {
+    return parse<ApiKey>(
+      this.db.prepare("SELECT payload FROM api_keys WHERE id = ?").get(id),
+    );
+  }
+
+  async getApiKeyByHash(keyHash: string): Promise<ApiKey | null> {
+    return parse<ApiKey>(
+      this.db
+        .prepare("SELECT payload FROM api_keys WHERE key_hash = ?")
+        .get(keyHash),
+    );
+  }
+
+  async listApiKeysByMerchant(merchantId: string): Promise<ApiKey[]> {
+    return parseAll<ApiKey>(
+      this.db
+        .prepare(
+          "SELECT payload FROM api_keys WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void> {
+    this.upsertWebhookEndpoint(endpoint);
+  }
+
+  async updateWebhookEndpoint(endpoint: WebhookEndpoint): Promise<void> {
+    this.upsertWebhookEndpoint(endpoint);
+  }
+
+  upsertWebhookEndpoint(endpoint: WebhookEndpoint): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_endpoints (id, merchant_id, payload)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           payload = excluded.payload`,
+      )
+      .run(endpoint.id, endpoint.merchantId, payloadOf(endpoint));
+  }
+
+  async deleteWebhookEndpoint(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM webhook_endpoints WHERE id = ?").run(id);
+  }
+
+  async getWebhookEndpoint(id: string): Promise<WebhookEndpoint | null> {
+    return parse<WebhookEndpoint>(
+      this.db
+        .prepare("SELECT payload FROM webhook_endpoints WHERE id = ?")
+        .get(id),
+    );
+  }
+
+  async listWebhookEndpointsByMerchant(
+    merchantId: string,
+  ): Promise<WebhookEndpoint[]> {
+    return parseAll<WebhookEndpoint>(
+      this.db
+        .prepare(
+          `SELECT payload FROM webhook_endpoints
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertWebhookDelivery(delivery: WebhookDelivery): Promise<void> {
+    this.upsertWebhookDelivery(delivery);
+  }
+
+  async updateWebhookDelivery(delivery: WebhookDelivery): Promise<void> {
+    this.upsertWebhookDelivery(delivery);
+  }
+
+  upsertWebhookDelivery(delivery: WebhookDelivery): void {
+    this.db
+      .prepare(
+        `INSERT INTO webhook_deliveries
+           (id, merchant_id, endpoint_id, status, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           endpoint_id = excluded.endpoint_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(
+        delivery.id,
+        delivery.merchantId,
+        delivery.endpointId,
+        delivery.status,
+        payloadOf(delivery),
+      );
+  }
+
+  async listWebhookDeliveriesByMerchant(
+    merchantId: string,
+    limit: number,
+  ): Promise<WebhookDelivery[]> {
+    return parseAll<WebhookDelivery>(
+      this.db
+        .prepare(
+          `SELECT payload FROM webhook_deliveries
+           WHERE merchant_id = ? ORDER BY seq DESC LIMIT ?`,
+        )
+        .all(merchantId, limit),
+    );
+  }
+
+  async listPendingWebhookDeliveries(
+    limit: number,
+  ): Promise<WebhookDelivery[]> {
+    return parseAll<WebhookDelivery>(
+      this.db
+        .prepare(
+          `SELECT payload FROM webhook_deliveries
+           WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+        )
+        .all(limit),
+    );
+  }
+
+  async deletePendingWebhookDeliveries(endpointId: string): Promise<void> {
+    this.db
+      .prepare(
+        `DELETE FROM webhook_deliveries
+         WHERE endpoint_id = ? AND status = 'pending'`,
+      )
+      .run(endpointId);
   }
 }

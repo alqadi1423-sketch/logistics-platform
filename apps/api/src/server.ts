@@ -32,6 +32,14 @@ import {
 } from "./auth.ts";
 import { loadConfig, type AppConfig } from "./config.ts";
 import {
+  assertWebhookUrlAllowed,
+  createWebhookSender,
+  createWebhookWorker,
+  WebhookUrlError,
+  type WebhookResolver,
+  type WebhookWorker,
+} from "./webhooks.ts";
+import {
   DEFAULT_RATE_LIMITS,
   RateLimiter,
   type RateLimitRule,
@@ -367,6 +375,7 @@ function publicOrder(order: any): any {
   // Normalize Phase D coordinates for pre-Phase-D stored orders.
   rest.pickupLocation = rest.pickupLocation ?? null;
   rest.dropoffLocation = rest.dropoffLocation ?? null;
+  rest.externalRef = rest.externalRef ?? null;
   return rest;
 }
 
@@ -374,6 +383,12 @@ interface Route {
   method: string;
   pattern: RegExp;
   auth: boolean;
+  /**
+   * Integrations: a merchant API key (Bearer lk_...) may call this
+   * route if it holds this scope and the path merchant is its own.
+   * Routes without a scope reject API keys outright.
+   */
+  apiKeyScope?: "orders:read" | "orders:write" | "reports:read";
   /** Rate-limit bucket for unauthenticated endpoints. */
   rateLimit?: string;
   /** Allowlist of JSON body fields; anything else is rejected. */
@@ -429,6 +444,15 @@ export interface AppOptions {
   trialDays?: number;
   vatRateBps?: number;
   requireEmailVerificationForOrders?: boolean;
+  /** Allow http webhook URLs (dev/tests; config WEBHOOK_ALLOW_HTTP). */
+  webhookAllowHttp?: boolean;
+  /** DNS resolver for webhook SSRF checks (tests inject a fake). */
+  webhookResolver?: WebhookResolver;
+  /** Fetch implementation for webhook delivery (tests inject). */
+  webhookFetch?: typeof fetch;
+  webhookRetryBaseMs?: number;
+  webhookMaxAttempts?: number;
+  webhookAutoDisableAfter?: number;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -541,6 +565,39 @@ export function createApp(options: AppOptions = {}): any {
           retryBaseMs: options.notificationRetryBaseMs,
           logger,
         });
+
+  // Webhook delivery worker (integrations): always available for
+  // test pings; the interval loop starts only from the main entry.
+  const webhookAllowHttp =
+    options.webhookAllowHttp ?? config?.webhookAllowHttp ?? false;
+  const webhookSender = createWebhookSender({
+    allowHttp: webhookAllowHttp,
+    resolver: options.webhookResolver,
+    fetchImpl: options.webhookFetch,
+  });
+  const webhookWorker: WebhookWorker = createWebhookWorker({
+    service,
+    sender: webhookSender,
+    retryBaseMs: options.webhookRetryBaseMs,
+    maxAttempts: options.webhookMaxAttempts,
+    autoDisableAfter: options.webhookAutoDisableAfter,
+    logger,
+  });
+  /** SSRF-checks a merchant-supplied webhook URL before storing it. */
+  async function assertWebhookUrl(url: unknown): Promise<void> {
+    if (typeof url !== "string") return; // domain validation reports it
+    try {
+      await assertWebhookUrlAllowed(url, {
+        allowHttp: webhookAllowHttp,
+        resolver: options.webhookResolver,
+      });
+    } catch (error) {
+      if (error instanceof WebhookUrlError) {
+        throw new HttpError(400, "VALIDATION", error.message);
+      }
+      throw error;
+    }
+  }
 
   const publicDir = join(
     dirname(fileURLToPath(import.meta.url)),
@@ -1054,12 +1111,14 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
-      bodyFields: ["customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor"],
-      handler: async ({ actorId, params, body }) => {
+      apiKeyScope: "orders:write",
+      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor"],
+      handler: async ({ actorId, apiKey, params, body }) => {
         rejectUnknownKeys(body.items, ["description", "quantity"], "items");
         rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
         rejectUnknownKeys(body.dropoffLocation, ["lat", "lng"], "dropoffLocation");
-        const order = await service.createOrder(actorId, params.merchantId, {
+        const input = {
+          externalRef: body.externalRef ?? null,
           customerName: body.customerName,
           customerPhone: body.customerPhone,
           pickupAddress: body.pickupAddress,
@@ -1069,7 +1128,10 @@ export function createApp(options: AppOptions = {}): any {
           items: body.items,
           weightGrams: body.weightGrams ?? null,
           codAmountMinor: body.codAmountMinor ?? 0,
-        });
+        };
+        const order = apiKey
+          ? await service.apiCreateOrder(apiKey, input)
+          : await service.createOrder(actorId, params.merchantId, input);
         return { status: 201, body: { order: publicOrder(order) } };
       },
     },
@@ -1077,21 +1139,44 @@ export function createApp(options: AppOptions = {}): any {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
-      handler: async ({ actorId, params }) => {
-        const orders = await service.listOrders(actorId, params.merchantId);
+      apiKeyScope: "orders:read",
+      handler: async ({ actorId, apiKey, params }) => {
+        const orders = apiKey
+          ? await service.apiListOrders(apiKey)
+          : await service.listOrders(actorId, params.merchantId);
         return { body: { orders: orders.map(publicOrder) } };
+      },
+    },
+    {
+      // Store-integration lookup by the merchant's own reference.
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/by-external-ref\/(?<externalRef>[^/]+)$/,
+      auth: true,
+      apiKeyScope: "orders:read",
+      handler: async ({ actorId, apiKey, params }) => {
+        if (params.externalRef.length > 120) {
+          throw new HttpError(400, "VALIDATION", "Invalid externalRef");
+        }
+        const order = apiKey
+          ? await service.apiGetOrderByExternalRef(apiKey, params.externalRef)
+          : await service.getOrderByExternalRef(
+              actorId,
+              params.merchantId,
+              params.externalRef,
+            );
+        return { body: { order: publicOrder(order) } };
       },
     },
     {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)$/,
       auth: true,
-      handler: async ({ actorId, params }) => {
-        const order = await service.getOrder(
-          actorId,
-          params.merchantId,
-          params.orderId,
-        );
+      apiKeyScope: "orders:read",
+      handler: async ({ actorId, apiKey, params }) => {
+        const order = apiKey
+          ? await service.apiGetOrder(apiKey, params.orderId)
+          : await service.getOrder(actorId, params.merchantId, params.orderId);
         return { body: { order: publicOrder(order) } };
       },
     },
@@ -1272,12 +1357,15 @@ export function createApp(options: AppOptions = {}): any {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/reports\/daily$/,
       auth: true,
-      handler: async ({ actorId, params, query }) => {
+      apiKeyScope: "reports:read",
+      handler: async ({ actorId, apiKey, params, query }) => {
         const date =
           query.get("date") ?? new Date().toISOString().slice(0, 10);
         return {
           body: {
-            report: await service.dailyReport(actorId, params.merchantId, date),
+            report: apiKey
+              ? await service.apiDailyReport(apiKey, date)
+              : await service.dailyReport(actorId, params.merchantId, date),
           },
         };
       },
@@ -1324,14 +1412,15 @@ export function createApp(options: AppOptions = {}): any {
               "id", "createdAt", "updatedAt", "status", "customerName",
               "customerPhone", "pickupAddress", "dropoffAddress",
               "pickupLat", "pickupLng", "dropoffLat", "dropoffLng",
-              "items", "weightGrams", "codAmountMinor", "driverId",
+              "items", "externalRef", "weightGrams", "codAmountMinor", "driverId",
               "driverName",
             ],
             rows.map((row) => [
               row.id, row.createdAt, row.updatedAt, row.status,
               row.customerName, row.customerPhone, row.pickupAddress,
               row.dropoffAddress, row.pickupLat, row.pickupLng,
-              row.dropoffLat, row.dropoffLng, row.items, row.weightGrams,
+              row.dropoffLat, row.dropoffLng, row.items, row.externalRef,
+              row.weightGrams,
               row.codAmountMinor, row.driverId, row.driverName,
             ]),
           ),
@@ -1710,6 +1799,161 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     // ---- platform admin console API (Phase F) -----------------------
+    {
+      // Integrations: merchant API keys (manager only). The secret
+      // is in this response exactly once; lists never carry it or
+      // its hash.
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys$/,
+      auth: true,
+      bodyFields: ["name", "scopes"],
+      handler: async ({ actorId, params, body }) => {
+        const { apiKey, secret } = await service.createApiKey(
+          actorId,
+          params.merchantId,
+          { name: body.name, scopes: body.scopes },
+        );
+        return { status: 201, body: { apiKey, secret } };
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: { apiKeys: await service.listApiKeys(actorId, params.merchantId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/api-keys\/(?<keyId>[^/]+)\/revoke$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: {
+          apiKey: await service.revokeApiKey(
+            actorId,
+            params.merchantId,
+            params.keyId,
+          ),
+        },
+      }),
+    },
+    {
+      // Integrations: webhook endpoints (manager only). URL is
+      // SSRF-checked here and again at delivery; signing secret is
+      // returned exactly once.
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/webhooks$/,
+      auth: true,
+      bodyFields: ["url", "events"],
+      handler: async ({ actorId, params, body }) => {
+        await assertWebhookUrl(body.url);
+        const { webhook, secret } = await service.createWebhookEndpoint(
+          actorId,
+          params.merchantId,
+          { url: body.url, events: body.events },
+          { allowHttp: webhookAllowHttp },
+        );
+        return { status: 201, body: { webhook, secret } };
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/webhooks$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          webhooks: await service.listWebhookEndpoints(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/webhooks\/(?<webhookId>[^/]+)$/,
+      auth: true,
+      bodyFields: ["url", "events", "enabled"],
+      handler: async ({ actorId, params, body }) => {
+        if (body.url !== undefined) {
+          await assertWebhookUrl(body.url);
+        }
+        return {
+          body: {
+            webhook: await service.updateWebhookEndpoint(
+              actorId,
+              params.merchantId,
+              params.webhookId,
+              { url: body.url, events: body.events, enabled: body.enabled },
+              { allowHttp: webhookAllowHttp },
+            ),
+          },
+        };
+      },
+    },
+    {
+      method: "DELETE",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/webhooks\/(?<webhookId>[^/]+)$/,
+      auth: true,
+      handler: async ({ actorId, params }) => {
+        await service.deleteWebhookEndpoint(
+          actorId,
+          params.merchantId,
+          params.webhookId,
+        );
+        return { body: { ok: true } };
+      },
+    },
+    {
+      // Test ping: enqueue + one immediate delivery attempt so the
+      // manager sees the result (status/attempts/error) right away.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/webhooks\/(?<webhookId>[^/]+)\/test$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => {
+        const delivery = await service.sendWebhookTestPing(
+          actorId,
+          params.merchantId,
+          params.webhookId,
+        );
+        await webhookWorker.drainOnce();
+        const deliveries = await service.listWebhookDeliveries(
+          actorId,
+          params.merchantId,
+          50,
+        );
+        const updated =
+          deliveries.find((candidate) => candidate.id === delivery.id) ??
+          delivery;
+        return { status: 202, body: { delivery: updated } };
+      },
+    },
+    {
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/webhook-deliveries$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        const rawLimit = query.get("limit");
+        const limit = rawLimit === null ? 50 : Number(rawLimit);
+        return {
+          body: {
+            deliveries: await service.listWebhookDeliveries(
+              actorId,
+              params.merchantId,
+              limit,
+            ),
+          },
+        };
+      },
+    },
     {
       method: "GET",
       pattern: /^\/admin\/merchants$/,
@@ -2141,62 +2385,135 @@ export function createApp(options: AppOptions = {}): any {
 
       let actorId: string | null = null;
       let token: string | null = null;
-      let authVia: "bearer" | "cookie" | null = null;
+      let authVia: "bearer" | "cookie" | "api_key" | null = null;
+      let apiKey: any = null;
       if (route.auth) {
         const header = String(req.headers.authorization ?? "");
-        if (header.startsWith("Bearer ") && header.length <= 512) {
-          token = header.slice(7);
-          authVia = "bearer";
-        } else {
-          const cookies = parseCookies(req.headers.cookie);
-          if (cookies.session) {
-            token = cookies.session;
-            authVia = "cookie";
+        const bearer =
+          header.startsWith("Bearer ") && header.length <= 512
+            ? header.slice(7)
+            : null;
+        if (bearer !== null && bearer.startsWith("lk_")) {
+          // Merchant API key (integrations): only on routes that
+          // declare a scope, only for its own merchant, rate-limited
+          // per key. It is not a session and grants nothing else.
+          apiKey = await service.authenticateApiKey(bearer);
+          if (!apiKey) {
+            res.setHeader("www-authenticate", "Bearer");
+            sendError(res, 401, "UNAUTHORIZED", "Invalid or revoked API key");
+            return;
           }
-        }
-        actorId = token ? auth.authenticate(token) : null;
-        if (!actorId) {
-          res.setHeader("www-authenticate", "Bearer");
-          sendError(
-            res,
-            401,
-            "UNAUTHORIZED",
-            "Missing or invalid session token",
-          );
-          return;
-        }
-        // Suspension takes effect immediately, even for sessions
-        // opened before it (logout stays available).
-        if (path !== "/logout") {
-          const actor = await repo.getUser(actorId);
-          if (actor?.merchantId) {
-            const merchant = await repo.getMerchant(actor.merchantId);
-            if (merchant?.status === "suspended") {
-              sendError(
-                res,
-                403,
-                "MERCHANT_SUSPENDED",
-                "Merchant account is suspended; contact platform support",
-                {
-                  messageAr:
-                    "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
-                },
-              );
-              return;
+          authVia = "api_key";
+          if (!route.apiKeyScope) {
+            sendError(
+              res,
+              403,
+              "FORBIDDEN",
+              "API keys cannot access this endpoint",
+            );
+            return;
+          }
+          if (!apiKey.scopes.includes(route.apiKeyScope)) {
+            sendError(
+              res,
+              403,
+              "FORBIDDEN",
+              `API key lacks the ${route.apiKeyScope} scope`,
+            );
+            return;
+          }
+          const pathMerchantId = match?.groups?.merchantId
+            ? safeDecode(match.groups.merchantId)
+            : null;
+          if (pathMerchantId !== apiKey.merchantId) {
+            sendError(
+              res,
+              403,
+              "TENANT_ISOLATION",
+              "API key belongs to a different merchant",
+            );
+            return;
+          }
+          const keyRate = rateLimiter.check("apiKey", apiKey.id);
+          if (!keyRate.allowed) {
+            res.setHeader("retry-after", String(keyRate.retryAfterSeconds));
+            sendError(
+              res,
+              429,
+              "RATE_LIMITED",
+              "API key rate limit exceeded; try again later",
+            );
+            return;
+          }
+          const keyMerchant = await repo.getMerchant(apiKey.merchantId);
+          if (keyMerchant?.status === "suspended") {
+            sendError(
+              res,
+              403,
+              "MERCHANT_SUSPENDED",
+              "Merchant account is suspended; contact platform support",
+              {
+                messageAr:
+                  "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+              },
+            );
+            return;
+          }
+        } else {
+          if (bearer !== null) {
+            token = bearer;
+            authVia = "bearer";
+          } else {
+            const cookies = parseCookies(req.headers.cookie);
+            if (cookies.session) {
+              token = cookies.session;
+              authVia = "cookie";
             }
           }
-        }
-        // Cookie-authenticated mutations require the double-submit
-        // CSRF token; Bearer requests are not ambient credentials
-        // and need none.
-        if (
-          authVia === "cookie" &&
-          req.method !== "GET" &&
-          req.method !== "HEAD" &&
-          !auth.verifyCsrf(token, req.headers["x-csrf-token"])
-        ) {
-          sendError(res, 403, "CSRF", "Missing or invalid CSRF token");
-          return;
+          actorId = token ? auth.authenticate(token) : null;
+          if (!actorId) {
+            res.setHeader("www-authenticate", "Bearer");
+            sendError(
+              res,
+              401,
+              "UNAUTHORIZED",
+              "Missing or invalid session token",
+            );
+            return;
+          }
+          // Suspension takes effect immediately, even for sessions
+          // opened before it (logout stays available).
+          if (path !== "/logout") {
+            const actor = await repo.getUser(actorId);
+            if (actor?.merchantId) {
+              const merchant = await repo.getMerchant(actor.merchantId);
+              if (merchant?.status === "suspended") {
+                sendError(
+                  res,
+                  403,
+                  "MERCHANT_SUSPENDED",
+                  "Merchant account is suspended; contact platform support",
+                  {
+                    messageAr:
+                      "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+                  },
+                );
+                return;
+              }
+            }
+          }
+          // Cookie-authenticated mutations require the double-submit
+          // CSRF token; Bearer requests are not ambient credentials
+          // and need none.
+          if (
+            authVia === "cookie" &&
+            req.method !== "GET" &&
+            req.method !== "HEAD" &&
+            !auth.verifyCsrf(token, req.headers["x-csrf-token"])
+          ) {
+            sendError(res, 403, "CSRF", "Missing or invalid CSRF token");
+            return;
+          }
         }
       }
 
@@ -2224,6 +2541,7 @@ export function createApp(options: AppOptions = {}): any {
       const execute = () =>
         route.handler({
           actorId,
+          apiKey,
           token,
           authVia,
           params,
@@ -2240,10 +2558,17 @@ export function createApp(options: AppOptions = {}): any {
       // different request is a clear 409 conflict. Only successful
       // merchant/driver mutations are stored.
       const idempotencyKey = req.headers["idempotency-key"];
+      // Secret-issuing routes are never stored for replay: their
+      // responses carry a one-time secret.
+      const secretIssuingRoute =
+        /\/api-keys$/.test(path) || /\/webhooks$/.test(path);
+      const idempotencyActor =
+        actorId ?? (apiKey ? `api-key:${apiKey.id}` : null);
       const idempotent =
         req.method === "POST" &&
         route.auth &&
-        actorId !== null &&
+        idempotencyActor !== null &&
+        !secretIssuingRoute &&
         (path.startsWith("/merchants/") || path.startsWith("/driver/")) &&
         typeof idempotencyKey === "string" &&
         idempotencyKey.length > 0;
@@ -2263,7 +2588,7 @@ export function createApp(options: AppOptions = {}): any {
             .prepare(
               "SELECT request_hash, status, response FROM idempotency_keys WHERE actor_id = ? AND key = ?",
             )
-            .get(actorId, idempotencyKey);
+            .get(idempotencyActor, idempotencyKey);
           if (existing) {
             if (existing.request_hash !== requestHash) {
               throw new HttpError(
@@ -2284,7 +2609,7 @@ export function createApp(options: AppOptions = {}): any {
                  (actor_id, key, method, path, request_hash, status, response, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
             ).run(
-              actorId,
+              idempotencyActor,
               idempotencyKey,
               req.method,
               path,
@@ -2360,6 +2685,7 @@ export function createApp(options: AppOptions = {}): any {
     shuttingDown = true;
     clearInterval(sessionCleanup);
     notificationWorker?.stop();
+    webhookWorker.stop();
     if (server.listening) {
       const drained = new Promise<void>((resolve) =>
         server.close(() => resolve()),
@@ -2385,6 +2711,8 @@ export function createApp(options: AppOptions = {}): any {
     isShuttingDown: () => shuttingDown,
     /** Null when NOTIFICATION_PROVIDER=none (outbox accumulates). */
     notifications: notificationWorker,
+    /** Webhook delivery worker (integrations); drainOnce for tests. */
+    webhooks: webhookWorker,
     proofsDir,
   };
 }
@@ -2402,7 +2730,7 @@ if (isMain) {
   }
   const port = config.port;
   const databasePath = config.databasePath;
-  const { server, close, notifications } = createApp({
+  const { server, close, notifications, webhooks } = createApp({
     config,
     databasePath,
     logger: (line) => console.log(line),
@@ -2419,6 +2747,10 @@ if (isMain) {
         "outbox accumulates until a real provider is chosen.",
     );
   }
+  webhooks.start(config.webhookIntervalSeconds * 1000);
+  console.log(
+    `Webhook worker started (every ${config.webhookIntervalSeconds}s).`,
+  );
   let signalCount = 0;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.on(signal, () => {

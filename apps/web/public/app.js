@@ -33,7 +33,7 @@ async function refreshMe() {
   try { me = (await api("GET", "/me")).user; }
   catch { me = null; }
   render();
-  if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); await refreshBilling(); await refreshSettings(); }
+  if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); await refreshBilling(); await refreshSettings(); await refreshIntegrations(); }
 }
 
 function render() {
@@ -61,6 +61,7 @@ function render() {
   $("createDriverBox").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
   $("billingSection").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
   $("settingsSection").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
+  $("integrationsSection").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
 }
 
 async function refreshDrivers() {
@@ -135,7 +136,8 @@ async function refreshOrders() {
   $("ordersEmpty").classList.toggle("hidden", orders.length > 0);
   const driverName = (id) => { const d = drivers.find((x) => x.id === id); return d ? d.name : "—"; };
   $("ordersBody").innerHTML = orders.map((o) =>
-    "<tr><td>" + esc(o.customerName) + "<br><span class='muted' dir='ltr'>" + esc(o.customerPhone) + "</span></td>" +
+    "<tr><td>" + esc(o.customerName) + "<br><span class='muted' dir='ltr'>" + esc(o.customerPhone) + "</span>" +
+    (o.externalRef ? "<br><span class='muted' dir='ltr'>" + esc(o.externalRef) + "</span>" : "") + "</td>" +
     "<td>" + esc(o.dropoffAddress) + "</td><td>" + money(o.codAmountMinor) + "</td>" +
     "<td><span class='badge'>" + esc(STATUS_AR[o.status] || o.status) + "</span></td>" +
     "<td>" + esc(driverName(o.driverId)) + "</td><td>" + orderActions(o) + "</td></tr>"
@@ -336,6 +338,7 @@ $("createOrderBtn").onclick = async () => {
         ? { dropoffLocation: { lat, lng } } : {}),
       items: [{ description: $("coItem").value, quantity: parseInt($("coQty").value, 10) || 1 }],
       codAmountMinor: Math.round(parseFloat($("coCod").value || "0") * 100),
+      ...($("coExternalRef").value.trim() ? { externalRef: $("coExternalRef").value.trim() } : {}),
     });
     showMsg("أُنشئ الطلب. رمز تتبع العميل: " + data.order.trackingToken, true);
     await refreshOrders();
@@ -372,6 +375,97 @@ $("trackBtn").onclick = async () => {
     $("trackOut").innerHTML = "<p>المتجر: <b>" + esc(t.merchantName) + "</b> — الحالة: <span class='badge'>" +
       esc(STATUS_AR[t.status] || t.status) + "</span> — مبلغ التحصيل: " + money(t.codAmountMinor) + "</p>" +
       "<ul>" + t.timeline.map((e) => "<li>" + esc(STATUS_AR[e.status] || e.status) + " — <span dir='ltr'>" + esc(e.at) + "</span></li>").join("") + "</ul>";
+  } catch (e) { showMsg(e.message, false); }
+};
+const DELIVERY_STATUS_AR = { pending:"بانتظار الإرسال", delivered:"تم الإرسال", failed:"فشل" };
+async function refreshIntegrations() {
+  if (!me || me.role !== "merchant_manager") return;
+  try {
+    const keys = (await api("GET", merchantPath("/api-keys"))).apiKeys;
+    $("apiKeysOut").innerHTML = keys.length
+      ? "<table><thead><tr><th>الاسم</th><th>المفتاح</th><th>الصلاحيات</th><th>آخر استخدام</th><th>الحالة</th><th></th></tr></thead><tbody>" +
+        keys.map((k) => "<tr><td>" + esc(k.name) + "</td><td dir='ltr'>" + esc(k.prefix) + "…</td><td dir='ltr'>" +
+          esc(k.scopes.join(", ")) + "</td><td>" + (k.lastUsedAt ? "<span dir='ltr'>" + esc(k.lastUsedAt.slice(0,16).replace("T"," ")) + "</span>" : "لم يُستخدم") +
+          "</td><td>" + (k.revokedAt ? "<span class='badge'>ملغي</span>" : "<span class='badge'>فعّال</span>") + "</td><td>" +
+          (k.revokedAt ? "" : '<button class="small danger" data-revoke-key="' + esc(k.id) + '">إلغاء</button>') + "</td></tr>").join("") +
+        "</tbody></table>"
+      : "لا مفاتيح API بعد.";
+    document.querySelectorAll("[data-revoke-key]").forEach((btn) => btn.onclick = async () => {
+      if (!confirm("إلغاء هذا المفتاح نهائيًا؟ سيتوقف أي نظام يستخدمه فورًا.")) return;
+      try {
+        await api("POST", merchantPath("/api-keys/" + encodeURIComponent(btn.getAttribute("data-revoke-key")) + "/revoke"), {});
+        showMsg("أُلغي المفتاح.", true); await refreshIntegrations();
+      } catch (e) { showMsg(e.message, false); }
+    });
+    const hooks = (await api("GET", merchantPath("/webhooks"))).webhooks;
+    $("webhooksOut").innerHTML = hooks.length
+      ? "<table><thead><tr><th>الرابط</th><th>الأحداث</th><th>الحالة</th><th></th></tr></thead><tbody>" +
+        hooks.map((w) => "<tr><td dir='ltr'>" + esc(w.url) + "</td><td dir='ltr'>" + esc(w.events.join(", ")) + "</td><td>" +
+          (w.enabled ? "<span class='badge'>مفعّل</span>" : "<span class='badge'>معطّل</span>" +
+            (w.disabledReason ? "<br><span class='muted'>" + esc(w.disabledReason) + "</span>" : "")) +
+          "</td><td>" +
+          '<button class="small secondary" data-test-webhook="' + esc(w.id) + '">اختبار</button> ' +
+          '<button class="small secondary" data-toggle-webhook="' + esc(w.id) + '" data-enabled="' + (w.enabled ? "0" : "1") + '">' + (w.enabled ? "تعطيل" : "تفعيل") + "</button> " +
+          '<button class="small danger" data-delete-webhook="' + esc(w.id) + '">حذف</button>' +
+          "</td></tr>").join("") + "</tbody></table>"
+      : "لا Webhooks بعد.";
+    document.querySelectorAll("[data-test-webhook]").forEach((btn) => btn.onclick = async () => {
+      try {
+        const d = (await api("POST", merchantPath("/webhooks/" + encodeURIComponent(btn.getAttribute("data-test-webhook")) + "/test"), {})).delivery;
+        showMsg("أُرسل الاختبار: " + (DELIVERY_STATUS_AR[d.status] || "—") +
+          (d.lastStatusCode ? " (HTTP " + d.lastStatusCode + ")" : "") +
+          (d.lastError ? " — " + d.lastError : ""), d.status === "delivered");
+        await refreshIntegrations();
+      } catch (e) { showMsg(e.message, false); }
+    });
+    document.querySelectorAll("[data-toggle-webhook]").forEach((btn) => btn.onclick = async () => {
+      try {
+        await api("POST", merchantPath("/webhooks/" + encodeURIComponent(btn.getAttribute("data-toggle-webhook"))),
+          { enabled: btn.getAttribute("data-enabled") === "1" });
+        await refreshIntegrations();
+      } catch (e) { showMsg(e.message, false); }
+    });
+    document.querySelectorAll("[data-delete-webhook]").forEach((btn) => btn.onclick = async () => {
+      if (!confirm("حذف هذا الـ Webhook؟")) return;
+      try {
+        await api("DELETE", merchantPath("/webhooks/" + encodeURIComponent(btn.getAttribute("data-delete-webhook"))));
+        showMsg("حُذف الـ Webhook.", true); await refreshIntegrations();
+      } catch (e) { showMsg(e.message, false); }
+    });
+    const deliveries = (await api("GET", merchantPath("/webhook-deliveries?limit=10"))).deliveries;
+    $("webhookDeliveriesOut").innerHTML = deliveries.length
+      ? "<table><thead><tr><th>الحدث</th><th>الحالة</th><th>المحاولات</th><th>آخر خطأ</th><th>الوقت</th></tr></thead><tbody>" +
+        deliveries.map((d) => "<tr><td dir='ltr'>" + esc(d.event) + "</td><td>" + esc(DELIVERY_STATUS_AR[d.status] || "—") +
+          (d.lastStatusCode ? " (HTTP " + d.lastStatusCode + ")" : "") + "</td><td>" + d.attempts + "</td><td>" +
+          esc(d.lastError || "—") + "</td><td dir='ltr'>" + esc(d.createdAt.slice(0,16).replace("T"," ")) + "</td></tr>").join("") +
+        "</tbody></table>"
+      : "لا محاولات إرسال بعد.";
+  } catch (e) { $("apiKeysOut").textContent = e.message; }
+}
+$("createApiKeyBtn").onclick = async () => {
+  const scopes = [];
+  if ($("akScopeRead").checked) scopes.push("orders:read");
+  if ($("akScopeWrite").checked) scopes.push("orders:write");
+  if ($("akScopeReports").checked) scopes.push("reports:read");
+  try {
+    const data = await api("POST", merchantPath("/api-keys"), { name: $("akName").value, scopes });
+    showMsg("أُنشئ المفتاح. انسخه الآن — لن يظهر مجددًا:\n" + data.secret, true);
+    $("akName").value = "";
+    await refreshIntegrations();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("createWebhookBtn").onclick = async () => {
+  const events = [];
+  if ($("whEvCreated").checked) events.push("order.created");
+  if ($("whEvStatus").checked) events.push("order.status_changed");
+  if ($("whEvDelivered").checked) events.push("order.delivered");
+  if ($("whEvFailed").checked) events.push("order.failed");
+  if ($("whEvCod").checked) events.push("cod.handed_over");
+  try {
+    const data = await api("POST", merchantPath("/webhooks"), { url: $("whUrl").value.trim(), events });
+    showMsg("أُضيف الـ Webhook. سر التوقيع (انسخه الآن — لن يظهر مجددًا):\n" + data.secret, true);
+    $("whUrl").value = "";
+    await refreshIntegrations();
   } catch (e) { showMsg(e.message, false); }
 };
 $("reportDate").value = new Date().toISOString().slice(0, 10);

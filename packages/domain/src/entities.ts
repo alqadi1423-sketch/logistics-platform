@@ -224,6 +224,12 @@ export interface Order {
   pickupLocation?: GeoPoint | null;
   dropoffLocation?: GeoPoint | null;
   items: OrderItem[];
+  /**
+   * Merchant's own reference from their store system (integrations).
+   * Optional; unique per merchant when present, so a store can look
+   * the order up and cannot double-create it by retrying.
+   */
+  externalRef?: string | null;
   weightGrams: number | null;
   /** Cash to collect on delivery, integer minor units (halalas). */
   codAmountMinor: number;
@@ -363,6 +369,13 @@ export type AuditAction =
   | "cod_collected"
   | "cod_handed_over"
   | "return_confirmed"
+  // Integrations: API keys and webhooks.
+  | "api_key_created"
+  | "api_key_revoked"
+  | "webhook_created"
+  | "webhook_updated"
+  | "webhook_deleted"
+  | "webhook_auto_disabled"
   // Phase F platform-admin actions.
   | "merchant_suspended"
   | "merchant_reactivated"
@@ -392,4 +405,122 @@ export interface AuditEntry {
   amountMinor: number | null;
   note: string | null;
   at: string;
+}
+
+// ---- Integrations: merchant API keys and webhooks -------------------
+
+/** What a merchant API key may do. Nothing else is reachable by key. */
+export type ApiKeyScope = "orders:read" | "orders:write" | "reports:read";
+
+export const API_KEY_SCOPES: readonly ApiKeyScope[] = [
+  "orders:read",
+  "orders:write",
+  "reports:read",
+];
+
+/**
+ * A merchant API key for store integrations. The plaintext secret
+ * (`lk_...`) is shown exactly once at creation; only its SHA-256
+ * hash is stored. `prefix` is the non-secret head of the secret so
+ * the merchant can identify which key is which in lists and logs.
+ * A key is scoped to exactly one merchant and to its scopes; it is
+ * not a user and cannot act as one.
+ */
+export interface ApiKey {
+  id: string;
+  merchantId: string;
+  name: string;
+  /** Non-secret identifier head of the secret, e.g. "lk_a1b2c3d4". */
+  prefix: string;
+  /** SHA-256 hex of the full secret. Never returned over HTTP. */
+  keyHash: string;
+  scopes: ApiKeyScope[];
+  createdBy: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+  revokedAt: string | null;
+}
+
+/** API-key view safe to return: no hash, no secret. */
+export type ApiKeyView = Omit<ApiKey, "keyHash">;
+
+export function apiKeyView(key: ApiKey): ApiKeyView {
+  const { keyHash: _keyHash, ...view } = key;
+  return view;
+}
+
+/** Events a merchant can subscribe a webhook endpoint to. */
+export type WebhookEventType =
+  | "order.created"
+  | "order.status_changed"
+  | "order.delivered"
+  | "order.failed"
+  | "cod.handed_over";
+
+export const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
+  "order.created",
+  "order.status_changed",
+  "order.delivered",
+  "order.failed",
+  "cod.handed_over",
+];
+
+/**
+ * A merchant webhook endpoint. `secret` signs every delivery
+ * (HMAC-SHA256); unlike an API key it cannot be stored only as a
+ * hash, because the server must compute the signature. It is shown
+ * once at creation and never returned again; the database file must
+ * be protected like a credential store (docs/API.md). An endpoint
+ * that keeps failing is auto-disabled (enabled=false with
+ * disabledReason set) until the manager re-enables it.
+ */
+export interface WebhookEndpoint {
+  id: string;
+  merchantId: string;
+  url: string;
+  events: WebhookEventType[];
+  /** Signing secret (`whsec_...`). Never returned after creation. */
+  secret: string;
+  enabled: boolean;
+  disabledReason: string | null;
+  /** Exhausted deliveries in a row; reset by any success. */
+  consecutiveFailures: number;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Webhook view safe to return: no signing secret. */
+export type WebhookEndpointView = Omit<WebhookEndpoint, "secret">;
+
+export function webhookEndpointView(
+  endpoint: WebhookEndpoint,
+): WebhookEndpointView {
+  const { secret: _secret, ...view } = endpoint;
+  return view;
+}
+
+export type WebhookDeliveryStatus = "pending" | "delivered" | "failed";
+
+/**
+ * One webhook delivery attempt series (outbox-style, like
+ * notifications). Payload is the exact JSON body sent; it never
+ * contains tracking tokens or confirmation codes. Retries use
+ * exponential backoff until attempts are exhausted, then the
+ * delivery is failed and counts toward auto-disable.
+ */
+export interface WebhookDelivery {
+  id: string;
+  merchantId: string;
+  endpointId: string;
+  /** Subscribed event, or "webhook.test" for the test ping. */
+  event: WebhookEventType | "webhook.test";
+  payload: Record<string, unknown>;
+  status: WebhookDeliveryStatus;
+  attempts: number;
+  lastError: string | null;
+  lastStatusCode: number | null;
+  nextAttemptAt: string | null;
+  createdAt: string;
+  deliveredAt: string | null;
 }
