@@ -183,3 +183,16 @@ Chaos tests also cover, with no production change needed:
   ETag variants/HEAD, large JSON, proof-photo exclusion, backup
   interruption + ENOSPC injection + retention, corrupt bundle,
   restore ENOSPC, clock skew.
+
+## Wave 7 closures
+- Daily/weekly reports now read through indexed window queries
+  (`getReportWindowData`): orders/events range scans plus money
+  SUM/GROUP BY aggregates over generated-column indexes.
+  Equivalence vs the previous in-JS computation is tested
+  against a reference oracle; EXPLAIN plans assert SEARCH.
+  Full-scan by nature (documented, unchanged): CSV exports,
+  reconciliation, accounting journal.
+- gzip is async (`zlib.gzip` promisified); no `gzipSync` call
+  remains in the server. Wave 6 header/ETag/HEAD rules kept.
+- Batch labels: `POST /merchants/{id}/orders/labels`, one
+  request for up to 100 labels with per-order failures.

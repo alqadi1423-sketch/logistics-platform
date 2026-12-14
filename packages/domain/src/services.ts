@@ -50,6 +50,7 @@ import type {
   OrderPriority,
   OrderStatusEvent,
   ReturnDisposition,
+  ReturnInspectionOutcome,
   Plan,
   PlanLimits,
   ProofOfDelivery,
@@ -62,6 +63,9 @@ import type {
   WebhookEventType,
   Zone,
   CustomerAddress,
+  CustomerRequest,
+  CustomerRequestType,
+  ParcelDetails,
   RecurringOrderTemplate,
   RecurringOrderPayload,
   RecurrenceCadence,
@@ -88,6 +92,7 @@ import {
   ORDER_PRIORITIES,
   REASON_CODES_BY_STATUS,
   RETURN_DISPOSITIONS,
+  RETURN_INSPECTION_OUTCOMES,
   userActive,
   WEBHOOK_EVENT_TYPES,
   webhookEndpointView,
@@ -114,6 +119,7 @@ import {
   driverDeliveryPay,
   driverOutcomePay,
   quoteDeliveryFee,
+  volumetricWeightGrams,
   validateDeliveryFeePolicy,
   validateDriverPayPolicy,
 } from "./pricing.ts";
@@ -344,6 +350,16 @@ export type DeliveryProofInput =
 export interface DeliverOrderInput {
   proof: DeliveryProofInput;
   /**
+   * Wave 7 partial item delivery: per-line delivered quantities.
+   * Omitted = every line delivered in full. When given, every
+   * line must be listed exactly once, at least one unit must be
+   * delivered, and lines must be priced (unitAmountMinor) so the
+   * expected COD adjusts exactly to the delivered lines; the
+   * undelivered remainder is NOT customer debt. Collected cash is
+   * then judged against the adjusted expectation.
+   */
+  itemOutcomes?: { itemId: string; deliveredQuantity: number }[];
+  /**
    * Cash collected from the customer, integer minor units.
    * Defaults to the full COD amount.
    */
@@ -366,6 +382,17 @@ export interface PublicTrackingView {
   /** Amount the customer should have ready, integer minor units. */
   codAmountMinor: number;
   timeline: { status: OrderStatus; at: string }[];
+  /** Wave 7: scheduled window + own request states. No names,
+   *  phones, addresses, notes, or driver data ever leave here. */
+  deliveryWindowStart: string | null;
+  deliveryWindowEnd: string | null;
+  customerRequests: {
+    id: string;
+    type: CustomerRequestType;
+    status: CustomerRequest["status"];
+    createdAt: string;
+    decidedAt: string | null;
+  }[];
 }
 
 /** Injected by the API layer; throws to signal a failed send. */
@@ -400,6 +427,16 @@ export interface CreateOrderInput {
   dropoffLocation?: GeoPoint | null;
   items: OrderItem[];
   weightGrams?: number | null;
+  /** Wave 7 parcel measurements (dimensions/declared/fragile). */
+  parcel?: {
+    lengthCm?: number | null;
+    widthCm?: number | null;
+    heightCm?: number | null;
+    declaredValueMinor?: number | null;
+    fragile?: boolean;
+  } | null;
+  addressNote?: string | null;
+  deliveryInstructions?: string | null;
   codAmountMinor?: number;
   /** Wave 2 scheduling (G-28); ISO-8601, normalized to UTC. */
   deliveryWindowStart?: string | null;
@@ -861,6 +898,9 @@ export interface EditOrderInput {
   pickupLocation?: GeoPoint | null;
   dropoffLocation?: GeoPoint | null;
   items?: OrderItem[];
+  parcel?: CreateOrderInput["parcel"];
+  addressNote?: string | null;
+  deliveryInstructions?: string | null;
   codAmountMinor?: number;
   deliveryWindowStart?: string | null;
   deliveryWindowEnd?: string | null;
@@ -1827,7 +1867,8 @@ export class LogisticsService {
    * row is held to exactly the same rules as an API-created order.
    */
   private validateCreateOrderInput(input: CreateOrderInput) {
-    const codAmountMinor = input.codAmountMinor ?? 0;
+    const codProvided = input.codAmountMinor !== undefined;
+    let codAmountMinor = input.codAmountMinor ?? 0;
     if (
       !Number.isInteger(codAmountMinor) ||
       codAmountMinor < 0 ||
@@ -1855,7 +1896,7 @@ export class LogisticsService {
         `Order may contain at most ${LIMITS.itemsPerOrder} items`,
       );
     }
-    const items = input.items.map((item) => {
+    const items = input.items.map((item, index) => {
       if (item === null || typeof item !== "object" || Array.isArray(item)) {
         throw new ValidationError("Each item must be an object");
       }
@@ -1873,8 +1914,56 @@ export class LogisticsService {
           `Item quantity must be an integer between 1 and ${LIMITS.itemQuantity}`,
         );
       }
-      return { description, quantity: item.quantity };
+      const unitAmountMinor = item.unitAmountMinor ?? null;
+      if (
+        unitAmountMinor !== null &&
+        (!Number.isInteger(unitAmountMinor) ||
+          unitAmountMinor < 0 ||
+          unitAmountMinor > LIMITS.codAmountMinor)
+      ) {
+        throw new ValidationError(
+          "item unitAmountMinor must be a non-negative integer (minor units)",
+        );
+      }
+      return {
+        id: `item-${index + 1}`,
+        description,
+        quantity: item.quantity,
+        unitAmountMinor,
+        status: "pending" as const,
+        deliveredQuantity: 0,
+      };
     });
+    // Wave 7 priced lines: all-or-none, and the priced total is
+    // the COD (defines it when omitted, must match when given) so
+    // partial item delivery can adjust expected COD exactly.
+    const priced = items.filter((item) => item.unitAmountMinor !== null);
+    if (priced.length > 0 && priced.length < items.length) {
+      throw new ValidationError(
+        "Either every item carries unitAmountMinor or none does",
+      );
+    }
+    if (priced.length === items.length) {
+      const pricedTotal = items.reduce(
+        (total, item) =>
+          total + item.quantity * (item.unitAmountMinor ?? 0),
+        0,
+      );
+      if (!Number.isSafeInteger(pricedTotal) ||
+          pricedTotal > LIMITS.codAmountMinor) {
+        throw new ValidationError(
+          "Priced items total exceeds the COD amount limit",
+        );
+      }
+      if (codProvided && codAmountMinor !== pricedTotal) {
+        throw new ValidationError(
+          `codAmountMinor (${codAmountMinor}) must equal the priced ` +
+            `items total (${pricedTotal})`,
+        );
+      }
+      codAmountMinor = pricedTotal;
+    }
+    const parcel = validateParcelInput(input.parcel);
     return {
       externalRef: optionalText(
         input.externalRef,
@@ -1899,6 +1988,13 @@ export class LogisticsService {
         "dropoffLocation",
       ),
       items,
+      parcel,
+      addressNote: optionalText(input.addressNote, "addressNote", LIMITS.note),
+      deliveryInstructions: optionalText(
+        input.deliveryInstructions,
+        "deliveryInstructions",
+        LIMITS.note,
+      ),
       weightGrams: input.weightGrams ?? null,
       codAmountMinor,
       ...validateScheduling(input),
@@ -2168,6 +2264,8 @@ export class LogisticsService {
         },
       );
     }
+    // Wave 7 cash limit: do not assign COD the driver may not hold.
+    await this.assertDriverCashLimit(merchantId, driver, order.codAmountMinor);
     // Wave 5 shift/vehicle guards (proposal, opt-in calendar):
     // a driver with a live calendar must be on a scheduled shift
     // now; no calendar (or only stale shifts) stays assignable so
@@ -2268,6 +2366,76 @@ export class LogisticsService {
           },
         );
       }
+    }
+  }
+
+  /** Current cash-in-hand for a driver (collections + driver debt
+   *  collections - handovers + adjustments). */
+  private async driverOutstandingMinor(
+    merchantId: string,
+    driverId: string,
+  ): Promise<number> {
+    const collections = await this.repo.listCodCollectionsByDriver(
+      merchantId,
+      driverId,
+    );
+    const handovers = await this.repo.listCodHandoversByDriver(
+      merchantId,
+      driverId,
+    );
+    const adjustments = await this.repo.listCashAdjustmentsByDriver(
+      merchantId,
+      driverId,
+    );
+    const debt = (
+      await this.repo.listDebtCollectionsByMerchant(merchantId)
+    ).filter(
+      (entry) =>
+        entry.collectedBy === "driver" && entry.driverId === driverId,
+    );
+    const sum = <T,>(rows: T[], pick: (row: T) => number) =>
+      rows.reduce((total, row) => total + pick(row), 0);
+    return (
+      sum(collections, (c) => c.collectedMinor) +
+      sum(debt, (c) => c.amountMinor) -
+      sum(handovers, (h) => h.amountMinor) +
+      sum(adjustments, (a) => a.amountMinor)
+    );
+  }
+
+  /**
+   * Wave 7 driver COD cash limit (proposal, default OFF): when a
+   * manager set codCashLimitMinor, a collection/assignment that
+   * would push cash-in-hand over it is refused with a clear code
+   * so the driver hands cash over first. No limit = no guard.
+   */
+  private async assertDriverCashLimit(
+    merchantId: string,
+    driver: Driver,
+    additionalMinor: number,
+  ): Promise<void> {
+    const limit = driver.codCashLimitMinor ?? null;
+    if (limit === null || additionalMinor <= 0) return;
+    const outstanding = await this.driverOutstandingMinor(
+      merchantId,
+      driver.id,
+    );
+    if (outstanding + additionalMinor > limit) {
+      throw new DomainError(
+        "DRIVER_CASH_LIMIT",
+        `Driver cash limit would be exceeded: outstanding ` +
+          `${outstanding} + ${additionalMinor} > limit ${limit} ` +
+          `(minor units); hand cash over to the merchant first`,
+        {
+          messageAr:
+            "تجاوز حد النقد بيد المندوب؛ سلّم النقد للمتجر أولًا.",
+          details: {
+            outstandingMinor: outstanding,
+            additionalMinor,
+            codCashLimitMinor: limit,
+          },
+        },
+      );
     }
   }
 
@@ -2833,7 +3001,12 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     driverId: string,
-    input: { maxActiveOrders?: number | null; zoneIds?: string[] },
+    input: {
+      maxActiveOrders?: number | null;
+      zoneIds?: string[];
+      /** Wave 7 cash-in-hand cap; null = no cap (default off). */
+      codCashLimitMinor?: number | null;
+    },
   ): Promise<Driver> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
@@ -2845,7 +3018,26 @@ export class LogisticsService {
       input.zoneIds === undefined
         ? (driver.zoneIds ?? [])
         : await this.requireZoneIds(merchantId, input.zoneIds);
-    const updated: Driver = { ...driver, maxActiveOrders, zoneIds };
+    let codCashLimitMinor = driver.codCashLimitMinor ?? null;
+    if (input.codCashLimitMinor !== undefined) {
+      if (
+        input.codCashLimitMinor !== null &&
+        (!Number.isInteger(input.codCashLimitMinor) ||
+          input.codCashLimitMinor < 0 ||
+          input.codCashLimitMinor > LIMITS.codAmountMinor)
+      ) {
+        throw new ValidationError(
+          "codCashLimitMinor must be null or a non-negative integer (minor units)",
+        );
+      }
+      codCashLimitMinor = input.codCashLimitMinor;
+    }
+    const updated: Driver = {
+      ...driver,
+      maxActiveOrders,
+      zoneIds,
+      codCashLimitMinor,
+    };
     await this.repo.updateDriver(updated);
     await this.recordAudit({
       merchantId,
@@ -2860,7 +3052,8 @@ export class LogisticsService {
         `zones=${(driver.zoneIds ?? []).join(",") || "all"}`,
       afterSummary:
         `maxActiveOrders=${maxActiveOrders ?? "unlimited"} ` +
-        `zones=${zoneIds.join(",") || "all"}`,
+        `zones=${zoneIds.join(",") || "all"} ` +
+        `codCashLimit=${codCashLimitMinor ?? "none"}`,
       at: this.now(),
     });
     return updated;
@@ -3207,6 +3400,16 @@ export class LogisticsService {
           ? input.dropoffLocation
           : (order.dropoffLocation ?? null),
       items: input.items ?? order.items,
+      parcel:
+        input.parcel !== undefined ? input.parcel : (order.parcel ?? null),
+      addressNote:
+        input.addressNote !== undefined
+          ? input.addressNote
+          : (order.addressNote ?? null),
+      deliveryInstructions:
+        input.deliveryInstructions !== undefined
+          ? input.deliveryInstructions
+          : (order.deliveryInstructions ?? null),
       weightGrams: order.weightGrams,
       codAmountMinor: input.codAmountMinor ?? order.codAmountMinor,
       deliveryWindowStart:
@@ -3254,6 +3457,9 @@ export class LogisticsService {
       "pickupLocation",
       "dropoffLocation",
       "items",
+      "parcel",
+      "addressNote",
+      "deliveryInstructions",
       "codAmountMinor",
       "deliveryWindowStart",
       "deliveryWindowEnd",
@@ -3499,7 +3705,73 @@ export class LogisticsService {
       throw new ValidationError("Delivery proof is required");
     }
 
-    const collectedMinor = input.collectedMinor ?? order.codAmountMinor;
+    // Wave 7 partial item delivery: expected COD adjusts to the
+    // delivered priced lines only; undelivered lines are returned
+    // goods, never customer debt.
+    let expectedMinor = order.codAmountMinor;
+    let deliveredItems: { itemId: string; deliveredQuantity: number }[] | null =
+      null;
+    if (input.itemOutcomes !== undefined) {
+      if (!Array.isArray(input.itemOutcomes)) {
+        throw new ValidationError("itemOutcomes must be an array");
+      }
+      const byId = new Map<string, number>();
+      for (const outcome of input.itemOutcomes) {
+        if (
+          outcome === null ||
+          typeof outcome !== "object" ||
+          typeof outcome.itemId !== "string" ||
+          !Number.isInteger(outcome.deliveredQuantity) ||
+          outcome.deliveredQuantity < 0
+        ) {
+          throw new ValidationError(
+            "Each item outcome needs itemId and a non-negative integer deliveredQuantity",
+          );
+        }
+        if (byId.has(outcome.itemId)) {
+          throw new ValidationError(
+            `Duplicate item outcome for ${outcome.itemId}`,
+          );
+        }
+        byId.set(outcome.itemId, outcome.deliveredQuantity);
+      }
+      deliveredItems = [];
+      expectedMinor = 0;
+      let deliveredUnits = 0;
+      order.items.forEach((item, index) => {
+        const itemId = item.id ?? `item-${index + 1}`;
+        if (!byId.has(itemId)) {
+          throw new ValidationError(
+            `itemOutcomes must list every item exactly once (missing ${itemId})`,
+          );
+        }
+        const deliveredQuantity = byId.get(itemId)!;
+        if (deliveredQuantity > item.quantity) {
+          throw new ValidationError(
+            `deliveredQuantity for ${itemId} exceeds ordered quantity`,
+          );
+        }
+        if (item.unitAmountMinor === null || item.unitAmountMinor === undefined) {
+          throw new ValidationError(
+            "Partial item delivery requires priced items (unitAmountMinor on every line)",
+          );
+        }
+        deliveredUnits += deliveredQuantity;
+        expectedMinor += deliveredQuantity * item.unitAmountMinor;
+        deliveredItems!.push({ itemId, deliveredQuantity });
+      });
+      if (byId.size !== order.items.length) {
+        throw new ValidationError(
+          "itemOutcomes must list every item exactly once",
+        );
+      }
+      if (deliveredUnits === 0) {
+        throw new ValidationError(
+          "Nothing delivered: mark the order failed or returned instead",
+        );
+      }
+    }
+    const collectedMinor = input.collectedMinor ?? expectedMinor;
     if (
       !Number.isInteger(collectedMinor) ||
       collectedMinor < 0 ||
@@ -3509,12 +3781,20 @@ export class LogisticsService {
         "collectedMinor must be a non-negative integer (minor units)",
       );
     }
-    if (collectedMinor > order.codAmountMinor) {
+    if (collectedMinor > expectedMinor) {
       throw new ValidationError(
-        "Collected amount exceeds the order COD amount",
+        "Collected amount exceeds the expected COD amount for the delivered items",
       );
     }
-    const outstandingMinor = order.codAmountMinor - collectedMinor;
+    const outstandingMinor = expectedMinor - collectedMinor;
+    // Wave 7 driver cash limit (proposal, default off): refuse a
+    // collection that would push cash-in-hand over the cap, before
+    // the confirmation code is checked so it is never burned.
+    await this.assertDriverCashLimit(
+      merchantId,
+      driver,
+      collectedMinor,
+    );
     if (outstandingMinor > 0 && !input.allowPartial) {
       throw new ValidationError(
         "Partial COD collection requires allowPartial; " +
@@ -3607,11 +3887,20 @@ export class LogisticsService {
         merchantId,
         orderId: order.id,
         driverId: driver.id,
-        expectedMinor: order.codAmountMinor,
+        expectedMinor,
         collectedMinor,
         outstandingMinor,
         partial: outstandingMinor > 0,
         at,
+        originalExpectedMinor:
+          deliveredItems !== null && expectedMinor !== order.codAmountMinor
+            ? order.codAmountMinor
+            : null,
+        itemAdjustmentMinor:
+          deliveredItems !== null
+            ? order.codAmountMinor - expectedMinor
+            : 0,
+        deliveredItems: deliveredItems ?? undefined,
       };
       await this.repo.insertCodCollection(cod);
       await this.recordAudit({
@@ -3637,6 +3926,26 @@ export class LogisticsService {
       const from = order.status;
       order.status = "delivered";
       order.updatedAt = at;
+      // Per-item outcome status (Wave 7).
+      order.items = order.items.map((item, index) => {
+        const itemId = item.id ?? `item-${index + 1}`;
+        const deliveredQuantity =
+          deliveredItems === null
+            ? item.quantity
+            : (deliveredItems.find((d) => d.itemId === itemId)
+                ?.deliveredQuantity ?? 0);
+        return {
+          ...item,
+          id: itemId,
+          deliveredQuantity,
+          status:
+            deliveredQuantity === item.quantity
+              ? ("delivered" as const)
+              : deliveredQuantity === 0
+                ? ("returned" as const)
+                : ("partially_delivered" as const),
+        };
+      });
       if (upgradedCodeHash !== null) {
         order.confirmationCodeHash = upgradedCodeHash;
       }
@@ -3816,6 +4125,15 @@ export class LogisticsService {
       timeline: events.map((event) => ({
         status: event.toStatus,
         at: event.at,
+      })),
+      deliveryWindowStart: order.deliveryWindowStart ?? null,
+      deliveryWindowEnd: order.deliveryWindowEnd ?? null,
+      customerRequests: (order.customerRequests ?? []).map((request) => ({
+        id: request.id,
+        type: request.type,
+        status: request.status,
+        createdAt: request.createdAt,
+        decidedAt: request.decidedAt,
       })),
     };
   }
@@ -4189,7 +4507,11 @@ export class LogisticsService {
    */
   async listDriverToday(
     actorId: string,
-  ): Promise<{ driver: Driver; orders: Order[] }> {
+  ): Promise<{
+    driver: Driver;
+    orders: Order[];
+    returnPickups: OrderReturn[];
+  }> {
     const actor = await this.requireActor(actorId);
     if (actor.role !== "driver" || actor.merchantId === null) {
       throw new ForbiddenError("Only a driver has a field view");
@@ -4230,7 +4552,16 @@ export class LogisticsService {
         if (byPriority !== 0) return byPriority;
         return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
       });
-    return { driver, orders };
+    const returnPickups = (
+      await this.repo.listOrderReturnsByMerchant(actor.merchantId)
+    ).filter(
+      (entry) =>
+        entry.kind === "pickup_return" &&
+        entry.pickupDriverId === driver.id &&
+        (entry.pickupStatus === "assigned" ||
+          entry.pickupStatus === "picked_up"),
+    );
+    return { driver, orders, returnPickups };
   }
 
   /**
@@ -5202,6 +5533,14 @@ export class LogisticsService {
       throw new ValidationError("Return receipt was already confirmed");
     }
     if (
+      orderReturn.kind === "pickup_return" &&
+      orderReturn.pickupStatus !== "picked_up"
+    ) {
+      throw new ValidationError(
+        `Return pickup is ${orderReturn.pickupStatus}; the driver must collect it before receipt confirmation`,
+      );
+    }
+    if (
       input.disposition !== undefined &&
       !RETURN_DISPOSITIONS.includes(input.disposition)
     ) {
@@ -5219,6 +5558,9 @@ export class LogisticsService {
     const beforeSummary =
       `status=pending condition=${orderReturn.originalConditionNote ?? ""}`;
     orderReturn.status = "confirmed";
+    if (orderReturn.kind === "pickup_return") {
+      orderReturn.pickupStatus = "received";
+    }
     orderReturn.receivedBackAt = at;
     orderReturn.confirmedBy = actor.id;
     const cleanConditionNote = optionalText(
@@ -5481,54 +5823,21 @@ export class LogisticsService {
       const ms = Date.parse(iso);
       return ms >= startMs && ms < endMs;
     };
-    const throughWindow = (iso: string) => Date.parse(iso) < endMs;
-    const sum = <T,>(rows: T[], pick: (row: T) => number) =>
-      rows.reduce((total, row) => total + pick(row), 0);
-
-    const allOrders = await this.repo.listOrdersByMerchant(merchantId);
-    // Wave 4 branch scope: order-linked records attribute through
-    // the order's branch. Handovers/adjustments are driver-level
-    // with no branch, so a branch report excludes them (zero)
-    // instead of allocating them by guesswork.
-    const branchOrderIds =
-      branchId === undefined
-        ? null
-        : new Set(
-            allOrders
-              .filter((order) => (order.branchId ?? null) === branchId)
-              .map((order) => order.id),
-          );
-    const orderInScope = (orderId: string) =>
-      branchOrderIds === null || branchOrderIds.has(orderId);
-    const orders = allOrders.filter((order) => orderInScope(order.id));
-    const events = (
-      await this.repo.listOrderEventsByMerchant(merchantId)
-    ).filter((event) => orderInScope(event.orderId));
-    const collections = (
-      await this.repo.listCodCollectionsByMerchant(merchantId)
-    ).filter((collection) => orderInScope(collection.orderId));
-    const handovers =
-      branchId === undefined
-        ? await this.repo.listCodHandoversByMerchant(merchantId)
-        : [];
-    const adjustments =
-      branchId === undefined
-        ? await this.repo.listCashAdjustmentsByMerchant(merchantId)
-        : [];
-    const debtCollections = (
-      await this.repo.listDebtCollectionsByMerchant(merchantId)
-    ).filter((entry) => orderInScope(entry.orderId));
-    const writeOffs = (
-      await this.repo.listDebtWriteOffsByMerchant(merchantId)
-    ).filter((entry) => orderInScope(entry.orderId));
-    const returns = (
-      await this.repo.listOrderReturnsByMerchant(merchantId)
-    ).filter((entry) => orderInScope(entry.orderId));
+    // Wave 7: indexed report window (repository range scans + SQL
+    // aggregates) instead of loading the merchant's whole history
+    // and filtering in JS — the Wave 6 documented limitation.
+    // Semantics identical to the old computation; equivalence with
+    // the reference buildReportWindowData is tested.
+    const data = await this.repo.getReportWindowData(
+      merchantId,
+      new Date(startMs).toISOString(),
+      new Date(endMs).toISOString(),
+      branchId,
+    );
     const drivers = await this.repo.listDriversByMerchant(merchantId);
-
     const outcomeIds = (status: OrderStatus) =>
       new Set(
-        events
+        data.events
           .filter((event) => event.toStatus === status && inWindow(event.at))
           .map((event) => event.orderId),
       );
@@ -5539,7 +5848,7 @@ export class LogisticsService {
     );
     const actorOutcomeIds = (status: OrderStatus, driverId: string) =>
       new Set(
-        events
+        data.events
           .filter(
             (event) =>
               event.toStatus === status &&
@@ -5548,132 +5857,22 @@ export class LogisticsService {
           )
           .map((event) => event.orderId),
       );
-
-    const debtByDriver = debtCollections.filter(
-      (entry) => entry.collectedBy === "driver",
+    const moneyByDriver = new Map(
+      data.perDriver.map((row) => [row.driverId, row]),
     );
-    const debtDirect = debtCollections.filter(
-      (entry) => entry.collectedBy === "manager",
-    );
-    const codCollectedMinor =
-      sum(
-        collections.filter((c) => inWindow(c.at)),
-        (c) => c.collectedMinor,
-      ) +
-      sum(
-        debtByDriver.filter((c) => inWindow(c.at)),
-        (c) => c.amountMinor,
-      );
-    const codHandedOverMinor = sum(
-      handovers.filter((h) => inWindow(h.at)),
-      (h) => h.amountMinor,
-    );
-    const codAdjustmentsMinor = sum(
-      adjustments.filter((a) => inWindow(a.at)),
-      (a) => a.amountMinor,
-    );
-    const codOutstandingMinor =
-      sum(
-        collections.filter((c) => throughWindow(c.at)),
-        (c) => c.collectedMinor,
-      ) +
-      sum(
-        debtByDriver.filter((c) => throughWindow(c.at)),
-        (c) => c.amountMinor,
-      ) -
-      sum(
-        handovers.filter((h) => throughWindow(h.at)),
-        (h) => h.amountMinor,
-      ) +
-      sum(
-        adjustments.filter((a) => throughWindow(a.at)),
-        (a) => a.amountMinor,
-      );
-    const customerDebtOutstandingMinor =
-      sum(
-        collections.filter((c) => throughWindow(c.at)),
-        (c) => c.outstandingMinor,
-      ) -
-      sum(
-        debtCollections.filter((c) => throughWindow(c.at)),
-        (c) => c.amountMinor,
-      ) -
-      sum(
-        writeOffs.filter((w) => throughWindow(w.at)),
-        (w) => w.amountMinor,
-      );
-    // Currently disputed handovers recorded up to the window end.
-    const disputed = handovers.filter(
-      (handover) =>
-        throughWindow(handover.at) &&
-        handoverAckStatus(handover) === "disputed",
-    );
-    // Pending as of window end, using receipt timestamps (G-14):
-    // a return confirmed after the window was still pending then.
-    const pendingReturns = returns.filter((orderReturn) => {
-      if (!throughWindow(orderReturn.createdAt)) return false;
-      if (orderReturn.receivedBackAt) {
-        return Date.parse(orderReturn.receivedBackAt) >= endMs;
-      }
-      return orderReturn.status === "pending";
-    }).length;
-
-    const driverMoney = (driverId: string) => ({
-      collectedMinor:
-        sum(
-          collections.filter(
-            (c) => c.driverId === driverId && inWindow(c.at),
-          ),
-          (c) => c.collectedMinor,
-        ) +
-        sum(
-          debtByDriver.filter(
-            (c) => c.driverId === driverId && inWindow(c.at),
-          ),
-          (c) => c.amountMinor,
-        ),
-      handedOverMinor: sum(
-        handovers.filter((h) => h.driverId === driverId && inWindow(h.at)),
-        (h) => h.amountMinor,
-      ),
-      adjustmentsMinor: sum(
-        adjustments.filter(
-          (a) => a.driverId === driverId && inWindow(a.at),
-        ),
-        (a) => a.amountMinor,
-      ),
-      disputedHandovers: disputed.filter((h) => h.driverId === driverId)
-        .length,
-      outstandingMinor:
-        sum(
-          collections.filter(
-            (c) => c.driverId === driverId && throughWindow(c.at),
-          ),
-          (c) => c.collectedMinor,
-        ) +
-        sum(
-          debtByDriver.filter(
-            (c) => c.driverId === driverId && throughWindow(c.at),
-          ),
-          (c) => c.amountMinor,
-        ) -
-        sum(
-          handovers.filter(
-            (h) => h.driverId === driverId && throughWindow(h.at),
-          ),
-          (h) => h.amountMinor,
-        ) +
-        sum(
-          adjustments.filter(
-            (a) => a.driverId === driverId && throughWindow(a.at),
-          ),
-          (a) => a.amountMinor,
-        ),
-    });
-
+    const driverMoney = (driverId: string) => {
+      const row = moneyByDriver.get(driverId);
+      return {
+        collectedMinor: row?.collectedInMinor ?? 0,
+        handedOverMinor: row?.handedOverInMinor ?? 0,
+        adjustmentsMinor: row?.adjustmentsInMinor ?? 0,
+        disputedHandovers: row?.disputedCount ?? 0,
+        outstandingMinor: row?.outstandingThroughMinor ?? 0,
+      };
+    };
     return {
-      orders,
-      events,
+      orders: data.orders,
+      events: data.events,
       drivers,
       inWindow,
       deliveredIds: outcomeIds("delivered"),
@@ -5681,30 +5880,26 @@ export class LogisticsService {
       returnedIds: outcomeIds("returned"),
       cancelledIds: outcomeIds("cancelled"),
       actorOutcomeIds,
-      codCollectedMinor,
-      codHandedOverMinor,
-      codAdjustmentsMinor,
-      codOutstandingMinor,
-      debtCollectedMinor: sum(
-        debtCollections.filter((c) => inWindow(c.at)),
-        (c) => c.amountMinor,
-      ),
-      debtCollectedByDriverMinor: sum(
-        debtByDriver.filter((c) => inWindow(c.at)),
-        (c) => c.amountMinor,
-      ),
-      debtCollectedDirectMinor: sum(
-        debtDirect.filter((c) => inWindow(c.at)),
-        (c) => c.amountMinor,
-      ),
-      debtWrittenOffMinor: sum(
-        writeOffs.filter((w) => inWindow(w.at)),
-        (w) => w.amountMinor,
-      ),
-      customerDebtOutstandingMinor,
-      disputedHandovers: disputed.length,
-      disputedHandoverMinor: sum(disputed, (h) => h.amountMinor),
-      pendingReturns,
+      codCollectedMinor:
+        data.collectionsInMinor + data.debtByDriverInMinor,
+      codHandedOverMinor: data.handoversInMinor,
+      codAdjustmentsMinor: data.adjustmentsInMinor,
+      codOutstandingMinor:
+        data.collectionsThroughMinor +
+        data.debtByDriverThroughMinor -
+        data.handoversThroughMinor +
+        data.adjustmentsThroughMinor,
+      debtCollectedMinor: data.debtInMinor,
+      debtCollectedByDriverMinor: data.debtByDriverInMinor,
+      debtCollectedDirectMinor: data.debtDirectInMinor,
+      debtWrittenOffMinor: data.writeOffInMinor,
+      customerDebtOutstandingMinor:
+        data.collectionsOutstandingThroughMinor -
+        data.debtThroughMinor -
+        data.writeOffThroughMinor,
+      disputedHandovers: data.disputedCount,
+      disputedHandoverMinor: data.disputedMinor,
+      pendingReturns: data.pendingReturns,
       driverMoney,
     };
   }
@@ -9880,7 +10075,12 @@ export class LogisticsService {
   /** Delivery-fee snapshot for a new order; null when disabled. */
   private async quoteOrderDeliveryFee(
     merchantId: string,
-    fields: { zoneId: string | null; weightGrams: number | null; codAmountMinor: number },
+    fields: {
+      zoneId: string | null;
+      weightGrams: number | null;
+      codAmountMinor: number;
+      parcel?: ParcelDetails | null;
+    },
     at: string,
   ): Promise<Order["deliveryFee"]> {
     const policy = await this.repo.getPricingPolicyByMerchant(merchantId);
@@ -9891,6 +10091,7 @@ export class LogisticsService {
       zoneId: fields.zoneId,
       weightGrams: fields.weightGrams,
       codAmountMinor: fields.codAmountMinor,
+      dimensions: fields.parcel ?? null,
     });
     return {
       ...quote,
@@ -11951,6 +12152,723 @@ export class LogisticsService {
 
   // ---- Wave 5: address book + recurring orders -----------------------
 
+
+  // ---- Wave 7: batch labels, customer self-service, return pickups --
+
+  /**
+   * Batch order labels in ONE request (Wave 6 limit: one label per
+   * request). Manager/staff only, max 100 ids, duplicates collapsed
+   * preserving first-seen order; per-order failures are reported,
+   * never silently dropped, and never fail the whole batch.
+   */
+  async getOrderLabels(
+    actorId: string,
+    merchantId: string,
+    orderIds: string[],
+  ): Promise<{
+    labels: OrderLabel[];
+    failures: { orderId: string; errorCode: string; error: string }[];
+  }> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError("Only merchant manager/staff can print labels");
+    }
+    if (!Array.isArray(orderIds) || orderIds.length === 0) {
+      throw new ValidationError("orderIds must be a non-empty array");
+    }
+    if (orderIds.length > 100) {
+      throw new ValidationError("At most 100 labels per batch request");
+    }
+    const unique = [...new Set(orderIds)];
+    const labels: OrderLabel[] = [];
+    const failures: { orderId: string; errorCode: string; error: string }[] =
+      [];
+    for (const orderId of unique) {
+      if (typeof orderId !== "string" || orderId.length === 0) {
+        failures.push({
+          orderId: String(orderId),
+          errorCode: "VALIDATION",
+          error: "orderId must be a non-empty string",
+        });
+        continue;
+      }
+      try {
+        labels.push(await this.getOrderLabel(actorId, merchantId, orderId));
+      } catch (error) {
+        failures.push({
+          orderId,
+          errorCode:
+            error instanceof DomainError ? error.code : "INTERNAL",
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return { labels, failures };
+  }
+
+  /**
+   * Customer self-service via the tracking token (Wave 7): the
+   * token holder may REQUEST a reschedule, an address note, or
+   * delivery instructions. Nothing changes until a manager
+   * approves. One pending request per type; terminal orders take
+   * no requests. The response carries no order PII.
+   */
+  async createCustomerRequest(
+    token: string,
+    input: {
+      type: CustomerRequestType;
+      requestedWindowStart?: string | null;
+      requestedWindowEnd?: string | null;
+      note?: string | null;
+    },
+  ): Promise<{ request: CustomerRequest; status: OrderStatus }> {
+    const order =
+      typeof token === "string" &&
+        token.length > 0 &&
+        token.length <= LIMITS.trackingToken
+        ? await this.repo.getOrderByTrackingToken(token)
+        : null;
+    if (!order) {
+      throw new NotFoundError("Tracking token not found");
+    }
+    if (
+      order.status === "delivered" ||
+      order.status === "returned" ||
+      order.status === "cancelled"
+    ) {
+      throw new ValidationError(
+        `Customer requests are closed for a ${order.status} order`,
+      );
+    }
+    const types: CustomerRequestType[] = [
+      "reschedule",
+      "address_note",
+      "delivery_instructions",
+    ];
+    if (!types.includes(input.type)) {
+      throw new ValidationError(
+        `type must be one of: ${types.join(", ")}`,
+      );
+    }
+    const note = optionalText(input.note, "note", LIMITS.note);
+    let windowStart: string | null = null;
+    let windowEnd: string | null = null;
+    if (input.type === "reschedule") {
+      windowStart = optionalTimestamp(
+        input.requestedWindowStart,
+        "requestedWindowStart",
+      );
+      windowEnd = optionalTimestamp(
+        input.requestedWindowEnd,
+        "requestedWindowEnd",
+      );
+      if (!windowStart || !windowEnd) {
+        throw new ValidationError(
+          "reschedule requires requestedWindowStart and requestedWindowEnd",
+        );
+      }
+      const startMs = Date.parse(windowStart);
+      const endMs = Date.parse(windowEnd);
+      if (endMs <= startMs) {
+        throw new ValidationError(
+          "requestedWindowEnd must be after requestedWindowStart",
+        );
+      }
+      if (endMs - startMs > 12 * 60 * 60 * 1000) {
+        throw new ValidationError(
+          "Requested window may span at most 12 hours (proposal)",
+        );
+      }
+      if (endMs <= Date.parse(this.now())) {
+        throw new ValidationError("Requested window is in the past");
+      }
+    } else if (note === null) {
+      throw new ValidationError(`${input.type} requires a note`);
+    }
+    const existing = order.customerRequests ?? [];
+    if (
+      existing.some(
+        (request) =>
+          request.type === input.type && request.status === "pending",
+      )
+    ) {
+      throw new ValidationError(
+        `A pending ${input.type} request already exists for this order`,
+      );
+    }
+    if (existing.length >= 20) {
+      throw new ValidationError(
+        "Too many customer requests for this order",
+      );
+    }
+    const at = this.now();
+    const request: CustomerRequest = {
+      id: this.idGen(),
+      type: input.type,
+      status: "pending",
+      requestedWindowStart: windowStart,
+      requestedWindowEnd: windowEnd,
+      note,
+      createdAt: at,
+      decidedBy: null,
+      decidedAt: null,
+      decisionNote: null,
+    };
+    order.customerRequests = [...existing, request];
+    order.updatedAt = at;
+    await this.repo.updateOrder(order);
+    await this.recordAudit({
+      merchantId: order.merchantId,
+      actorId: "customer:tracking-token",
+      action: "customer_request_created",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: input.type,
+      at,
+    });
+    await this.enqueueNotification(order, "merchant", "customer_request", {
+      orderId: order.id,
+      requestType: input.type,
+    }, at);
+    return { request, status: order.status };
+  }
+
+  /** Merchant queue of customer requests (manager/staff). */
+  async listCustomerRequests(
+    actorId: string,
+    merchantId: string,
+    options: { status?: CustomerRequest["status"] } = {},
+  ): Promise<
+    { orderId: string; orderNumber: number | null; request: CustomerRequest }[]
+  > {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError(
+        "Only merchant manager/staff can read customer requests",
+      );
+    }
+    if (
+      options.status !== undefined &&
+      !["pending", "approved", "rejected"].includes(options.status)
+    ) {
+      throw new ValidationError(`Unknown request status: ${options.status}`);
+    }
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const rows: {
+      orderId: string;
+      orderNumber: number | null;
+      request: CustomerRequest;
+    }[] = [];
+    for (const order of orders) {
+      for (const request of order.customerRequests ?? []) {
+        if (options.status && request.status !== options.status) continue;
+        rows.push({
+          orderId: order.id,
+          orderNumber: order.orderNumber ?? null,
+          request,
+        });
+      }
+    }
+    return rows.sort((a, b) =>
+      a.request.createdAt.localeCompare(b.request.createdAt),
+    );
+  }
+
+  /**
+   * Manager approves/rejects a customer request. Approval applies
+   * exactly the requested effect, change-logged like a merchant
+   * edit; rejection changes nothing but the request state. Both
+   * are audited and the customer is notified via the outbox.
+   */
+  async decideCustomerRequest(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    requestId: string,
+    input: { decision: "approved" | "rejected"; note?: string | null },
+  ): Promise<{ order: Order; request: CustomerRequest }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (input.decision !== "approved" && input.decision !== "rejected") {
+      throw new ValidationError("decision must be approved or rejected");
+    }
+    const requests = order.customerRequests ?? [];
+    const request = requests.find((entry) => entry.id === requestId);
+    if (!request) {
+      throw new NotFoundError(`Customer request ${requestId} not found`);
+    }
+    if (request.status !== "pending") {
+      throw new ValidationError(
+        `Customer request was already ${request.status}`,
+      );
+    }
+    const at = this.now();
+    const changes: { field: string; from: unknown; to: unknown }[] = [];
+    if (input.decision === "approved") {
+      if (
+        order.status === "delivered" ||
+        order.status === "returned" ||
+        order.status === "cancelled"
+      ) {
+        throw new ValidationError(
+          `Cannot approve a customer request for a ${order.status} order`,
+        );
+      }
+      if (request.type === "reschedule") {
+        changes.push(
+          {
+            field: "deliveryWindowStart",
+            from: order.deliveryWindowStart ?? null,
+            to: request.requestedWindowStart,
+          },
+          {
+            field: "deliveryWindowEnd",
+            from: order.deliveryWindowEnd ?? null,
+            to: request.requestedWindowEnd,
+          },
+        );
+        order.deliveryWindowStart = request.requestedWindowStart;
+        order.deliveryWindowEnd = request.requestedWindowEnd;
+      } else if (request.type === "address_note") {
+        changes.push({
+          field: "addressNote",
+          from: order.addressNote ?? null,
+          to: request.note,
+        });
+        order.addressNote = request.note;
+      } else {
+        changes.push({
+          field: "deliveryInstructions",
+          from: order.deliveryInstructions ?? null,
+          to: request.note,
+        });
+        order.deliveryInstructions = request.note;
+      }
+    }
+    request.status = input.decision;
+    request.decidedBy = actor.id;
+    request.decidedAt = at;
+    request.decisionNote = optionalText(input.note, "note", LIMITS.note);
+    order.customerRequests = requests;
+    order.updatedAt = at;
+    await this.repo.updateOrder(order);
+    if (changes.length > 0) {
+      await this.repo.insertOrderChange({
+        id: this.idGen(),
+        merchantId,
+        orderId: order.id,
+        actorId: actor.id,
+        changes,
+        note: `customer request ${request.type} approved`,
+        at,
+      });
+    }
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action:
+        input.decision === "approved"
+          ? "customer_request_approved"
+          : "customer_request_rejected",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: request.type,
+      at,
+    });
+    await this.enqueueNotification(
+      order,
+      "customer",
+      `customer_request_${input.decision}`,
+      { orderId: order.id, requestType: request.type },
+      at,
+    );
+    return { order, request };
+  }
+
+  /**
+   * Schedules a return pickup (Wave 7): goods come back from the
+   * customer after a completed delivery. Linked to the original
+   * order, which keeps its delivered status. Manager/staff only;
+   * one open pickup per order.
+   */
+  async createReturnPickup(
+    actorId: string,
+    merchantId: string,
+    originalOrderId: string,
+    input: {
+      reasonCode?: OrderReasonCode;
+      note?: string | null;
+      pickupWindowStart?: string | null;
+      pickupWindowEnd?: string | null;
+      driverId?: string | null;
+    } = {},
+  ): Promise<OrderReturn> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError(
+        "Only merchant manager/staff can schedule return pickups",
+      );
+    }
+    const order = await this.requireOrderInMerchant(
+      merchantId,
+      originalOrderId,
+    );
+    if (order.status !== "delivered") {
+      throw new ValidationError(
+        `Return pickup requires a delivered order (status: ${order.status})`,
+      );
+    }
+    const existing = await this.repo.listOrderReturnsByMerchant(merchantId);
+    if (
+      existing.some(
+        (entry) =>
+          entry.orderId === order.id &&
+          entry.kind === "pickup_return" &&
+          entry.pickupStatus !== "cancelled" &&
+          entry.pickupStatus !== "inspected",
+      )
+    ) {
+      throw new ValidationError(
+        "An open return pickup already exists for this order",
+      );
+    }
+    const windowStart = optionalTimestamp(
+      input.pickupWindowStart,
+      "pickupWindowStart",
+    );
+    const windowEnd = optionalTimestamp(
+      input.pickupWindowEnd,
+      "pickupWindowEnd",
+    );
+    if (
+      windowStart !== null &&
+      windowEnd !== null &&
+      Date.parse(windowEnd) <= Date.parse(windowStart)
+    ) {
+      throw new ValidationError(
+        "pickupWindowEnd must be after pickupWindowStart",
+      );
+    }
+    let pickupDriverId: string | null = null;
+    if (input.driverId) {
+      const driver = await this.requireDriverInMerchant(
+        merchantId,
+        input.driverId,
+      );
+      if (!driver.active) {
+        throw new ValidationError("Driver is not active");
+      }
+      pickupDriverId = driver.id;
+    }
+    const reasonCode = input.reasonCode ?? "customer_refused";
+    if (!isOrderReasonCode(reasonCode)) {
+      throw new ValidationError(`Unknown reasonCode: ${String(reasonCode)}`);
+    }
+    const at = this.now();
+    const orderReturn: OrderReturn = {
+      id: this.idGen(),
+      merchantId,
+      orderId: order.id,
+      driverId: pickupDriverId,
+      reportedBy: actor.id,
+      reason: optionalText(input.note, "note", LIMITS.note) ?? reasonCode,
+      reasonCode,
+      conditionNote: null,
+      originalConditionNote: null,
+      confirmationConditionNote: null,
+      disposition: null,
+      dispositionNote: null,
+      status: "pending",
+      createdAt: at,
+      receivedBackAt: null,
+      confirmedBy: null,
+      kind: "pickup_return",
+      pickupStatus: pickupDriverId ? "assigned" : "scheduled",
+      pickupWindowStart: windowStart,
+      pickupWindowEnd: windowEnd,
+      pickupDriverId,
+      pickedUpAt: null,
+      pickupNote: optionalText(input.note, "note", LIMITS.note),
+      cancelledAt: null,
+      cancelReason: null,
+      inspection: null,
+    };
+    await this.repo.insertOrderReturn(orderReturn);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "return_pickup_created",
+      orderId: order.id,
+      driverId: pickupDriverId,
+      amountMinor: null,
+      note: reasonCode,
+      at,
+    });
+    return orderReturn;
+  }
+
+  private async requireReturnInMerchant(
+    merchantId: string,
+    returnId: string,
+  ): Promise<OrderReturn> {
+    const orderReturn = await this.repo.getOrderReturn(returnId);
+    if (!orderReturn) {
+      throw new NotFoundError(`Return ${returnId} not found`);
+    }
+    if (orderReturn.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Return belongs to a different merchant",
+      );
+    }
+    return orderReturn;
+  }
+
+  /** Assigns/reassigns the pickup driver (manager/staff). */
+  async assignReturnPickup(
+    actorId: string,
+    merchantId: string,
+    returnId: string,
+    driverId: string,
+  ): Promise<OrderReturn> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError(
+        "Only merchant manager/staff can assign return pickups",
+      );
+    }
+    const orderReturn = await this.requireReturnInMerchant(
+      merchantId,
+      returnId,
+    );
+    if (orderReturn.kind !== "pickup_return") {
+      throw new ValidationError("Only pickup returns take a pickup driver");
+    }
+    if (
+      orderReturn.pickupStatus !== "scheduled" &&
+      orderReturn.pickupStatus !== "assigned"
+    ) {
+      throw new ValidationError(
+        `Return pickup is ${orderReturn.pickupStatus}; cannot assign`,
+      );
+    }
+    const driver = await this.requireDriverInMerchant(merchantId, driverId);
+    if (!driver.active) {
+      throw new ValidationError("Driver is not active");
+    }
+    const at = this.now();
+    orderReturn.pickupDriverId = driver.id;
+    orderReturn.driverId = driver.id;
+    orderReturn.pickupStatus = "assigned";
+    await this.repo.updateOrderReturn(orderReturn);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "return_pickup_assigned",
+      orderId: orderReturn.orderId,
+      driverId: driver.id,
+      amountMinor: null,
+      note: null,
+      at,
+    });
+    return orderReturn;
+  }
+
+  /** Assigned driver confirms collecting the goods from customer. */
+  async collectReturnPickup(
+    actorId: string,
+    merchantId: string,
+    returnId: string,
+    input: { conditionNote?: string | null } = {},
+  ): Promise<OrderReturn> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const orderReturn = await this.requireReturnInMerchant(
+      merchantId,
+      returnId,
+    );
+    if (orderReturn.kind !== "pickup_return") {
+      throw new ValidationError("Only pickup returns are collected");
+    }
+    const driver =
+      actor.role === "driver"
+        ? await this.repo.getDriverByUserId(actor.id)
+        : null;
+    if (!driver || orderReturn.pickupDriverId !== driver.id) {
+      throw new ForbiddenError(
+        "Only the assigned driver can collect this return pickup",
+      );
+    }
+    if (orderReturn.pickupStatus !== "assigned") {
+      throw new ValidationError(
+        `Return pickup is ${orderReturn.pickupStatus}; cannot collect`,
+      );
+    }
+    const at = this.now();
+    orderReturn.pickupStatus = "picked_up";
+    orderReturn.pickedUpAt = at;
+    const condition = optionalText(
+      input.conditionNote,
+      "conditionNote",
+      LIMITS.conditionNote,
+    );
+    if (condition !== null) {
+      orderReturn.conditionNote = condition;
+      orderReturn.originalConditionNote = condition;
+    }
+    await this.repo.updateOrderReturn(orderReturn);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "return_pickup_collected",
+      orderId: orderReturn.orderId,
+      driverId: driver.id,
+      amountMinor: null,
+      note: condition,
+      at,
+    });
+    return orderReturn;
+  }
+
+  /** Cancels a pickup before collection (manager, reason required). */
+  async cancelReturnPickup(
+    actorId: string,
+    merchantId: string,
+    returnId: string,
+    input: { reason: string },
+  ): Promise<OrderReturn> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const orderReturn = await this.requireReturnInMerchant(
+      merchantId,
+      returnId,
+    );
+    if (orderReturn.kind !== "pickup_return") {
+      throw new ValidationError("Only pickup returns can be cancelled here");
+    }
+    if (
+      orderReturn.pickupStatus !== "scheduled" &&
+      orderReturn.pickupStatus !== "assigned"
+    ) {
+      throw new ValidationError(
+        `Return pickup is ${orderReturn.pickupStatus}; cannot cancel`,
+      );
+    }
+    const at = this.now();
+    orderReturn.pickupStatus = "cancelled";
+    orderReturn.cancelledAt = at;
+    orderReturn.cancelReason = requireText(
+      input.reason,
+      "reason",
+      LIMITS.reason,
+    );
+    await this.repo.updateOrderReturn(orderReturn);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "return_pickup_cancelled",
+      orderId: orderReturn.orderId,
+      driverId: orderReturn.pickupDriverId ?? null,
+      amountMinor: null,
+      note: orderReturn.cancelReason,
+      at,
+    });
+    return orderReturn;
+  }
+
+  /**
+   * Warehouse inspection after receipt (Wave 7): outcome +
+   * received item quantities, validated against the original
+   * order lines. Sets disposition for restock/damaged/dispose;
+   * missing/wrong outcomes keep disposition unset for a manager
+   * decision. Inspection is recorded once, never edited.
+   */
+  async inspectReturn(
+    actorId: string,
+    merchantId: string,
+    returnId: string,
+    input: {
+      outcome: ReturnInspectionOutcome;
+      note?: string | null;
+      itemsReceived?: { itemId: string; quantity: number }[];
+    },
+  ): Promise<OrderReturn> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const orderReturn = await this.requireReturnInMerchant(
+      merchantId,
+      returnId,
+    );
+    if (orderReturn.status !== "confirmed") {
+      throw new ValidationError(
+        "Return must be received (confirmed) before inspection",
+      );
+    }
+    if (orderReturn.inspection) {
+      throw new ValidationError("Return was already inspected");
+    }
+    if (!RETURN_INSPECTION_OUTCOMES.includes(input.outcome)) {
+      throw new ValidationError(
+        `outcome must be one of: ${RETURN_INSPECTION_OUTCOMES.join(", ")}`,
+      );
+    }
+    const order = await this.requireOrderInMerchant(
+      merchantId,
+      orderReturn.orderId,
+    );
+    const itemsReceived = input.itemsReceived ?? [];
+    if (!Array.isArray(itemsReceived)) {
+      throw new ValidationError("itemsReceived must be an array");
+    }
+    const seen = new Set<string>();
+    for (const entry of itemsReceived) {
+      const item = order.items.find(
+        (candidate, index) =>
+          (candidate.id ?? `item-${index + 1}`) === entry?.itemId,
+      );
+      if (
+        !item ||
+        !Number.isInteger(entry.quantity) ||
+        entry.quantity < 0 ||
+        entry.quantity > item.quantity ||
+        seen.has(entry.itemId)
+      ) {
+        throw new ValidationError(
+          "itemsReceived must reference order items with quantities within the ordered amount",
+        );
+      }
+      seen.add(entry.itemId);
+    }
+    const at = this.now();
+    orderReturn.inspection = {
+      outcome: input.outcome,
+      note: optionalText(input.note, "note", LIMITS.conditionNote),
+      itemsReceived,
+      inspectedBy: actor.id,
+      at,
+    };
+    if (
+      input.outcome === "restock" ||
+      input.outcome === "damaged" ||
+      input.outcome === "dispose"
+    ) {
+      orderReturn.disposition = input.outcome;
+    }
+    if (orderReturn.kind === "pickup_return") {
+      orderReturn.pickupStatus = "inspected";
+    }
+    await this.repo.updateOrderReturn(orderReturn);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "return_inspected",
+      orderId: orderReturn.orderId,
+      driverId: orderReturn.driverId,
+      amountMinor: null,
+      note: input.outcome,
+      at,
+    });
+    return orderReturn;
+  }
+
   private async requireStaffOrManager(
     actorId: string,
     merchantId: string,
@@ -13814,6 +14732,54 @@ function redactNotificationPayload(
 }
 
 /** Optional coordinates: absent/null is fine; present must be a valid point. */
+/** Wave 7 parcel validation; dimensions are whole cm, 1..1000. */
+function validateParcelInput(
+  input: CreateOrderInput["parcel"],
+): ParcelDetails | null {
+  if (input === null || input === undefined) return null;
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new ValidationError("parcel must be an object");
+  }
+  const dimension = (value: unknown, field: string): number | null => {
+    if (value === null || value === undefined) return null;
+    if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 1000) {
+      throw new ValidationError(
+        `${field} must be an integer between 1 and 1000 (cm)`,
+      );
+    }
+    return value as number;
+  };
+  const lengthCm = dimension(input.lengthCm, "parcel.lengthCm");
+  const widthCm = dimension(input.widthCm, "parcel.widthCm");
+  const heightCm = dimension(input.heightCm, "parcel.heightCm");
+  const declaredValueMinor = input.declaredValueMinor ?? null;
+  if (
+    declaredValueMinor !== null &&
+    (!Number.isInteger(declaredValueMinor) ||
+      declaredValueMinor < 0 ||
+      declaredValueMinor > LIMITS.codAmountMinor)
+  ) {
+    throw new ValidationError(
+      "parcel.declaredValueMinor must be a non-negative integer (minor units)",
+    );
+  }
+  if (input.fragile !== undefined && typeof input.fragile !== "boolean") {
+    throw new ValidationError("parcel.fragile must be a boolean");
+  }
+  return {
+    lengthCm,
+    widthCm,
+    heightCm,
+    declaredValueMinor,
+    fragile: input.fragile === true,
+    volumetricWeightGrams: volumetricWeightGrams({
+      lengthCm,
+      widthCm,
+      heightCm,
+    }),
+  };
+}
+
 function optionalGeoPoint(
   value: GeoPoint | null | undefined,
   field: string,

@@ -3,45 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>مهامي اليوم — منصة التوصيل</title>
+<title data-i18n="driver.docTitle">مهامي اليوم — منصة التوصيل</title>
 <meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
 <!-- ui.js in head (no defer): applies stored/system theme before paint -->
 <script src="/ui.js"></script>
+<!-- i18n.js in head too: sets lang/dir before paint; track/driver only -->
+<script src="/i18n.js"></script>
 </head>
 <body>
-<a class="skip-link" href="#ordersList">تخطَّ إلى المحتوى</a>
+<a class="skip-link" href="#ordersList" data-i18n="common.skipToContent">تخطَّ إلى المحتوى</a>
 <div class="driver-shell">
 
   <!-- login -->
   <main id="loginView" class="hidden u9" tabindex="-1">
-    <div class="theme-row"><button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button></div>
+    <div class="theme-row"><button class="btn secondary sm" type="button" data-lang-toggle data-i18n="common.langToggle" data-i18n-aria="common.langToggleAria">EN</button><button class="icon-btn theme-toggle" type="button" data-theme-toggle data-i18n-aria="common.themeToggle" aria-label="التبديل بين الوضع الفاتح والداكن" aria-pressed="false"></button></div>
     <div class="brand u10">
       <span class="mark" data-icon="truck"></span>
-      <span><span class="name">منصة التوصيل</span><br>
-      <span class="sub">واجهة المندوب</span></span>
+      <span><span class="name" data-i18n="common.brand">منصة التوصيل</span><br>
+      <span class="sub" data-i18n="driver.brandSub">واجهة المندوب</span></span>
     </div>
     <div class="card card-pad">
-      <h1 class="u11">دخول المندوب</h1>
-      <p class="muted u12">مهامك اليوم ونقدك بيدك، في شاشة واحدة.</p>
+      <h1 class="u11" data-i18n="driver.loginTitle">دخول المندوب</h1>
+      <p class="muted u12" data-i18n="driver.loginSub">مهامك اليوم ونقدك بيدك، في شاشة واحدة.</p>
       <form id="loginForm" novalidate>
         <div class="field">
-          <label for="loginEmail">البريد الإلكتروني</label>
+          <label for="loginEmail" data-i18n="driver.email">البريد الإلكتروني</label>
           <input id="loginEmail" dir="ltr" autocomplete="username" inputmode="email">
         </div>
         <div class="field">
-          <label for="loginPassword">كلمة المرور</label>
+          <label for="loginPassword" data-i18n="driver.password">كلمة المرور</label>
           <input id="loginPassword" type="password" dir="ltr" autocomplete="current-password">
         </div>
-        <button class="btn block lg" id="passwordLoginBtn" type="submit">دخول</button>
+        <button class="btn block lg" id="passwordLoginBtn" type="submit" data-i18n="driver.loginBtn">دخول</button>
       </form>
-      <div class="divider">أو</div>
+      <div class="divider" data-i18n="driver.or">أو</div>
       <div class="field">
-        <label for="accessKey">مفتاح الوصول</label>
+        <label for="accessKey" data-i18n="driver.accessKey">مفتاح الوصول</label>
         <input id="accessKey" dir="ltr" autocomplete="off" placeholder="ak_...">
-        <div class="hint">سلّمه لك مدير متجرك عند إنشاء حسابك.</div>
+        <div class="hint" data-i18n="driver.accessKeyHint">سلّمه لك مدير متجرك عند إنشاء حسابك.</div>
       </div>
-      <button class="btn secondary block lg" id="keyLoginBtn" type="button">دخول بالمفتاح</button>
+      <button class="btn secondary block lg" id="keyLoginBtn" type="button" data-i18n="driver.keyLoginBtn">دخول بالمفتاح</button>
     </div>
   </main>
 
@@ -49,15 +51,18 @@
   <div id="shiftView" class="hidden">
     <header class="driver-top">
       <div class="u13">
-        <span class="avatar" id="driverAvatar">؟</span>
+        <span class="avatar" id="driverAvatar"></span>
         <div class="u14">
           <b id="driverName" class="u15">مهامي اليوم</b>
           <div class="muted" id="driverSub">—</div>
         </div>
-        <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button>
+        <button class="btn secondary sm" type="button" data-lang-toggle data-i18n="common.langToggle" data-i18n-aria="common.langToggleAria">EN</button>
+        <button class="icon-btn theme-toggle" type="button" data-theme-toggle data-i18n-aria="common.themeToggle" aria-label="التبديل بين الوضع الفاتح والداكن" aria-pressed="false"></button>
         <button class="icon-btn" id="refreshBtn" type="button"
+          data-i18n-title="driver.refreshTasks" data-i18n-aria="driver.refreshTasks"
           title="تحديث المهام" aria-label="تحديث المهام"></button>
         <button class="icon-btn" id="logoutBtn" type="button"
+          data-i18n-title="driver.logout" data-i18n-aria="driver.logout"
           title="تسجيل الخروج" aria-label="تسجيل الخروج"></button>
       </div>
       <div class="driver-summary">
@@ -75,27 +80,25 @@
       <div id="ordersList"></div>
       <div id="doneSection"></div>
 
-      <section class="card card-pad u17" aria-label="أجوري">
-        <h2 class="u41">أجوري</h2>
-        <div id="earningsBody"><p class="muted">جارٍ تحميل أجورك…</p></div>
+      <section class="card card-pad u17" data-i18n-aria="driver.earningsTitle" aria-label="أجوري">
+        <h2 class="u41" data-i18n="driver.earningsTitle">أجوري</h2>
+        <div id="earningsBody"><p class="muted" data-i18n="driver.earningsLoading">جارٍ تحميل أجورك…</p></div>
       </section>
 
-      <section class="card card-pad u17" aria-label="تسليمات النقد">
-        <h2 class="u41">تسليمات النقد للمتجر</h2>
-        <p class="muted u43">أقرّ بكل تسليم سجّله المتجر باسمك،
-        أو اعترض عليه مع ذكر السبب ليحلّه مديرك.</p>
-        <div id="handoversBody"><p class="muted">جارٍ تحميل تسليمات النقد…</p></div>
+      <section class="card card-pad u17" data-i18n-aria="driver.handoversTitle" aria-label="تسليمات النقد للمتجر">
+        <h2 class="u41" data-i18n="driver.handoversTitle">تسليمات النقد للمتجر</h2>
+        <p class="muted u43" data-i18n="driver.handoversIntro">أقرّ بكل تسليم سجّله المتجر باسمك، أو اعترض عليه مع ذكر السبب ليحلّه مديرك.</p>
+        <div id="handoversBody"><p class="muted" data-i18n="driver.handoversLoading">جارٍ تحميل تسليمات النقد…</p></div>
       </section>
 
       <section class="card card-pad u17">
         <div class="toggle-row u18">
           <div>
-            <div class="t-title">مشاركة موقعي مع المتجر</div>
-            <div class="t-sub">اختيارية. يرى مدير متجرك آخر موقع لك أثناء
-            الوردية فقط، ويمكنك إيقافها في أي وقت.</div>
+            <div class="t-title" data-i18n="driver.locationTitle">مشاركة موقعي مع المتجر</div>
+            <div class="t-sub" data-i18n="driver.locationSub">اختيارية. يرى مدير متجرك آخر موقع لك أثناء الوردية فقط، ويمكنك إيقافها في أي وقت.</div>
           </div>
           <span class="switch">
-            <input type="checkbox" id="sharingToggle" aria-label="مشاركة الموقع">
+            <input type="checkbox" id="sharingToggle" data-i18n-aria="driver.locationSharingAria" aria-label="مشاركة الموقع">
             <span class="track"></span>
           </span>
         </div>

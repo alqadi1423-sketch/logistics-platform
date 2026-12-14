@@ -3125,6 +3125,83 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/labels:
+    post:
+      tags: [orders]
+      summary: Batch order labels in one request (max 100, per-order failures reported)
+      responses:
+        "200": { description: "{labels, failures}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden }
+  /merchants/{merchantId}/customer-requests:
+    get:
+      tags: [orders]
+      summary: Customer self-service request queue (manager/staff)
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [pending, approved, rejected] }
+      responses:
+        "200": { description: "{customerRequests}" }
+        "403": { description: Forbidden }
+  /merchants/{merchantId}/orders/{orderId}/customer-requests/{requestId}/decide:
+    post:
+      tags: [orders]
+      summary: Manager approves/rejects a customer request (approval applies the effect)
+      responses:
+        "200": { description: "{order, request}" }
+        "400": { description: Validation error }
+        "404": { description: Not found }
+  /merchants/{merchantId}/orders/{orderId}/return-pickup:
+    post:
+      tags: [returns]
+      summary: Schedule a return pickup linked to a delivered order
+      responses:
+        "201": { description: "{return}" }
+        "400": { description: Validation error }
+  /merchants/{merchantId}/returns/{returnId}/assign-pickup:
+    post:
+      tags: [returns]
+      summary: Assign the pickup driver
+      responses:
+        "200": { description: "{return}" }
+        "400": { description: Validation error }
+  /merchants/{merchantId}/returns/{returnId}/collect-pickup:
+    post:
+      tags: [returns]
+      summary: Assigned driver collects the return goods
+      responses:
+        "200": { description: "{return}" }
+        "403": { description: Forbidden }
+  /merchants/{merchantId}/returns/{returnId}/cancel-pickup:
+    post:
+      tags: [returns]
+      summary: Cancel a return pickup before collection (reason required)
+      responses:
+        "200": { description: "{return}" }
+        "400": { description: Validation error }
+  /merchants/{merchantId}/returns/{returnId}/inspect:
+    post:
+      tags: [returns]
+      summary: Warehouse inspection outcome after receipt
+      responses:
+        "200": { description: "{return}" }
+        "400": { description: Validation error }
+  /track/{token}/requests:
+    parameters:
+      - name: token
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [orders]
+      summary: Customer self-service request via tracking token (pending merchant approval; rate-limited)
+      security: []
+      responses:
+        "201": { description: "{request, status}" }
+        "400": { description: Validation error }
+        "404": { description: Unknown token }
+        "429": { description: Rate limited }
 components:
   securitySchemes:
     bearerSession:
@@ -3295,7 +3372,18 @@ components:
             properties:
               description: { type: string }
               quantity: { type: integer, minimum: 1 }
+              unitAmountMinor: { type: [integer, "null"], minimum: 0, description: "Per-unit COD value; all lines priced or none; priced total must equal codAmountMinor" }
         weightGrams: { type: [integer, "null"], minimum: 0 }
+        parcel:
+          type: [object, "null"]
+          properties:
+            lengthCm: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+            widthCm: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+            heightCm: { type: [integer, "null"], minimum: 1, maximum: 1000 }
+            declaredValueMinor: { type: [integer, "null"], minimum: 0 }
+            fragile: { type: boolean }
+        addressNote: { type: [string, "null"] }
+        deliveryInstructions: { type: [string, "null"] }
         codAmountMinor: { type: integer, minimum: 0, description: "Cash to collect, minor units (halalas)" }
         zoneId: { type: [string, "null"] }
         branchId: { type: [string, "null"] }

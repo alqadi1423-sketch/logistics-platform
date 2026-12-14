@@ -45,8 +45,11 @@ test("dark mode: data-theme tokens, system preference, persistence", () => {
   // Toggle in merchant, driver and admin shells (and tracking).
   for (const name of HTML) {
     assert.match(pub(name), /data-theme-toggle/, `${name}: theme toggle`);
-    assert.match(pub(name), /aria-label="التبديل إلى الوضع الداكن"/,
-      `${name}: toggle aria-label`);
+    assert.match(
+      pub(name),
+      /aria-label="التبديل إلى الوضع الداكن"|data-i18n-aria="common\.themeToggle"/,
+      `${name}: toggle aria-label`,
+    );
     assert.match(pub(name), /aria-pressed=/, `${name}: toggle aria-pressed`);
   }
 });
@@ -55,7 +58,7 @@ test("accessibility: skip link, aria-live toasts, focus-visible, tabs", () => {
   for (const name of HTML) {
     const src = pub(name);
     assert.match(src, /class="skip-link" href="#/, `${name}: skip link`);
-    assert.match(src, /تخطَّ إلى المحتوى/, `${name}: skip link text`);
+    assert.match(src, /تخطَّ إلى المحتوى|data-i18n="common\.skipToContent"/, `${name}: skip link text`);
     assert.match(src, /id="toasts" aria-live="polite"/,
       `${name}: aria-live toast region`);
   }

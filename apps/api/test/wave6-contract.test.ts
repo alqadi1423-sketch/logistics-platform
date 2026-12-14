@@ -94,6 +94,7 @@ const STATIC_ALLOWLIST: readonly string[] = [
   "GET /app.js",
   "GET /driver.js",
   "GET /track.js",
+  "GET /i18n.js",
   "GET /admin.js",
   "GET /style.css",
   "HEAD /health",

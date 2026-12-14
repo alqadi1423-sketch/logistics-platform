@@ -340,3 +340,12 @@ const { order } = await client.postMerchantsByMerchantIdOrders({
   `authTokensByPurpose`، معزولة بمتجرها) وسجلات تسليم Webhook
   المنتهية بعد مدة الاحتفاظ (`webhookDeliveriesDeleted`)؛ الصفوف
   المعلقة لا تُحذف أبدًا.
+- **موجة 7**: ملصقات دفعة `POST /merchants/{id}/orders/labels`
+  (حتى 100، فشل لكل طلب)؛ طلب عميل ذاتي
+  `POST /track/{token}/requests` (معلق لاعتماد مدير، حد معدل)
+  وقائمة/حسم للمتجر؛ استلام مرتجع مجدول
+  `POST /merchants/{id}/orders/{orderId}/return-pickup` ثم
+  assign/collect/cancel/inspect على المرتجع؛ حقول طرد
+  `parcel` وبنود مسعّرة `unitAmountMinor` و`itemOutcomes`
+  للتسليم الجزئي وحد نقد مندوب `codCashLimitMinor` (معطل
+  افتراضيًا). التفاصيل في openapi.yaml (207 عملية).

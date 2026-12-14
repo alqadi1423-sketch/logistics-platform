@@ -48,6 +48,9 @@ test("quote: base fee only, no zone, no weight, below free threshold", () => {
       weightMinor: 0,
       freeApplied: false,
       zoneOverrideApplied: false,
+      billableWeightGrams: null,
+      volumetricWeightGrams: null,
+      volumetricApplied: false,
     },
   );
 });
@@ -76,6 +79,9 @@ test("quote: zone override replaces base, weight charge still added", () => {
       weightMinor: 600,
       freeApplied: false,
       zoneOverrideApplied: true,
+      billableWeightGrams: 1_500,
+      volumetricWeightGrams: null,
+      volumetricApplied: false,
     },
   );
   // Cheaper override zone: 1500 + 1 * 300 = 1800.
@@ -118,6 +124,9 @@ test("quote: free above COD threshold, boundary inclusive", () => {
     weightMinor: 600,
     freeApplied: false,
     zoneOverrideApplied: true,
+    billableWeightGrams: 1_500,
+    volumetricWeightGrams: null,
+    volumetricApplied: false,
   });
   // Exactly at the threshold: free, breakdown still shows components.
   assert.deepEqual(at(20_000), {
@@ -126,6 +135,9 @@ test("quote: free above COD threshold, boundary inclusive", () => {
     weightMinor: 600,
     freeApplied: true,
     zoneOverrideApplied: true,
+    billableWeightGrams: 1_500,
+    volumetricWeightGrams: null,
+    volumetricApplied: false,
   });
   assert.equal(at(20_001).amountMinor, 0);
   assert.equal(at(20_001).freeApplied, true);
@@ -151,6 +163,9 @@ test("quote: freeAboveCodMinor 0 makes every order free", () => {
     weightMinor: 300,
     freeApplied: true,
     zoneOverrideApplied: false,
+    billableWeightGrams: 500,
+    volumetricWeightGrams: null,
+    volumetricApplied: false,
   });
 });
 
@@ -304,6 +319,9 @@ test("default policies are disabled/zero", () => {
       weightMinor: 0,
       freeApplied: false,
       zoneOverrideApplied: false,
+      billableWeightGrams: 5_000,
+      volumetricWeightGrams: null,
+      volumetricApplied: false,
     },
   );
   assert.deepEqual(
@@ -338,7 +356,12 @@ test("validate: accepts boundary values and returns a copy", () => {
     freeAboveCodMinor: 100_000_000,
   };
   const validated = validateDeliveryFeePolicy(policy);
-  assert.deepEqual(validated, policy);
+  // Wave 7: validation normalizes volumetric defaults explicitly.
+  assert.deepEqual(validated, {
+    ...policy,
+    useVolumetricWeight: false,
+    volumetricDivisorCm3PerKg: null,
+  });
   assert.notEqual(validated, policy);
   assert.notEqual(validated.zoneFeeOverrides, policy.zoneFeeOverrides);
 

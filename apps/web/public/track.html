@@ -3,30 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>تتبع طلبك — منصة التوصيل</title>
+<title data-i18n="track.docTitle">تتبع طلبك — منصة التوصيل</title>
 <meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
 <!-- ui.js in head (no defer): applies stored/system theme before paint -->
 <script src="/ui.js"></script>
+<!-- i18n.js in head too: sets lang/dir before paint; track/driver only -->
+<script src="/i18n.js"></script>
 </head>
 <body>
-<a class="skip-link" href="#trackBody">تخطَّ إلى المحتوى</a>
+<a class="skip-link" href="#trackBody" data-i18n="common.skipToContent">تخطَّ إلى المحتوى</a>
 <main class="track-wrap" tabindex="-1">
   <div class="brand u20">
     <span class="mark" data-icon="truck"></span>
-    <span><span class="name">منصة التوصيل</span><br>
-    <span class="sub">تتبع الطلب</span></span>
+    <span><span class="name" data-i18n="common.brand">منصة التوصيل</span><br>
+    <span class="sub" data-i18n="track.brandSub">تتبع الطلب</span></span>
   </div>
-  <div class="theme-row u43"><button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button></div>
+  <div class="theme-row u43"><button class="btn secondary sm" type="button" data-lang-toggle data-i18n="common.langToggle" data-i18n-aria="common.langToggleAria">EN</button><button class="icon-btn theme-toggle" type="button" data-theme-toggle data-i18n-aria="common.themeToggle" aria-label="التبديل بين الوضع الفاتح والداكن" aria-pressed="false"></button></div>
   <div class="track-card" id="trackBody" tabindex="-1">
     <div class="skeleton u21"></div>
     <div class="skeleton u22"></div>
     <div class="skeleton u23"></div>
-    <p class="muted u24">جارٍ تحميل حالة طلبك…</p>
+    <p class="muted u24" data-i18n="track.loading">جارٍ تحميل حالة طلبك…</p>
   </div>
-  <p class="muted u25">
-    تحتاج مساعدة؟ تواصل مع المتجر مباشرة.
-    واذكر رمز تأكيد الاستلام للمندوب فقط عند استلام طلبك فعليًا.</p>
+  <p class="muted u25" data-i18n="track.help">تحتاج مساعدة؟ تواصل مع المتجر مباشرة. واذكر رمز تأكيد الاستلام للمندوب فقط عند استلام طلبك فعليًا.</p>
 </main>
 <script src="/track.js" defer></script>
 <div id="toasts" aria-live="polite" aria-atomic="false"></div>

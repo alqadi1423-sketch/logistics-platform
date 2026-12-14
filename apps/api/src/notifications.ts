@@ -71,8 +71,17 @@ export function renderNotification(
   const status = String(notification.payload.status ?? "");
   const statusAr = STATUS_AR[status] ?? status;
   const shortOrder = notification.orderId.slice(0, 8);
+  if (notification.templateKey === "customer_request") {
+    return `تنبيه متجر ${ctx.merchantName}: طلب عميل جديد (${String(notification.payload.requestType ?? "")}) على الطلب ${shortOrder} بانتظار قرارك.`;
+  }
   if (notification.recipientType === "merchant") {
     return `تنبيه متجر ${ctx.merchantName}: الطلب ${shortOrder} — ${statusAr}.`;
+  }
+  if (notification.templateKey === "customer_request_approved") {
+    return `مرحبًا، وافق ${ctx.merchantName} على طلبك (${String(notification.payload.requestType ?? "")}) للطلب ${shortOrder}.`;
+  }
+  if (notification.templateKey === "customer_request_rejected") {
+    return `مرحبًا، تعذّر على ${ctx.merchantName} قبول طلبك (${String(notification.payload.requestType ?? "")}) للطلب ${shortOrder}؛ تواصل مع المتجر مباشرة.`;
   }
   const lines = [
     `مرحبًا، طلبك من ${ctx.merchantName} (${shortOrder}): ${statusAr}.`,

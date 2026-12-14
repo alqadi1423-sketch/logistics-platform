@@ -8,7 +8,10 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
+
+const gzipAsync = promisify(gzip);
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -124,7 +127,7 @@ function applySecurityHeaders(req: any, res: any, trustProxy: boolean): void {
 
 /** Path safe for logs/errors: tracking tokens and query strings removed. */
 function redactedPath(path: string): string {
-  return path.replace(/^\/track\/[^/]+$/, "/track/[redacted]");
+  return path.replace(/^\/track\/[^/]+/, "/track/[redacted]");
 }
 
 function clientIp(req: any, trustProxy: boolean): string {
@@ -190,6 +193,10 @@ const ERROR_STATUS: Record<string, number> = {
   FINANCIAL_PERIOD_CLOSED: 409,
   INVOICE_PERIOD_OVERLAP: 409,
   INVOICE_OVERPAYMENT: 409,
+  // Wave 7 driver cash limit.
+  DRIVER_CASH_LIMIT: 409,
+  DRIVER_ZONE_MISMATCH: 409,
+  DRIVER_AT_CAPACITY: 409,
 };
 
 class HttpError extends Error {
@@ -210,7 +217,9 @@ class HttpError extends Error {
 }
 
 /**
- * Wave 6 response compression: gzip (node:zlib, no dependency) for
+ * Wave 6/7 response compression: async gzip (node:zlib, no
+ * dependency; Wave 7 moved off gzipSync so a large CSV/JSON body
+ * never blocks the event loop) for
  * compressible text bodies at/above GZIP_MIN_BYTES when the client
  * accepts it. Small bodies (most API replies, every secret-issuing
  * response) and binary bodies (proof photos image/*) are never
@@ -257,13 +266,13 @@ export function acceptsGzip(header: unknown): boolean {
   return (gzipQ ?? starQ ?? 0) > 0;
 }
 
-function sendBody(
+async function sendBody(
   res: any,
   status: number,
   contentType: string,
   body: string | Buffer,
   extraHeaders: Record<string, string> = {},
-): void {
+): Promise<void> {
   const raw = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
   const baseType = contentType.split(";")[0].trim().toLowerCase();
   const compressible = COMPRESSIBLE_TYPES.has(baseType);
@@ -279,7 +288,7 @@ function sendBody(
       acceptsGzip(res.__acceptEncoding) &&
       headers["content-encoding"] === undefined
     ) {
-      const gzipped = gzipSync(raw, { level: 6 });
+      const gzipped = await gzipAsync(raw, { level: 6 });
       if (gzipped.length < raw.length) {
         payload = gzipped;
         headers["content-encoding"] = "gzip";
@@ -909,6 +918,10 @@ export function createApp(options: AppOptions = {}): any {
     },
     "/driver.js": {
       asset: loadAsset("driver.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/i18n.js": {
+      asset: loadAsset("i18n.js"),
       contentType: "text/javascript; charset=utf-8",
     },
     "/track.js": {
@@ -1638,9 +1651,10 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
       apiKeyScope: "orders:write",
-      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor", "zoneId", "branchId", "customerAddressId", "deliveryWindowStart", "deliveryWindowEnd", "priority", "slaDueAt"],
+      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "parcel", "addressNote", "deliveryInstructions", "codAmountMinor", "zoneId", "branchId", "customerAddressId", "deliveryWindowStart", "deliveryWindowEnd", "priority", "slaDueAt"],
       handler: async ({ actorId, apiKey, params, body }) => {
-        rejectUnknownKeys(body.items, ["description", "quantity"], "items");
+        rejectUnknownKeys(body.items, ["description", "quantity", "unitAmountMinor"], "items");
+        rejectUnknownKeys(body.parcel, ["lengthCm", "widthCm", "heightCm", "declaredValueMinor", "fragile"], "parcel");
         rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
         rejectUnknownKeys(body.dropoffLocation, ["lat", "lng"], "dropoffLocation");
         const input = {
@@ -1653,7 +1667,12 @@ export function createApp(options: AppOptions = {}): any {
           dropoffLocation: body.dropoffLocation ?? null,
           items: body.items,
           weightGrams: body.weightGrams ?? null,
-          codAmountMinor: body.codAmountMinor ?? 0,
+          parcel: body.parcel ?? null,
+          addressNote: body.addressNote ?? null,
+          deliveryInstructions: body.deliveryInstructions ?? null,
+          // Undefined (not 0) when omitted so priced items can
+          // define the COD total in the domain (Wave 7).
+          codAmountMinor: body.codAmountMinor,
           zoneId: body.zoneId ?? null,
           branchId: body.branchId ?? null,
           deliveryWindowStart: body.deliveryWindowStart ?? null,
@@ -1896,8 +1915,13 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       rateLimit: "deliver",
       maxBodyBytes: MAX_DELIVER_BODY_BYTES,
-      bodyFields: ["proof", "collectedMinor", "allowPartial", "note"],
+      bodyFields: ["proof", "collectedMinor", "allowPartial", "note", "itemOutcomes"],
       handler: async ({ actorId, params, body }) => {
+        rejectUnknownKeys(
+          body.itemOutcomes,
+          ["itemId", "deliveredQuantity"],
+          "itemOutcomes",
+        );
         rejectUnknownKeys(
           body.proof,
           ["type", "code", "photoRef", "photoBase64", "photoContentType"],
@@ -1928,6 +1952,7 @@ export function createApp(options: AppOptions = {}): any {
             collectedMinor: body.collectedMinor,
             allowPartial: body.allowPartial,
             note: body.note ?? null,
+            itemOutcomes: body.itemOutcomes,
           },
         );
         return {
@@ -1979,10 +2004,12 @@ export function createApp(options: AppOptions = {}): any {
       bodyFields: [
         "customerName", "customerPhone", "pickupAddress",
         "dropoffAddress", "pickupLocation", "dropoffLocation",
-        "items", "codAmountMinor", "branchId", "note",
+        "items", "parcel", "addressNote", "deliveryInstructions",
+        "codAmountMinor", "branchId", "note",
       ],
       handler: async ({ actorId, params, body }) => {
-        rejectUnknownKeys(body.items, ["description", "quantity"], "items");
+        rejectUnknownKeys(body.items, ["description", "quantity", "unitAmountMinor"], "items");
+        rejectUnknownKeys(body.parcel, ["lengthCm", "widthCm", "heightCm", "declaredValueMinor", "fragile"], "parcel");
         rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
         rejectUnknownKeys(body.dropoffLocation, ["lat", "lng"], "dropoffLocation");
         const order = await service.editOrder(
@@ -2359,13 +2386,17 @@ export function createApp(options: AppOptions = {}): any {
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/confirm$/,
       auth: true,
-      bodyFields: ["conditionNote"],
+      bodyFields: ["conditionNote", "disposition", "dispositionNote"],
       handler: async ({ actorId, params, body }) => {
         const orderReturn = await service.confirmReturnReceipt(
           actorId,
           params.merchantId,
           params.returnId,
-          { conditionNote: body.conditionNote ?? null },
+          {
+            conditionNote: body.conditionNote ?? null,
+            disposition: body.disposition,
+            dispositionNote: body.dispositionNote ?? null,
+          },
         );
         return { body: { return: orderReturn } };
       },
@@ -2556,7 +2587,8 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/driver\/today$/,
       auth: true,
       handler: async ({ actorId }) => {
-        const { driver, orders } = await service.listDriverToday(actorId);
+        const { driver, orders, returnPickups } =
+          await service.listDriverToday(actorId);
         const location =
           driver.locationSharing === true
             ? await repo.getDriverLocation(driver.id)
@@ -2576,6 +2608,7 @@ export function createApp(options: AppOptions = {}): any {
             },
             location,
             cod,
+            returnPickups,
             orders: orders.map((order) => ({
               // Driver never needs the customer's tracking token.
               ...publicOrder(order, false),
@@ -3306,7 +3339,7 @@ export function createApp(options: AppOptions = {}): any {
     { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones$/, auth: true, handler: async ({actorId,params,query}) => query.has("limit")||query.has("cursor") ? { body: await service.listZonesPage(actorId, params.merchantId, { limit: query.has("limit")?Number(query.get("limit")):undefined, cursor: query.get("cursor") ?? undefined }) } : { body: { zones: await service.listZones(actorId, params.merchantId) } } },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones\/(?<zoneId>[^/]+)$/, auth: true, bodyFields: ["name","description","active"], handler: async ({actorId,params,body}) => ({ body: { zone: await service.updateZone(actorId, params.merchantId, params.zoneId, body) } }) },
     { method: "DELETE", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones\/(?<zoneId>[^/]+)$/, auth: true, handler: async ({actorId,params}) => { await service.deleteZone(actorId, params.merchantId, params.zoneId); return { body: { ok: true } }; } },
-    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/capacity$/, auth: true, bodyFields: ["maxActiveOrders","zoneIds"], handler: async ({actorId,params,body}) => ({ body: { driver: await service.updateDriverCapacity(actorId, params.merchantId, params.driverId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/capacity$/, auth: true, bodyFields: ["maxActiveOrders","zoneIds","codCashLimitMinor"], handler: async ({actorId,params,body}) => ({ body: { driver: await service.updateDriverCapacity(actorId, params.merchantId, params.driverId, body) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/bulk-assign$/, auth: true, bodyFields: ["assignments","reassign"], handler: async ({actorId,params,body}) => ({ body: { results: await service.bulkAssignOrders(actorId, params.merchantId, body.assignments, { reassign: body.reassign === true }) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/reassign$/, auth: true, bodyFields: ["driverId"], handler: async ({actorId,params,body}) => ({ body: { order: publicOrder(await service.reassignOrder(actorId, params.merchantId, params.orderId, body.driverId), true) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys\/(?<keyId>[^/]+)\/rotate$/, auth: true, secretIssuing: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: await service.rotateApiKey(actorId, params.merchantId, params.keyId) }) },
@@ -3606,6 +3639,26 @@ export function createApp(options: AppOptions = {}): any {
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/change-plan$/, auth: true, bodyFields: ["planId"], handler: async ({actorId,params,body}) => ({ body: { subscription: await service.merchantChangePlan(actorId, params.merchantId, body) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/cancel$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { subscription: await service.merchantCancelSubscription(actorId, params.merchantId) } }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/reactivate$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { subscription: await service.merchantReactivateSubscription(actorId, params.merchantId) } }) },
+    // ---- Wave 7: batch labels, customer requests, return pickups --
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/labels$/, auth: true, bodyFields: ["orderIds"], handler: async ({actorId,params,body}) => ({ body: await service.getOrderLabels(actorId, params.merchantId, body.orderIds) }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/customer-requests$/, auth: true, handler: async ({actorId,params,query}) => ({ body: { customerRequests: await service.listCustomerRequests(actorId, params.merchantId, { status: query.get("status") ?? undefined }) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/customer-requests\/(?<requestId>[^/]+)\/decide$/, auth: true, bodyFields: ["decision","note"], handler: async ({actorId,params,body}) => { const result = await service.decideCustomerRequest(actorId, params.merchantId, params.orderId, params.requestId, body); return { body: { order: publicOrder(result.order, true), request: result.request } }; } },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/return-pickup$/, auth: true, bodyFields: ["reasonCode","note","pickupWindowStart","pickupWindowEnd","driverId"], handler: async ({actorId,params,body}) => ({ status: 201, body: { return: await service.createReturnPickup(actorId, params.merchantId, params.orderId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/assign-pickup$/, auth: true, bodyFields: ["driverId"], handler: async ({actorId,params,body}) => ({ body: { return: await service.assignReturnPickup(actorId, params.merchantId, params.returnId, body.driverId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/collect-pickup$/, auth: true, bodyFields: ["conditionNote"], handler: async ({actorId,params,body}) => ({ body: { return: await service.collectReturnPickup(actorId, params.merchantId, params.returnId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/cancel-pickup$/, auth: true, bodyFields: ["reason"], handler: async ({actorId,params,body}) => ({ body: { return: await service.cancelReturnPickup(actorId, params.merchantId, params.returnId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/returns\/(?<returnId>[^/]+)\/inspect$/, auth: true, bodyFields: ["outcome","note","itemsReceived"], handler: async ({actorId,params,body}) => { rejectUnknownKeys(body.itemsReceived, ["itemId","quantity"], "itemsReceived"); return { body: { return: await service.inspectReturn(actorId, params.merchantId, params.returnId, body) } }; } },
+    {
+      method: "POST",
+      pattern: /^\/track\/(?<token>[^/]+)\/requests$/,
+      rateLimit: "trackRequests",
+      auth: false,
+      bodyFields: ["type", "requestedWindowStart", "requestedWindowEnd", "note"],
+      handler: async ({ params, body }) => ({
+        status: 201,
+        body: await service.createCustomerRequest(params.token, body),
+      }),
+    },
     {
       method: "GET",
       pattern: /^\/track\/(?<token>[^/]+)$/,

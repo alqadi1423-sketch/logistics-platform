@@ -327,6 +327,299 @@ export interface Repository {
   deleteSavedFilter(id: string): Promise<void>;
   getSavedFilter(id: string): Promise<SavedFilter | null>;
   listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]>;
+
+  /**
+   * Wave 7 report window (closes the Wave 6 documented limit):
+   * everything daily/weekly reports need for [startIso, endIso)
+   * WITHOUT loading the merchant's whole history. SQLite serves
+   * it from the Wave 6 generated-column indexes (range scans +
+   * SQL SUM aggregates); the in-memory repository computes the
+   * identical shape by filtering. Equivalence is tested.
+   * Branch scope: order-linked records attribute through the
+   * order; driver-level handovers/adjustments are excluded
+   * (zero) for a branch report, never allocated by guesswork.
+   */
+  getReportWindowData(
+    merchantId: string,
+    startIso: string,
+    endIso: string,
+    branchId?: string,
+  ): Promise<ReportWindowData>;
+}
+
+/** Aggregated money for one report window; see getReportWindowData. */
+export interface ReportWindowData {
+  /** Orders created in window OR with an outcome event in window. */
+  orders: Order[];
+  /** Outcome events in window + assigned events (before window
+   *  end) for orders delivered in window (duration legs). */
+  events: OrderStatusEvent[];
+  collectionsInMinor: number;
+  collectionsThroughMinor: number;
+  collectionsOutstandingThroughMinor: number;
+  debtByDriverInMinor: number;
+  debtByDriverThroughMinor: number;
+  debtInMinor: number;
+  debtThroughMinor: number;
+  debtDirectInMinor: number;
+  writeOffInMinor: number;
+  writeOffThroughMinor: number;
+  handoversInMinor: number;
+  handoversThroughMinor: number;
+  adjustmentsInMinor: number;
+  adjustmentsThroughMinor: number;
+  disputedCount: number;
+  disputedMinor: number;
+  pendingReturns: number;
+  perDriver: {
+    driverId: string;
+    collectedInMinor: number;
+    handedOverInMinor: number;
+    adjustmentsInMinor: number;
+    disputedCount: number;
+    outstandingThroughMinor: number;
+  }[];
+}
+
+const REPORT_OUTCOME_STATUSES = [
+  "delivered",
+  "failed",
+  "returned",
+  "cancelled",
+] as const;
+
+/**
+ * Reference computation of ReportWindowData from full row sets.
+ * The in-memory repository uses it directly; tests use it as the
+ * old-logic oracle against the SQLite indexed implementation.
+ */
+export function buildReportWindowData(
+  rows: {
+    orders: Order[];
+    events: OrderStatusEvent[];
+    collections: CodCollection[];
+    handovers: CodHandover[];
+    adjustments: CashAdjustment[];
+    debtCollections: DebtCollection[];
+    writeOffs: DebtWriteOff[];
+    returns: OrderReturn[];
+  },
+  merchantId: string,
+  startIso: string,
+  endIso: string,
+  branchId?: string,
+): ReportWindowData {
+  const startMs = Date.parse(startIso);
+  const endMs = Date.parse(endIso);
+  const inWindow = (iso: string) => {
+    const ms = Date.parse(iso);
+    return ms >= startMs && ms < endMs;
+  };
+  const through = (iso: string) => Date.parse(iso) < endMs;
+  const sum = <T,>(list: T[], pick: (row: T) => number) =>
+    list.reduce((total, row) => total + pick(row), 0);
+
+  const merchantOrders = rows.orders.filter(
+    (order) => order.merchantId === merchantId,
+  );
+  const branchOrderIds =
+    branchId === undefined
+      ? null
+      : new Set(
+          merchantOrders
+            .filter((order) => (order.branchId ?? null) === branchId)
+            .map((order) => order.id),
+        );
+  const inScope = (orderId: string) =>
+    branchOrderIds === null || branchOrderIds.has(orderId);
+
+  const merchantEvents = rows.events.filter(
+    (event) => event.merchantId === merchantId && inScope(event.orderId),
+  );
+  const outcomeEvents = merchantEvents.filter(
+    (event) =>
+      (REPORT_OUTCOME_STATUSES as readonly string[]).includes(
+        event.toStatus,
+      ) && inWindow(event.at),
+  );
+  const deliveredIds = new Set(
+    outcomeEvents
+      .filter((event) => event.toStatus === "delivered")
+      .map((event) => event.orderId),
+  );
+  const events = merchantEvents.filter(
+    (event) =>
+      outcomeEvents.includes(event) ||
+      (event.toStatus === "assigned" &&
+        deliveredIds.has(event.orderId) &&
+        through(event.at)),
+  );
+  const outcomeOrderIds = new Set(outcomeEvents.map((e) => e.orderId));
+  const orders = merchantOrders.filter(
+    (order) =>
+      inScope(order.id) &&
+      (inWindow(order.createdAt) || outcomeOrderIds.has(order.id)),
+  );
+
+  const collections = rows.collections.filter(
+    (c) => c.merchantId === merchantId && inScope(c.orderId),
+  );
+  const handovers =
+    branchId === undefined
+      ? rows.handovers.filter((h) => h.merchantId === merchantId)
+      : [];
+  const adjustments =
+    branchId === undefined
+      ? rows.adjustments.filter((a) => a.merchantId === merchantId)
+      : [];
+  const debtCollections = rows.debtCollections.filter(
+    (c) => c.merchantId === merchantId && inScope(c.orderId),
+  );
+  const writeOffs = rows.writeOffs.filter(
+    (w) => w.merchantId === merchantId && inScope(w.orderId),
+  );
+  const returns = rows.returns.filter(
+    (r) => r.merchantId === merchantId && inScope(r.orderId),
+  );
+  const debtByDriver = debtCollections.filter(
+    (c) => c.collectedBy === "driver",
+  );
+  const disputed = handovers.filter(
+    (h) =>
+      through(h.at) &&
+      (h.ackStatus === "disputed"),
+  );
+  const driverIds = new Set<string>([
+    ...collections.filter((c) => through(c.at)).map((c) => c.driverId),
+    ...handovers.filter((h) => through(h.at)).map((h) => h.driverId),
+    ...adjustments.filter((a) => through(a.at)).map((a) => a.driverId),
+    ...debtByDriver
+      .filter((c) => through(c.at))
+      .map((c) => c.driverId)
+      .filter((id): id is string => id !== null),
+  ]);
+  return {
+    orders,
+    events,
+    collectionsInMinor: sum(
+      collections.filter((c) => inWindow(c.at)),
+      (c) => c.collectedMinor,
+    ),
+    collectionsThroughMinor: sum(
+      collections.filter((c) => through(c.at)),
+      (c) => c.collectedMinor,
+    ),
+    collectionsOutstandingThroughMinor: sum(
+      collections.filter((c) => through(c.at)),
+      (c) => c.outstandingMinor,
+    ),
+    debtByDriverInMinor: sum(
+      debtByDriver.filter((c) => inWindow(c.at)),
+      (c) => c.amountMinor,
+    ),
+    debtByDriverThroughMinor: sum(
+      debtByDriver.filter((c) => through(c.at)),
+      (c) => c.amountMinor,
+    ),
+    debtInMinor: sum(
+      debtCollections.filter((c) => inWindow(c.at)),
+      (c) => c.amountMinor,
+    ),
+    debtThroughMinor: sum(
+      debtCollections.filter((c) => through(c.at)),
+      (c) => c.amountMinor,
+    ),
+    debtDirectInMinor: sum(
+      debtCollections.filter(
+        (c) => c.collectedBy === "manager" && inWindow(c.at),
+      ),
+      (c) => c.amountMinor,
+    ),
+    writeOffInMinor: sum(
+      writeOffs.filter((w) => inWindow(w.at)),
+      (w) => w.amountMinor,
+    ),
+    writeOffThroughMinor: sum(
+      writeOffs.filter((w) => through(w.at)),
+      (w) => w.amountMinor,
+    ),
+    handoversInMinor: sum(
+      handovers.filter((h) => inWindow(h.at)),
+      (h) => h.amountMinor,
+    ),
+    handoversThroughMinor: sum(
+      handovers.filter((h) => through(h.at)),
+      (h) => h.amountMinor,
+    ),
+    adjustmentsInMinor: sum(
+      adjustments.filter((a) => inWindow(a.at)),
+      (a) => a.amountMinor,
+    ),
+    adjustmentsThroughMinor: sum(
+      adjustments.filter((a) => through(a.at)),
+      (a) => a.amountMinor,
+    ),
+    disputedCount: disputed.length,
+    disputedMinor: sum(disputed, (h) => h.amountMinor),
+    pendingReturns: returns.filter((r) => {
+      if (!through(r.createdAt)) return false;
+      if (r.receivedBackAt) return Date.parse(r.receivedBackAt) >= endMs;
+      return r.status === "pending";
+    }).length,
+    perDriver: [...driverIds].sort().map((driverId) => ({
+      driverId,
+      collectedInMinor:
+        sum(
+          collections.filter(
+            (c) => c.driverId === driverId && inWindow(c.at),
+          ),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter(
+            (c) => c.driverId === driverId && inWindow(c.at),
+          ),
+          (c) => c.amountMinor,
+        ),
+      handedOverInMinor: sum(
+        handovers.filter((h) => h.driverId === driverId && inWindow(h.at)),
+        (h) => h.amountMinor,
+      ),
+      adjustmentsInMinor: sum(
+        adjustments.filter(
+          (a) => a.driverId === driverId && inWindow(a.at),
+        ),
+        (a) => a.amountMinor,
+      ),
+      disputedCount: disputed.filter((h) => h.driverId === driverId)
+        .length,
+      outstandingThroughMinor:
+        sum(
+          collections.filter(
+            (c) => c.driverId === driverId && through(c.at),
+          ),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter(
+            (c) => c.driverId === driverId && through(c.at),
+          ),
+          (c) => c.amountMinor,
+        ) -
+        sum(
+          handovers.filter(
+            (h) => h.driverId === driverId && through(h.at),
+          ),
+          (h) => h.amountMinor,
+        ) +
+        sum(
+          adjustments.filter(
+            (a) => a.driverId === driverId && through(a.at),
+          ),
+          (a) => a.amountMinor,
+        ),
+    })),
+  };
 }
 
 function clone<T>(value: T): T {
@@ -1310,5 +1603,30 @@ export class InMemoryRepository implements Repository {
   async getSavedFilter(id: string): Promise<SavedFilter | null> { const v = this.savedFilters.get(id); return v ? clone(v) : null; }
   async listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]> {
     return [...this.savedFilters.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async getReportWindowData(
+    merchantId: string,
+    startIso: string,
+    endIso: string,
+    branchId?: string,
+  ): Promise<ReportWindowData> {
+    return clone(
+      buildReportWindowData(
+        {
+          orders: [...this.orders.values()],
+          events: this.orderEvents,
+          collections: this.codCollections,
+          handovers: this.codHandovers,
+          adjustments: this.cashAdjustments,
+          debtCollections: this.debtCollections,
+          writeOffs: this.debtWriteOffs,
+          returns: [...this.orderReturns.values()],
+        },
+        merchantId,
+        startIso,
+        endIso,
+        branchId,
+      ),
+    );
   }
 }

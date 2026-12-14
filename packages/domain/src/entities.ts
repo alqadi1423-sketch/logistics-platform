@@ -379,6 +379,14 @@ export interface Driver {
    */
   maxActiveOrders?: number | null;
   /**
+   * Wave 7: cap on cash-in-hand (outstanding COD) in minor units.
+   * Null/absent = no cap (proposal default OFF, owner decision:
+   * whether a cap exists and its value). When set, assignment and
+   * delivery collection that would push outstanding over the cap
+   * are refused; handovers/adjustments bring it back under.
+   */
+  codCashLimitMinor?: number | null;
+  /**
    * Zones this driver serves. Empty/absent = serves every zone;
    * non-empty restricts assignment of zoned orders to listed zones.
    */
@@ -406,9 +414,75 @@ export const ORDER_PRIORITIES: readonly OrderPriority[] = [
 ];
 export type AssignmentResponse = "pending" | "accepted" | "rejected";
 
+export type OrderItemStatus =
+  | "pending"
+  | "delivered"
+  | "partially_delivered"
+  | "returned"
+  | "rejected";
+
+/**
+ * One order line (Wave 7 parcel depth). `unitAmountMinor` is the
+ * per-unit COD value: either every line is priced (and the priced
+ * total must equal the order COD, or defines it when COD is
+ * omitted) or no line is (legacy unpriced orders). Priced lines are
+ * what make partial item delivery exact: expected COD adjusts to
+ * the delivered lines only. `id` is assigned at creation
+ * ("item-1", ...); legacy lines without one are addressed by the
+ * same positional id. Status/deliveredQuantity are set by a
+ * (partial) delivery; absent = pending, nothing delivered.
+ */
 export interface OrderItem {
   description: string;
   quantity: number;
+  id?: string;
+  unitAmountMinor?: number | null;
+  status?: OrderItemStatus;
+  deliveredQuantity?: number;
+}
+
+/** Parcel measurements (Wave 7). All optional; null = unknown. */
+export interface ParcelDetails {
+  lengthCm: number | null;
+  widthCm: number | null;
+  heightCm: number | null;
+  /** Declared goods value, minor units (insurance/liability prep). */
+  declaredValueMinor: number | null;
+  fragile: boolean;
+  /**
+   * Volumetric weight in grams computed at creation from dimensions
+   * with the pricing policy divisor when enabled, else the
+   * proposal-default divisor 5000 cm3/kg for display only; null
+   * when dimensions are incomplete. Fee use is policy-gated.
+   */
+  volumetricWeightGrams: number | null;
+}
+
+export type CustomerRequestType =
+  | "reschedule"
+  | "address_note"
+  | "delivery_instructions";
+export type CustomerRequestStatus = "pending" | "approved" | "rejected";
+
+/**
+ * Customer self-service request made through the tracking token
+ * (Wave 7). The token is the credential; a request changes
+ * NOTHING until a merchant manager approves it. Approval applies
+ * exactly one effect: reschedule sets the delivery window,
+ * address_note sets Order.addressNote, delivery_instructions sets
+ * Order.deliveryInstructions — each change-logged and audited.
+ */
+export interface CustomerRequest {
+  id: string;
+  type: CustomerRequestType;
+  status: CustomerRequestStatus;
+  requestedWindowStart: string | null;
+  requestedWindowEnd: string | null;
+  note: string | null;
+  createdAt: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
 }
 
 /**
@@ -496,6 +570,14 @@ export interface Order {
   pickupLocation?: GeoPoint | null;
   dropoffLocation?: GeoPoint | null;
   items: OrderItem[];
+  /** Wave 7 parcel measurements; null/absent = not recorded. */
+  parcel?: ParcelDetails | null;
+  /** Approved customer address note (Wave 7); null = none. */
+  addressNote?: string | null;
+  /** Approved customer delivery instructions (Wave 7). */
+  deliveryInstructions?: string | null;
+  /** Customer self-service requests via tracking token (Wave 7). */
+  customerRequests?: CustomerRequest[];
   /**
    * Merchant's own reference from their store system (integrations).
    * Optional; unique per merchant when present, so a store can look
@@ -658,11 +740,20 @@ export interface CodCollection {
   merchantId: string;
   orderId: string;
   driverId: string;
+  /** COD expected for what was actually delivered (Wave 7: after
+   *  partial-item adjustment; equals the order COD otherwise). */
   expectedMinor: number;
   collectedMinor: number;
   outstandingMinor: number;
   partial: boolean;
   at: string;
+  /** Wave 7 partial item delivery: original order COD before the
+   *  item adjustment; absent/null on full deliveries. */
+  originalExpectedMinor?: number | null;
+  /** originalExpectedMinor - expectedMinor (undelivered lines). */
+  itemAdjustmentMinor?: number;
+  /** Per-line delivered quantities actually handed over. */
+  deliveredItems?: { itemId: string; deliveredQuantity: number }[];
 }
 
 export type NotificationRecipient = "customer" | "merchant";
@@ -830,6 +921,29 @@ export interface DebtWriteOff {
 }
 
 export type ReturnStatus = "pending" | "confirmed";
+/** Wave 7: a return reported at delivery vs a scheduled pickup of
+ *  goods from the customer after a completed delivery. */
+export type ReturnKind = "delivery_return" | "pickup_return";
+export type ReturnPickupStatus =
+  | "scheduled"
+  | "assigned"
+  | "picked_up"
+  | "received"
+  | "inspected"
+  | "cancelled";
+export type ReturnInspectionOutcome =
+  | "restock"
+  | "damaged"
+  | "dispose"
+  | "missing_items"
+  | "wrong_item";
+export const RETURN_INSPECTION_OUTCOMES: readonly ReturnInspectionOutcome[] = [
+  "restock",
+  "damaged",
+  "dispose",
+  "missing_items",
+  "wrong_item",
+];
 /** What the merchant did with returned goods (Wave 2). */
 export type ReturnDisposition = "restock" | "damaged" | "dispose";
 export const RETURN_DISPOSITIONS: readonly ReturnDisposition[] = [
@@ -867,6 +981,25 @@ export interface OrderReturn {
   createdAt: string;
   receivedBackAt: string | null;
   confirmedBy: string | null;
+  /** Wave 7 pickup-return workflow; absent = delivery_return. */
+  kind?: ReturnKind;
+  pickupStatus?: ReturnPickupStatus | null;
+  pickupWindowStart?: string | null;
+  pickupWindowEnd?: string | null;
+  /** Driver assigned to collect the goods (pickup returns). */
+  pickupDriverId?: string | null;
+  pickedUpAt?: string | null;
+  pickupNote?: string | null;
+  cancelledAt?: string | null;
+  cancelReason?: string | null;
+  /** Warehouse inspection after receipt (Wave 7). */
+  inspection?: {
+    outcome: ReturnInspectionOutcome;
+    note: string | null;
+    itemsReceived: { itemId: string; quantity: number }[];
+    inspectedBy: string;
+    at: string;
+  } | null;
 }
 
 export type AuditAction =
@@ -960,7 +1093,16 @@ export type AuditAction =
   | "inbox_alert_acknowledged"
   | "inbox_alert_snoozed"
   | "inbox_alert_resolved"
-  | "config_imported";
+  | "config_imported"
+  // Wave 7: customer self-service + return pickups.
+  | "customer_request_created"
+  | "customer_request_approved"
+  | "customer_request_rejected"
+  | "return_pickup_created"
+  | "return_pickup_assigned"
+  | "return_pickup_collected"
+  | "return_pickup_cancelled"
+  | "return_inspected";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -1314,6 +1456,11 @@ export interface DeliveryFeeSnapshot {
   weightMinor: number;
   freeApplied: boolean;
   zoneOverrideApplied: boolean;
+  /** Wave 7: billable weight actually charged (max of actual and
+   *  volumetric when the policy enables it); absent on old quotes. */
+  billableWeightGrams?: number | null;
+  volumetricWeightGrams?: number | null;
+  volumetricApplied?: boolean;
   currency: string;
   policyVersion: number;
   quotedAt: string;

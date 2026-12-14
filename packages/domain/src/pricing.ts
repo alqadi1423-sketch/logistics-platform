@@ -33,6 +33,57 @@ export interface DeliveryFeePolicy {
    * `null` disables the free-delivery rule.
    */
   freeAboveCodMinor: number | null;
+  /**
+   * Wave 7 volumetric weight (proposal, default OFF): when true,
+   * the weight charge uses max(actual, volumetric) where
+   * volumetric grams = ceil(L*W*H cm3 * 1000 / divisor).
+   * Absent on pre-Wave-7 policies = false.
+   */
+  useVolumetricWeight?: boolean;
+  /** cm3 per kg divisor; absent/null = proposal default 5000. */
+  volumetricDivisorCm3PerKg?: number | null;
+}
+
+/** Proposal-default volumetric divisor (cm3/kg); owner decision. */
+export const DEFAULT_VOLUMETRIC_DIVISOR_CM3_PER_KG = 5000;
+
+/**
+ * Volumetric weight in grams from dimensions in cm, exact integer
+ * math: ceil(L*W*H*1000 / divisor). Dimensions are whole cm
+ * (validated by callers). Null when any dimension is missing.
+ */
+export function volumetricWeightGrams(
+  dimensions: {
+    lengthCm: number | null;
+    widthCm: number | null;
+    heightCm: number | null;
+  } | null | undefined,
+  divisorCm3PerKg: number = DEFAULT_VOLUMETRIC_DIVISOR_CM3_PER_KG,
+): number | null {
+  if (!dimensions) return null;
+  const { lengthCm, widthCm, heightCm } = dimensions;
+  if (lengthCm === null || widthCm === null || heightCm === null) {
+    return null;
+  }
+  if (
+    ![lengthCm, widthCm, heightCm].every(
+      (v) => Number.isSafeInteger(v) && v > 0,
+    ) ||
+    !Number.isSafeInteger(divisorCm3PerKg) ||
+    divisorCm3PerKg <= 0
+  ) {
+    throw new ValidationError(
+      "dimensions and volumetric divisor must be positive integers",
+    );
+  }
+  const numerator =
+    BigInt(lengthCm) * BigInt(widthCm) * BigInt(heightCm) * 1000n;
+  const divisor = BigInt(divisorCm3PerKg);
+  const grams = (numerator + divisor - 1n) / divisor;
+  if (grams > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new ValidationError("volumetric weight exceeds the maximum exact amount");
+  }
+  return Number(grams);
 }
 
 export interface DriverPayPolicy {
@@ -55,6 +106,12 @@ export interface DeliveryFeeQuoteInput {
   weightGrams: number | null;
   /** Order COD amount, minor units; compared against the free threshold. */
   codAmountMinor: number;
+  /** Parcel dimensions in whole cm (Wave 7); null = unknown. */
+  dimensions?: {
+    lengthCm: number | null;
+    widthCm: number | null;
+    heightCm: number | null;
+  } | null;
 }
 
 export interface DeliveryFeeQuote {
@@ -68,6 +125,12 @@ export interface DeliveryFeeQuote {
   freeApplied: boolean;
   /** True when a zone override replaced the base fee. */
   zoneOverrideApplied: boolean;
+  /** Weight the charge was computed on (Wave 7); null = unknown. */
+  billableWeightGrams: number | null;
+  /** Volumetric weight from dimensions; null = no dimensions. */
+  volumetricWeightGrams: number | null;
+  /** True when volumetric exceeded actual and policy enabled it. */
+  volumetricApplied: boolean;
 }
 
 export interface DriverDeliveryPayInput {
@@ -96,6 +159,8 @@ export const DEFAULT_DELIVERY_FEE_POLICY: DeliveryFeePolicy = Object.freeze({
   zoneFeeOverrides: Object.freeze({}),
   perStartedKgMinor: 0,
   freeAboveCodMinor: null,
+  useVolumetricWeight: false,
+  volumetricDivisorCm3PerKg: null,
 });
 
 /** Disabled/zero driver-pay policy: every payout is 0. */
@@ -197,6 +262,24 @@ export function validateDeliveryFeePolicy(policy: unknown): DeliveryFeePolicy {
     policy.freeAboveCodMinor === null
       ? null
       : requireMinor("freeAboveCodMinor", policy.freeAboveCodMinor);
+  const useVolumetricWeight = policy.useVolumetricWeight ?? false;
+  if (typeof useVolumetricWeight !== "boolean") {
+    throw new ValidationError("useVolumetricWeight must be a boolean");
+  }
+  const volumetricDivisorCm3PerKg =
+    policy.volumetricDivisorCm3PerKg === null ||
+    policy.volumetricDivisorCm3PerKg === undefined
+      ? null
+      : requireMinor(
+          "volumetricDivisorCm3PerKg",
+          policy.volumetricDivisorCm3PerKg,
+          1_000_000,
+        );
+  if (volumetricDivisorCm3PerKg === 0) {
+    throw new ValidationError(
+      "volumetricDivisorCm3PerKg must be a positive integer or null",
+    );
+  }
   return {
     baseFeeMinor: requireMinor("baseFeeMinor", policy.baseFeeMinor),
     zoneFeeOverrides: validateOverrides(
@@ -208,6 +291,8 @@ export function validateDeliveryFeePolicy(policy: unknown): DeliveryFeePolicy {
       policy.perStartedKgMinor,
     ),
     freeAboveCodMinor,
+    useVolumetricWeight,
+    volumetricDivisorCm3PerKg,
   };
 }
 
@@ -276,9 +361,21 @@ export function quoteDeliveryFee(
     ? valid.zoneFeeOverrides[zoneId as string]
     : valid.baseFeeMinor;
 
+  const volumetricGrams = volumetricWeightGrams(
+    input.dimensions ?? null,
+    valid.volumetricDivisorCm3PerKg ??
+      DEFAULT_VOLUMETRIC_DIVISOR_CM3_PER_KG,
+  );
+  const volumetricApplied =
+    valid.useVolumetricWeight === true &&
+    volumetricGrams !== null &&
+    (weightGrams === null || volumetricGrams > weightGrams);
+  const billableWeightGrams = volumetricApplied
+    ? volumetricGrams
+    : weightGrams;
   let weightMinor = 0;
-  if (weightGrams !== null && weightGrams > 0) {
-    const startedKg = (BigInt(weightGrams) + 999n) / 1000n;
+  if (billableWeightGrams !== null && billableWeightGrams > 0) {
+    const startedKg = (BigInt(billableWeightGrams) + 999n) / 1000n;
     weightMinor = toSafeMinor(
       "weightMinor",
       startedKg * BigInt(valid.perStartedKgMinor),
@@ -292,7 +389,16 @@ export function quoteDeliveryFee(
     ? 0
     : toSafeMinor("amountMinor", BigInt(baseMinor) + BigInt(weightMinor));
 
-  return { amountMinor, baseMinor, weightMinor, freeApplied, zoneOverrideApplied };
+  return {
+    amountMinor,
+    baseMinor,
+    weightMinor,
+    freeApplied,
+    zoneOverrideApplied,
+    billableWeightGrams,
+    volumetricWeightGrams: volumetricGrams,
+    volumetricApplied,
+  };
 }
 
 /**

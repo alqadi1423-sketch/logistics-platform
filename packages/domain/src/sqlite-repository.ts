@@ -44,6 +44,7 @@ import type {
 } from "./entities.ts";
 import {
   RepositoryTransactionRunner,
+  type ReportWindowData,
   type Repository,
 } from "./repository.ts";
 
@@ -468,6 +469,13 @@ const GENERATED_COLUMNS: Array<[string, string, string]> = [
   ["checkout_sessions", "expires_at", "json_extract(payload, '$.expiresAt')"],
   ["payment_events", "merchant_id", "json_extract(payload, '$.merchantId')"],
   ["payment_events", "received_at", "json_extract(payload, '$.receivedAt')"],
+  // Wave 7 report window: money timestamps + debt attribution.
+  ["cash_adjustments", "adjustment_at", "json_extract(payload, '$.at')"],
+  ["debt_collections", "debt_at", "json_extract(payload, '$.at')"],
+  ["debt_collections", "collected_by", "json_extract(payload, '$.collectedBy')"],
+  ["debt_collections", "driver_id", "json_extract(payload, '$.driverId')"],
+  ["debt_write_offs", "writeoff_at", "json_extract(payload, '$.at')"],
+  ["order_returns", "received_back_at", "json_extract(payload, '$.receivedBackAt')"],
 ];
 
 const WAVE6_INDEXES = `
@@ -510,6 +518,12 @@ CREATE INDEX IF NOT EXISTS idx_checkout_sessions_status_expiry ON checkout_sessi
 CREATE INDEX IF NOT EXISTS idx_payment_events_merchant_received ON payment_events (merchant_id, received_at, seq);
 CREATE INDEX IF NOT EXISTS idx_users_merchant_seq ON users (merchant_id, seq);
 CREATE INDEX IF NOT EXISTS idx_drivers_merchant_seq ON drivers (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_merchant_at ON cod_collections (merchant_id, collection_at, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_merchant_at ON cod_handovers (merchant_id, handover_at, seq);
+CREATE INDEX IF NOT EXISTS idx_cash_adjustments_merchant_at ON cash_adjustments (merchant_id, adjustment_at, seq);
+CREATE INDEX IF NOT EXISTS idx_debt_collections_merchant_at ON debt_collections (merchant_id, debt_at, seq);
+CREATE INDEX IF NOT EXISTS idx_debt_write_offs_merchant_at ON debt_write_offs (merchant_id, writeoff_at, seq);
+CREATE INDEX IF NOT EXISTS idx_order_returns_merchant_created ON order_returns (merchant_id, created_at, seq);
 `;
 
 function applyWave6Indexes(db: DatabaseSync): void {
@@ -1068,6 +1082,315 @@ export class SqliteRepository implements Repository {
         )
         .all(merchantId, fromIso, toIso),
     );
+  }
+
+
+  // ---- Wave 7 indexed report window ------------------------------
+  // Daily/weekly reports no longer load the merchant's whole
+  // history: orders/events are range scans on the Wave 6
+  // generated-column indexes and money is SQL SUM aggregates
+  // (per-driver GROUP BY returns one row per driver, not per
+  // record). Shape/semantics identical to buildReportWindowData
+  // (repository.ts), proven by equivalence tests; query plans are
+  // exposed for tests via explainReportWindowQueries.
+
+  private reportWindowQueries(
+    merchantId: string,
+    startIso: string,
+    endIso: string,
+    branchId?: string,
+  ): { name: string; sql: string; params: unknown[] }[] {
+    const branch = branchId !== undefined;
+    const orderBranch = branch ? "AND o.branch_id = ?" : "";
+    const joinBranch = (alias: string) =>
+      branch
+        ? `JOIN orders o ON o.id = ${alias}.order_id AND o.branch_id = ?`
+        : "";
+    const bp = branch ? [branchId] : [];
+    const outcomes = "('delivered','failed','returned','cancelled')";
+    return [
+      {
+        name: "orders",
+        sql:
+          `SELECT o.payload FROM orders o
+           WHERE o.merchant_id = ? ${orderBranch}
+             AND o.created_at >= ? AND o.created_at < ?
+           UNION
+           SELECT o.payload FROM orders o
+           JOIN order_events e ON e.order_id = o.id
+             AND e.merchant_id = o.merchant_id
+           WHERE o.merchant_id = ? ${orderBranch}
+             AND e.to_status IN ${outcomes}
+             AND e.event_at >= ? AND e.event_at < ?`,
+        params: [
+          merchantId, ...bp, startIso, endIso,
+          merchantId, ...bp, startIso, endIso,
+        ],
+      },
+      {
+        name: "events",
+        sql:
+          `SELECT e.payload FROM order_events e
+           ${branch ? "JOIN orders o ON o.id = e.order_id AND o.branch_id = ?" : ""}
+           WHERE e.merchant_id = ?
+             AND e.to_status IN ${outcomes}
+             AND e.event_at >= ? AND e.event_at < ?
+           UNION
+           SELECT e.payload FROM order_events e
+           ${branch ? "JOIN orders o ON o.id = e.order_id AND o.branch_id = ?" : ""}
+           WHERE e.merchant_id = ? AND e.to_status = 'assigned'
+             AND e.event_at < ?
+             AND e.order_id IN (
+               SELECT order_id FROM order_events
+               WHERE merchant_id = ? AND to_status = 'delivered'
+                 AND event_at >= ? AND event_at < ?)`,
+        params: branch
+          ? [branchId, merchantId, startIso, endIso,
+             branchId, merchantId, endIso, merchantId, startIso, endIso]
+          : [merchantId, startIso, endIso,
+             merchantId, endIso, merchantId, startIso, endIso],
+      },
+      {
+        name: "collections",
+        sql:
+          `SELECT
+             COALESCE(SUM(CASE WHEN c.collection_at >= ? THEN
+               json_extract(c.payload,'$.collectedMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(c.payload,'$.collectedMinor')),0) AS through_minor,
+             COALESCE(SUM(json_extract(c.payload,'$.outstandingMinor')),0) AS outstanding_through
+           FROM cod_collections c ${joinBranch("c")}
+           WHERE c.merchant_id = ? AND c.collection_at < ?`,
+        params: [startIso, ...bp, merchantId, endIso],
+      },
+      {
+        name: "collectionsByDriver",
+        sql:
+          `SELECT c.driver_id AS driver_id,
+             COALESCE(SUM(CASE WHEN c.collection_at >= ? THEN
+               json_extract(c.payload,'$.collectedMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(c.payload,'$.collectedMinor')),0) AS through_minor
+           FROM cod_collections c ${joinBranch("c")}
+           WHERE c.merchant_id = ? AND c.collection_at < ?
+           GROUP BY c.driver_id`,
+        params: [startIso, ...bp, merchantId, endIso],
+      },
+      {
+        name: "debt",
+        sql:
+          `SELECT
+             COALESCE(SUM(CASE WHEN d.debt_at >= ? THEN
+               json_extract(d.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(d.payload,'$.amountMinor')),0) AS through_minor,
+             COALESCE(SUM(CASE WHEN d.debt_at >= ? AND d.collected_by = 'driver' THEN
+               json_extract(d.payload,'$.amountMinor') ELSE 0 END),0) AS by_driver_in,
+             COALESCE(SUM(CASE WHEN d.collected_by = 'driver' THEN
+               json_extract(d.payload,'$.amountMinor') ELSE 0 END),0) AS by_driver_through,
+             COALESCE(SUM(CASE WHEN d.debt_at >= ? AND d.collected_by = 'manager' THEN
+               json_extract(d.payload,'$.amountMinor') ELSE 0 END),0) AS direct_in
+           FROM debt_collections d ${joinBranch("d")}
+           WHERE d.merchant_id = ? AND d.debt_at < ?`,
+        params: [startIso, startIso, startIso, ...bp, merchantId, endIso],
+      },
+      {
+        name: "debtByDriver",
+        sql:
+          `SELECT d.driver_id AS driver_id,
+             COALESCE(SUM(CASE WHEN d.debt_at >= ? THEN
+               json_extract(d.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(d.payload,'$.amountMinor')),0) AS through_minor
+           FROM debt_collections d ${joinBranch("d")}
+           WHERE d.merchant_id = ? AND d.debt_at < ?
+             AND d.collected_by = 'driver' AND d.driver_id IS NOT NULL
+           GROUP BY d.driver_id`,
+        params: [startIso, ...bp, merchantId, endIso],
+      },
+      {
+        name: "writeOffs",
+        sql:
+          `SELECT
+             COALESCE(SUM(CASE WHEN w.writeoff_at >= ? THEN
+               json_extract(w.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(w.payload,'$.amountMinor')),0) AS through_minor
+           FROM debt_write_offs w ${joinBranch("w")}
+           WHERE w.merchant_id = ? AND w.writeoff_at < ?`,
+        params: [startIso, ...bp, merchantId, endIso],
+      },
+      {
+        name: "handovers",
+        sql:
+          `SELECT
+             COALESCE(SUM(CASE WHEN h.handover_at >= ? THEN
+               json_extract(h.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(h.payload,'$.amountMinor')),0) AS through_minor,
+             COALESCE(SUM(CASE WHEN h.ack_status = 'disputed' THEN 1 ELSE 0 END),0) AS disputed_count,
+             COALESCE(SUM(CASE WHEN h.ack_status = 'disputed' THEN
+               json_extract(h.payload,'$.amountMinor') ELSE 0 END),0) AS disputed_minor
+           FROM cod_handovers h
+           WHERE h.merchant_id = ? AND h.handover_at < ?`,
+        params: [startIso, merchantId, endIso],
+      },
+      {
+        name: "handoversByDriver",
+        sql:
+          `SELECT h.driver_id AS driver_id,
+             COALESCE(SUM(CASE WHEN h.handover_at >= ? THEN
+               json_extract(h.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(h.payload,'$.amountMinor')),0) AS through_minor,
+             COALESCE(SUM(CASE WHEN h.ack_status = 'disputed' THEN 1 ELSE 0 END),0) AS disputed_count
+           FROM cod_handovers h
+           WHERE h.merchant_id = ? AND h.handover_at < ?
+           GROUP BY h.driver_id`,
+        params: [startIso, merchantId, endIso],
+      },
+      {
+        name: "adjustments",
+        sql:
+          `SELECT
+             COALESCE(SUM(CASE WHEN a.adjustment_at >= ? THEN
+               json_extract(a.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(a.payload,'$.amountMinor')),0) AS through_minor
+           FROM cash_adjustments a
+           WHERE a.merchant_id = ? AND a.adjustment_at < ?`,
+        params: [startIso, merchantId, endIso],
+      },
+      {
+        name: "adjustmentsByDriver",
+        sql:
+          `SELECT a.driver_id AS driver_id,
+             COALESCE(SUM(CASE WHEN a.adjustment_at >= ? THEN
+               json_extract(a.payload,'$.amountMinor') ELSE 0 END),0) AS in_minor,
+             COALESCE(SUM(json_extract(a.payload,'$.amountMinor')),0) AS through_minor
+           FROM cash_adjustments a
+           WHERE a.merchant_id = ? AND a.adjustment_at < ?
+           GROUP BY a.driver_id`,
+        params: [startIso, merchantId, endIso],
+      },
+      {
+        name: "pendingReturns",
+        sql:
+          `SELECT COUNT(*) AS pending
+           FROM order_returns r ${joinBranch("r")}
+           WHERE r.merchant_id = ? AND r.created_at < ?
+             AND ((r.received_back_at IS NOT NULL AND r.received_back_at >= ?)
+               OR (r.received_back_at IS NULL AND r.status = 'pending'))`,
+        params: [...bp, merchantId, endIso, endIso],
+      },
+    ];
+  }
+
+  /** EXPLAIN QUERY PLAN lines per report query (tests/ops). */
+  explainReportWindowQueries(
+    merchantId: string,
+    startIso: string,
+    endIso: string,
+    branchId?: string,
+  ): { name: string; plan: string[] }[] {
+    return this.reportWindowQueries(merchantId, startIso, endIso, branchId)
+      .map((query) => ({
+        name: query.name,
+        plan: (
+          // security-check: allow sql-interpolation query.sql is built only from static fragments in reportWindowQueries; values are bound
+          this.db.prepare(`EXPLAIN QUERY PLAN ${query.sql}`)
+            .all(...(query.params as any[])) as any[]
+        ).map((row) => String(row.detail)),
+      }));
+  }
+
+  async getReportWindowData(
+    merchantId: string,
+    startIso: string,
+    endIso: string,
+    branchId?: string,
+  ): Promise<ReportWindowData> {
+    const queries = new Map(
+      this.reportWindowQueries(merchantId, startIso, endIso, branchId)
+        .map((query) => [query.name, query]),
+    );
+    const run = (name: string): any[] => {
+      const query = queries.get(name)!;
+      // security-check: allow sql-interpolation query.sql is built only from static fragments in reportWindowQueries; values are bound
+      return this.db
+        .prepare(query.sql)
+        .all(...(query.params as any[])) as any[];
+    };
+    const one = (name: string): any => run(name)[0] ?? {};
+    const branch = branchId !== undefined;
+    const orders = parseAll<Order>(run("orders"));
+    const events = parseAll<OrderStatusEvent>(run("events"));
+    const collections = one("collections");
+    const debt = one("debt");
+    const writeOffs = one("writeOffs");
+    const handovers = branch
+      ? { in_minor: 0, through_minor: 0, disputed_count: 0, disputed_minor: 0 }
+      : one("handovers");
+    const adjustments = branch
+      ? { in_minor: 0, through_minor: 0 }
+      : one("adjustments");
+    const perDriver = new Map<string, ReportWindowData["perDriver"][number]>();
+    const driverRow = (driverId: string) => {
+      let row = perDriver.get(driverId);
+      if (!row) {
+        row = {
+          driverId,
+          collectedInMinor: 0,
+          handedOverInMinor: 0,
+          adjustmentsInMinor: 0,
+          disputedCount: 0,
+          outstandingThroughMinor: 0,
+        };
+        perDriver.set(driverId, row);
+      }
+      return row;
+    };
+    for (const row of run("collectionsByDriver")) {
+      const entry = driverRow(row.driver_id);
+      entry.collectedInMinor += Number(row.in_minor);
+      entry.outstandingThroughMinor += Number(row.through_minor);
+    }
+    for (const row of run("debtByDriver")) {
+      const entry = driverRow(row.driver_id);
+      entry.collectedInMinor += Number(row.in_minor);
+      entry.outstandingThroughMinor += Number(row.through_minor);
+    }
+    if (!branch) {
+      for (const row of run("handoversByDriver")) {
+        const entry = driverRow(row.driver_id);
+        entry.handedOverInMinor += Number(row.in_minor);
+        entry.disputedCount += Number(row.disputed_count);
+        entry.outstandingThroughMinor -= Number(row.through_minor);
+      }
+      for (const row of run("adjustmentsByDriver")) {
+        const entry = driverRow(row.driver_id);
+        entry.adjustmentsInMinor += Number(row.in_minor);
+        entry.outstandingThroughMinor += Number(row.through_minor);
+      }
+    }
+    return {
+      orders,
+      events,
+      collectionsInMinor: Number(collections.in_minor ?? 0),
+      collectionsThroughMinor: Number(collections.through_minor ?? 0),
+      collectionsOutstandingThroughMinor: Number(
+        collections.outstanding_through ?? 0,
+      ),
+      debtByDriverInMinor: Number(debt.by_driver_in ?? 0),
+      debtByDriverThroughMinor: Number(debt.by_driver_through ?? 0),
+      debtInMinor: Number(debt.in_minor ?? 0),
+      debtThroughMinor: Number(debt.through_minor ?? 0),
+      debtDirectInMinor: Number(debt.direct_in ?? 0),
+      writeOffInMinor: Number(writeOffs.in_minor ?? 0),
+      writeOffThroughMinor: Number(writeOffs.through_minor ?? 0),
+      handoversInMinor: Number(handovers.in_minor ?? 0),
+      handoversThroughMinor: Number(handovers.through_minor ?? 0),
+      adjustmentsInMinor: Number(adjustments.in_minor ?? 0),
+      adjustmentsThroughMinor: Number(adjustments.through_minor ?? 0),
+      disputedCount: Number(handovers.disputed_count ?? 0),
+      disputedMinor: Number(handovers.disputed_minor ?? 0),
+      pendingReturns: Number(one("pendingReturns").pending ?? 0),
+      perDriver: [...perDriver.values()].sort((a, b) =>
+        a.driverId.localeCompare(b.driverId),
+      ),
+    };
   }
 
   async insertOrderEvent(event: OrderStatusEvent): Promise<void> {

@@ -338,7 +338,7 @@ test("xss: payload is stored as data, dashboard escapes every interpolation", as
   }
   assert.ok(appJs.includes("esc(o.customerName)"));
   assert.ok(appJs.includes("esc(o.dropoffAddress)"));
-  assert.ok(trackJs.includes("esc(t.merchantName)"));
+  assert.ok(trackJs.includes("esc(tr.merchantName)"));
   // UX rebuild invariants: no native dialogs, no inline styles
   // (strict CSP style-src 'self' would block them anyway).
   for (const name of ["app.js", "driver.js", "admin.js", "track.js", "ui.js",

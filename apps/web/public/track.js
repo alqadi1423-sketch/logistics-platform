@@ -1,26 +1,139 @@
 "use strict";
 /* Customer tracking: one link, one screen. Merchant, status in a
-   human sentence, COD amount, timeline. Nothing else is exposed
-   by the API. Design: docs/UX.md. */
-const { esc, icon, money, when, emptyState } = window.UI;
+   human sentence, COD amount, timeline, and a self-service
+   request form (reschedule / address note / delivery
+   instructions) that the merchant must approve. Nothing else is
+   exposed by the API. Bilingual via window.I18N (i18n.js);
+   every user-visible string comes from the dictionary.
+   Design: docs/UX.md. */
+const { esc, icon, money, when, emptyState, toast, busy } = window.UI;
+const { t } = window.I18N;
 document.querySelectorAll("[data-icon]").forEach((el) => {
   el.innerHTML = icon(el.getAttribute("data-icon"));
 });
-const STATUS_AR = {
-  new: "استلمنا طلبك",
-  assigned: "طلبك جاهز وبانتظار المندوب",
-  picked_up: "استلم المندوب طلبك من المتجر",
-  in_transit: "طلبك في الطريق إليك",
-  delivered: "تم تسليم طلبك",
-  failed: "تعذّر التسليم، وسنحاول مرة أخرى",
-  returned: "أُرجع الطلب إلى المتجر",
-  cancelled: "أُلغي الطلب",
-};
 const STEP_OF = { new: 1, assigned: 2, picked_up: 3, in_transit: 3,
   delivered: 4, failed: 3, returned: 4, cancelled: 4 };
+/* Statuses where a change request no longer makes sense. */
+const REQUEST_CLOSED = ["delivered", "cancelled", "returned"];
+const token = decodeURIComponent(location.pathname.replace(/^\/track\//, ""));
+const statusSentence = (status) =>
+  window.I18N.dictionaries.ar["track.status." + status]
+    ? t("track.status." + status) : status;
+
+/* The 60s refresh and language switches re-render the card;
+   keep whatever the customer typed in the request form. */
+function captureRequestForm() {
+  const form = document.getElementById("trackRequestForm");
+  if (!form) return null;
+  return {
+    type: form.querySelector("#reqType").value,
+    start: form.querySelector("#reqStart").value,
+    end: form.querySelector("#reqEnd").value,
+    note: form.querySelector("#reqNote").value,
+    result: document.getElementById("reqResult")?.innerHTML || "",
+  };
+}
+function requestFormHtml() {
+  return '<form id="trackRequestForm" class="u24" novalidate>' +
+    '<h2 class="u41">' + esc(t("track.req.title")) + "</h2>" +
+    '<p class="muted">' + esc(t("track.req.intro")) + "</p>" +
+    '<div class="field"><label for="reqType">' +
+    esc(t("track.req.typeLabel")) + "</label>" +
+    '<select id="reqType">' +
+    '<option value="reschedule">' + esc(t("track.req.typeReschedule")) +
+    "</option>" +
+    '<option value="address_note">' + esc(t("track.req.typeAddressNote")) +
+    "</option>" +
+    '<option value="delivery_instructions">' +
+    esc(t("track.req.typeInstructions")) + "</option>" +
+    "</select></div>" +
+    '<div id="reqWindow">' +
+    '<div class="field"><label for="reqStart">' +
+    esc(t("track.req.windowStart")) + "</label>" +
+    '<input id="reqStart" type="datetime-local"></div>' +
+    '<div class="field"><label for="reqEnd">' +
+    esc(t("track.req.windowEnd")) + "</label>" +
+    '<input id="reqEnd" type="datetime-local"></div></div>' +
+    '<div class="field"><label for="reqNote">' +
+    esc(t("track.req.noteLabel")) + "</label>" +
+    '<textarea id="reqNote" maxlength="500" placeholder="' +
+    esc(t("track.req.notePlaceholder")) + '"></textarea></div>' +
+    '<div id="reqResult" aria-live="polite"></div>' +
+    '<button class="btn block lg" id="reqSubmit" type="submit">' +
+    esc(t("track.req.submit")) + "</button></form>";
+}
+function wireRequestForm(saved) {
+  const form = document.getElementById("trackRequestForm");
+  if (!form) return;
+  const type = form.querySelector("#reqType");
+  const start = form.querySelector("#reqStart");
+  const end = form.querySelector("#reqEnd");
+  const note = form.querySelector("#reqNote");
+  const result = document.getElementById("reqResult");
+  const syncWindow = () => {
+    document.getElementById("reqWindow").classList
+      .toggle("hidden", type.value !== "reschedule");
+  };
+  if (saved) {
+    type.value = saved.type;
+    start.value = saved.start;
+    end.value = saved.end;
+    note.value = saved.note;
+    result.innerHTML = saved.result;
+  }
+  syncWindow();
+  type.onchange = syncWindow;
+  const showResult = (message, ok) => {
+    result.innerHTML = '<div class="banner ' + (ok ? "info" : "err") +
+      ' u43">' + icon(ok ? "check" : "alert") + "<div>" +
+      esc(message) + "</div></div>";
+    toast(message, ok);
+  };
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { type: type.value };
+    if (type.value === "reschedule") {
+      if (!start.value || !end.value) {
+        return showResult(t("track.req.needWindow"), false);
+      }
+      const startAt = new Date(start.value);
+      const endAt = new Date(end.value);
+      if (Number.isNaN(startAt.getTime()) ||
+          Number.isNaN(endAt.getTime()) || endAt <= startAt) {
+        return showResult(t("track.req.badWindow"), false);
+      }
+      body.requestedWindowStart = startAt.toISOString();
+      body.requestedWindowEnd = endAt.toISOString();
+    } else if (!note.value.trim()) {
+      return showResult(t("track.req.needNote"), false);
+    }
+    if (note.value.trim()) body.note = note.value.trim();
+    await busy(form.querySelector("#reqSubmit"), async () => {
+      try {
+        const res = await fetch(
+          "/track/" + encodeURIComponent(token) + "/requests", {
+            method: "POST",
+            headers: { "content-type": "application/json",
+              accept: "application/json" },
+            credentials: "same-origin",
+            body: JSON.stringify(body),
+          });
+        await res.json().catch(() => ({}));
+        if (res.status === 429) {
+          return showResult(t("track.req.rateLimited"), false);
+        }
+        if (!res.ok) return showResult(t("track.req.error"), false);
+        note.value = "";
+        showResult(t("track.req.success"), true);
+      } catch {
+        showResult(t("track.req.error"), false);
+      }
+    });
+  };
+}
 async function load() {
   const body = document.getElementById("trackBody");
-  const token = decodeURIComponent(location.pathname.replace(/^\/track\//, ""));
+  const savedForm = captureRequestForm();
   try {
     const res = await fetch("/track/" + encodeURIComponent(token), {
       headers: { accept: "application/json" },
@@ -28,43 +141,49 @@ async function load() {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error("not found");
-    const t = data.tracking;
-    const last = t.timeline.length - 1;
-    const step = STEP_OF[t.status] || 1;
+    const tr = data.tracking;
+    const last = tr.timeline.length - 1;
+    const step = STEP_OF[tr.status] || 1;
     body.innerHTML =
-      '<div class="muted">طلبك من <b class="u26">' +
-      esc(t.merchantName) + "</b></div>" +
-      '<div class="track-status">' + esc(STATUS_AR[t.status] || t.status) +
+      '<div class="muted">' + esc(t("track.orderFrom")) +
+      ' <b class="u26">' + esc(tr.merchantName) + "</b></div>" +
+      '<div class="track-status">' + esc(statusSentence(tr.status)) +
       "</div>" +
-      (t.timeline[last]
-        ? '<div class="muted">آخر تحديث ' + esc(when(t.timeline[last].at)) + "</div>"
+      (tr.timeline[last]
+        ? '<div class="muted">' +
+          esc(t("track.lastUpdate", { when: when(tr.timeline[last].at) })) +
+          "</div>"
         : "") +
       '<div class="progress-steps" aria-hidden="true">' +
       [1, 2, 3, 4].map((i) =>
         '<span class="' + (i <= step ? "done" : "") + '"></span>').join("") +
       "</div>" +
-      (t.codAmountMinor > 0 && t.status !== "delivered"
-        ? '<div class="track-cod"><span>جهّز مبلغ التحصيل عند الاستلام</span>' +
-          '<span class="money u27">' +
-          money(t.codAmountMinor) + "</span></div>"
-        : t.codAmountMinor > 0
-          ? '<div class="track-cod"><span>مبلغ التحصيل</span>' +
-            '<span class="money">' + money(t.codAmountMinor) + "</span></div>"
-          : '<div class="track-cod"><span>الدفع</span>' +
-            "<b>مدفوع مسبقًا — لا مبلغ عند الاستلام</b></div>") +
+      (tr.codAmountMinor > 0 && tr.status !== "delivered"
+        ? '<div class="track-cod"><span>' + esc(t("track.codPrepare")) +
+          '</span><span class="money u27">' +
+          money(tr.codAmountMinor) + "</span></div>"
+        : tr.codAmountMinor > 0
+          ? '<div class="track-cod"><span>' + esc(t("track.codAmount")) +
+            '</span><span class="money">' + money(tr.codAmountMinor) +
+            "</span></div>"
+          : '<div class="track-cod"><span>' + esc(t("track.payment")) +
+            "</span><b>" + esc(t("track.prepaid")) + "</b></div>") +
       '<ul class="timeline">' +
-      t.timeline.map((e, i) =>
+      tr.timeline.map((e, i) =>
         '<li class="done' + (i === last ? " current" : "") + '">' +
-        '<div class="t-title">' + esc(STATUS_AR[e.status] || e.status) + "</div>" +
+        '<div class="t-title">' + esc(statusSentence(e.status)) + "</div>" +
         '<div class="t-when">' + esc(when(e.at)) + "</div></li>").join("") +
-      "</ul>";
+      "</ul>" +
+      (REQUEST_CLOSED.includes(tr.status) ? "" : requestFormHtml());
+    wireRequestForm(savedForm);
   } catch {
     body.innerHTML = emptyState({
       icon: "search",
-      title: "لم نجد هذا الطلب",
-      body: "تأكد من رابط التتبع الذي وصلك من المتجر، أو تواصل مع المتجر مباشرة.",
+      title: t("track.notFoundTitle"),
+      body: t("track.notFoundBody"),
     });
   }
 }
+window.I18N.onChange(() => load());
 load();
 setInterval(load, 60000);
