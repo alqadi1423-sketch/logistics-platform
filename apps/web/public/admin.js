@@ -32,7 +32,9 @@ const NAV = [
 function renderNav() {
   const item = (n, cls) =>
     '<button class="' + cls + (currentView === n.id ? " active" : "") +
-    '" data-nav="' + n.id + '">' + icon(n.icon) + esc(n.label) + "</button>";
+    '" data-nav="' + n.id + '"' +
+    (currentView === n.id ? ' aria-current="page"' : "") + ">" +
+    icon(n.icon) + esc(n.label) + "</button>";
   $("sideNav").innerHTML = NAV.map((n) => item(n, "nav-item")).join("");
   $("bottomNav").innerHTML = NAV.map((n) => item(n, "")).join("");
   document.querySelectorAll("[data-nav]").forEach((b) => {

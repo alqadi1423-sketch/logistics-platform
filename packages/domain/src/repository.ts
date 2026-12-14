@@ -35,6 +35,12 @@ import type {
   Role,
   User,
   Zone,
+  CustomerAddress,
+  RecurringOrderTemplate,
+  DriverShift,
+  Vehicle,
+  InboxAlert,
+  SavedFilter,
 } from "./entities.ts";
 
 /**
@@ -294,6 +300,33 @@ export interface Repository {
   deleteBranch(id: string): Promise<void>;
   getBranch(id: string): Promise<MerchantBranch | null>;
   listBranchesByMerchant(merchantId: string): Promise<MerchantBranch[]>;
+
+  // Wave 5 collections.
+  insertRecurringTemplate(entity: RecurringOrderTemplate): Promise<void>;
+  updateRecurringTemplate(entity: RecurringOrderTemplate): Promise<void>;
+  deleteRecurringTemplate(id: string): Promise<void>;
+  getRecurringTemplate(id: string): Promise<RecurringOrderTemplate | null>;
+  listRecurringTemplatesByMerchant(merchantId: string): Promise<RecurringOrderTemplate[]>;
+  insertDriverShift(entity: DriverShift): Promise<void>;
+  updateDriverShift(entity: DriverShift): Promise<void>;
+  deleteDriverShift(id: string): Promise<void>;
+  getDriverShift(id: string): Promise<DriverShift | null>;
+  listDriverShiftsByMerchant(merchantId: string): Promise<DriverShift[]>;
+  insertVehicle(entity: Vehicle): Promise<void>;
+  updateVehicle(entity: Vehicle): Promise<void>;
+  deleteVehicle(id: string): Promise<void>;
+  getVehicle(id: string): Promise<Vehicle | null>;
+  listVehiclesByMerchant(merchantId: string): Promise<Vehicle[]>;
+  insertInboxAlert(entity: InboxAlert): Promise<void>;
+  updateInboxAlert(entity: InboxAlert): Promise<void>;
+  deleteInboxAlert(id: string): Promise<void>;
+  getInboxAlert(id: string): Promise<InboxAlert | null>;
+  listInboxAlertsByMerchant(merchantId: string): Promise<InboxAlert[]>;
+  insertSavedFilter(entity: SavedFilter): Promise<void>;
+  updateSavedFilter(entity: SavedFilter): Promise<void>;
+  deleteSavedFilter(id: string): Promise<void>;
+  getSavedFilter(id: string): Promise<SavedFilter | null>;
+  listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]>;
 }
 
 function clone<T>(value: T): T {
@@ -381,6 +414,13 @@ export class InMemoryRepository implements Repository {
   featureFlags: Map<string, FeatureFlag>;
   financialPeriodCloses: Map<string, FinancialPeriodClose>;
   branches: Map<string, MerchantBranch>;
+  customerAddresses: Map<string, CustomerAddress>;
+  recurringTemplates: Map<string, RecurringOrderTemplate>;
+  driverShifts: Map<string, DriverShift>;
+  vehicles: Map<string, Vehicle>;
+  inboxAlerts: Map<string, InboxAlert>;
+  savedFilters: Map<string, SavedFilter>;
+
   private transactions = new RepositoryTransactionRunner();
 
   constructor() {
@@ -417,6 +457,13 @@ export class InMemoryRepository implements Repository {
     this.featureFlags = new Map();
     this.financialPeriodCloses = new Map();
     this.branches = new Map();
+    this.customerAddresses = new Map();
+    this.recurringTemplates = new Map();
+    this.driverShifts = new Map();
+    this.vehicles = new Map();
+    this.inboxAlerts = new Map();
+    this.savedFilters = new Map();
+
   }
 
   /**
@@ -460,6 +507,12 @@ export class InMemoryRepository implements Repository {
       "featureFlags",
       "financialPeriodCloses",
       "branches",
+      "customerAddresses",
+      "recurringTemplates",
+      "driverShifts",
+      "vehicles",
+      "inboxAlerts",
+      "savedFilters",
     ] as const;
     return this.transactions.run(
       {
@@ -1197,5 +1250,49 @@ export class InMemoryRepository implements Repository {
     return [...this.branches.values()]
       .filter((branch) => branch.merchantId === merchantId)
       .map(clone);
+  }
+
+  // ---- Wave 5 collections -------------------------------------------
+  async insertCustomerAddress(entity: CustomerAddress): Promise<void> { this.customerAddresses.set(entity.id, clone(entity)); }
+  async updateCustomerAddress(entity: CustomerAddress): Promise<void> { this.customerAddresses.set(entity.id, clone(entity)); }
+  async deleteCustomerAddress(id: string): Promise<void> { this.customerAddresses.delete(id); }
+  async getCustomerAddress(id: string): Promise<CustomerAddress | null> { const v = this.customerAddresses.get(id); return v ? clone(v) : null; }
+  async listCustomerAddressesByMerchant(merchantId: string): Promise<CustomerAddress[]> {
+    return [...this.customerAddresses.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async insertRecurringTemplate(entity: RecurringOrderTemplate): Promise<void> { this.recurringTemplates.set(entity.id, clone(entity)); }
+  async updateRecurringTemplate(entity: RecurringOrderTemplate): Promise<void> { this.recurringTemplates.set(entity.id, clone(entity)); }
+  async deleteRecurringTemplate(id: string): Promise<void> { this.recurringTemplates.delete(id); }
+  async getRecurringTemplate(id: string): Promise<RecurringOrderTemplate | null> { const v = this.recurringTemplates.get(id); return v ? clone(v) : null; }
+  async listRecurringTemplatesByMerchant(merchantId: string): Promise<RecurringOrderTemplate[]> {
+    return [...this.recurringTemplates.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async insertDriverShift(entity: DriverShift): Promise<void> { this.driverShifts.set(entity.id, clone(entity)); }
+  async updateDriverShift(entity: DriverShift): Promise<void> { this.driverShifts.set(entity.id, clone(entity)); }
+  async deleteDriverShift(id: string): Promise<void> { this.driverShifts.delete(id); }
+  async getDriverShift(id: string): Promise<DriverShift | null> { const v = this.driverShifts.get(id); return v ? clone(v) : null; }
+  async listDriverShiftsByMerchant(merchantId: string): Promise<DriverShift[]> {
+    return [...this.driverShifts.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async insertVehicle(entity: Vehicle): Promise<void> { this.vehicles.set(entity.id, clone(entity)); }
+  async updateVehicle(entity: Vehicle): Promise<void> { this.vehicles.set(entity.id, clone(entity)); }
+  async deleteVehicle(id: string): Promise<void> { this.vehicles.delete(id); }
+  async getVehicle(id: string): Promise<Vehicle | null> { const v = this.vehicles.get(id); return v ? clone(v) : null; }
+  async listVehiclesByMerchant(merchantId: string): Promise<Vehicle[]> {
+    return [...this.vehicles.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async insertInboxAlert(entity: InboxAlert): Promise<void> { this.inboxAlerts.set(entity.id, clone(entity)); }
+  async updateInboxAlert(entity: InboxAlert): Promise<void> { this.inboxAlerts.set(entity.id, clone(entity)); }
+  async deleteInboxAlert(id: string): Promise<void> { this.inboxAlerts.delete(id); }
+  async getInboxAlert(id: string): Promise<InboxAlert | null> { const v = this.inboxAlerts.get(id); return v ? clone(v) : null; }
+  async listInboxAlertsByMerchant(merchantId: string): Promise<InboxAlert[]> {
+    return [...this.inboxAlerts.values()].filter((v) => v.merchantId === merchantId).map(clone);
+  }
+  async insertSavedFilter(entity: SavedFilter): Promise<void> { this.savedFilters.set(entity.id, clone(entity)); }
+  async updateSavedFilter(entity: SavedFilter): Promise<void> { this.savedFilters.set(entity.id, clone(entity)); }
+  async deleteSavedFilter(id: string): Promise<void> { this.savedFilters.delete(id); }
+  async getSavedFilter(id: string): Promise<SavedFilter | null> { const v = this.savedFilters.get(id); return v ? clone(v) : null; }
+  async listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]> {
+    return [...this.savedFilters.values()].filter((v) => v.merchantId === merchantId).map(clone);
   }
 }

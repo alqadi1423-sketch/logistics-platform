@@ -4,9 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>إدارة المنصة — منصة التوصيل</title>
+<meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
+<!-- ui.js in head (no defer): applies stored/system theme before paint -->
+<script src="/ui.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#viewRoot">تخطَّ إلى المحتوى</a>
 <div class="shell">
   <aside class="sidebar" aria-label="التنقل الرئيسي">
     <div class="brand">
@@ -26,6 +30,7 @@
         <span class="avatar" id="userAvatar">؟</span>
         <span class="who"><b id="userName">—</b><span id="userRole">—</span></span>
       </div>
+      <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button>
       <button class="icon-btn hidden" id="logoutBtn" type="button"
         title="تسجيل الخروج" aria-label="تسجيل الخروج"></button>
     </header>
@@ -33,7 +38,7 @@
   </div>
   <nav class="bottom-nav" id="bottomNav" aria-label="التنقل"></nav>
 </div>
-<script src="/ui.js" defer></script>
 <script src="/admin.js" defer></script>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

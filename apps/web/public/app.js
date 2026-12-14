@@ -6,7 +6,8 @@
 const { $, esc, icon, money, num, when, dateOnly, ago, initials,
   STATUS_AR, chip, api, toast, openModal, closeModal, confirmDialog,
   promptDialog, secretDialog, emptyState, errorState, skeletonRows,
-  wireRetry, busy, fieldError, clearFieldErrors } = window.UI;
+  wireRetry, busy, fieldError, clearFieldErrors,
+  wireTabs, trapTab } = window.UI;
 
 const ROLE_AR = { platform_admin: "مشرف منصة", merchant_manager: "مدير متجر",
   merchant_staff: "موظف", driver: "مندوب" };
@@ -20,6 +21,7 @@ let currentView = "orders";
 let orderFilter = "all";
 let orderSearch = "";
 const selectedOrders = new Set();
+let inboxUnread = 0;
 
 const isManager = () => me && me.role === "merchant_manager";
 const inMerchant = () => !!(me && me.merchantId);
@@ -40,6 +42,11 @@ $("logoutBtn").innerHTML = icon("logout");
 function setAuthTab(which) {
   $("tabLogin").classList.toggle("active", which === "login");
   $("tabSignup").classList.toggle("active", which === "signup");
+  for (const [id, on] of [["tabLogin", which === "login"],
+    ["tabSignup", which === "signup"]]) {
+    $(id).setAttribute("aria-selected", String(on));
+    $(id).tabIndex = on ? 0 : -1;
+  }
   $("loginForm").classList.toggle("hidden", which !== "login");
   $("signupForm").classList.toggle("hidden", which !== "signup");
   $("authTitle").textContent = which === "login" ? "أهلًا بعودتك" : "ابدأ بمتجرك اليوم";
@@ -49,6 +56,8 @@ function setAuthTab(which) {
 }
 $("tabLogin").onclick = () => setAuthTab("login");
 $("tabSignup").onclick = () => setAuthTab("signup");
+wireTabs(document.querySelector(".auth-tabs"), (tab) =>
+  setAuthTab(tab.id === "tabSignup" ? "signup" : "login"));
 
 /* Login, asking for the second factor when the account has MFA on
    (the server answers MFA_REQUIRED; the code may be a TOTP code or
@@ -185,6 +194,8 @@ async function loadPlans() {
 const NAV = [
   { id: "orders", label: "الطلبات", icon: "box", main: true,
     show: () => inMerchant() },
+  { id: "inbox", label: "التنبيهات", icon: "bell", main: true,
+    show: () => inMerchant() && me.role !== "driver" },
   { id: "drivers", label: "المناديب", icon: "truck", main: true,
     show: () => inMerchant() && me.role !== "driver" },
   { id: "cash", label: "النقد والتسويات", icon: "cash", main: true,
@@ -210,11 +221,17 @@ function renderNav() {
   const items = NAV.filter((n) => n.show());
   const main = items.filter((n) => n.main);
   const secondary = items.filter((n) => !n.main);
+  const badgeOf = (n) => n.id === "orders" ? attentionCount()
+    : n.id === "inbox" ? inboxUnread : 0;
   const itemHtml = (n) =>
     '<button class="nav-item' + (currentView === n.id ? " active" : "") +
-    '" data-nav="' + n.id + '">' + icon(n.icon) + esc(n.label) +
-    (n.id === "orders" && attentionCount()
-      ? '<span class="count">' + num(attentionCount()) + "</span>" : "") +
+    '" data-nav="' + n.id + '"' +
+    (currentView === n.id ? ' aria-current="page"' : "") +
+    (badgeOf(n) ? ' aria-label="' + esc(n.label) + "، " +
+      num(badgeOf(n)) + ' بانتظار الانتباه"' : "") + ">" +
+    icon(n.icon) + esc(n.label) +
+    (badgeOf(n)
+      ? '<span class="count" aria-hidden="true">' + num(badgeOf(n)) + "</span>" : "") +
     "</button>";
   $("sideNav").innerHTML =
     main.map(itemHtml).join("") +
@@ -228,12 +245,16 @@ function renderNav() {
     (me && me.role === "driver"
       ? '<a class="nav-item" href="/driver">' + icon("truck") + "واجهة مهام المندوب</a>"
       : "");
-  const bottomItems = [...main, ...secondary.filter((n) => n.id === "account")].slice(0, 5);
+  const bottomItems = [...main, ...secondary.filter((n) => n.id === "account")].slice(0, 6);
   $("bottomNav").innerHTML = bottomItems.map((n) =>
     '<button class="' + (currentView === n.id ? "active" : "") +
-    '" data-nav="' + n.id + '">' + icon(n.icon) + esc(n.label) +
-    (n.id === "orders" && attentionCount()
-      ? '<span class="count">' + num(attentionCount()) + "</span>" : "") +
+    '" data-nav="' + n.id + '"' +
+    (currentView === n.id ? ' aria-current="page"' : "") +
+    (badgeOf(n) ? ' aria-label="' + esc(n.label) + "، " +
+      num(badgeOf(n)) + ' بانتظار الانتباه"' : "") + ">" +
+    icon(n.icon) + esc(n.label) +
+    (badgeOf(n)
+      ? '<span class="count" aria-hidden="true">' + num(badgeOf(n)) + "</span>" : "") +
     "</button>").join("");
   document.querySelectorAll("[data-nav]").forEach((b) => {
     b.onclick = () => go(b.getAttribute("data-nav"));
@@ -266,6 +287,7 @@ function go(view) {
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
   me = null; orders = []; drivers = []; pendingReturns = []; handovers = [];
+  inboxUnread = 0;
   selectedOrders.clear();
   boot();
 };
@@ -304,6 +326,9 @@ async function loadCore() {
   if (me.role !== "driver") {
     try { handovers = (await api("GET", mp("/handovers"))).handovers; }
     catch { handovers = []; }
+    try {
+      inboxUnread = (await api("GET", mp("/inbox"))).unread || 0;
+    } catch { /* badge only; the inbox view surfaces the error */ }
   }
 }
 async function reload(rerender = true) {
@@ -419,9 +444,11 @@ function renderOrders() {
         '<span class="spacer"></span><a class="btn sm" href="/driver">فتح مهامي</a></div>'
       : "") +
     kpiHtml() + bulkBar +
-    '<div class="toolbar"><div class="filter-tabs" role="tablist">' +
+    '<div class="toolbar"><div class="filter-tabs" role="tablist" aria-label="تصفية الطلبات">' +
     FILTERS.map((f) =>
-      '<button data-filter="' + f.id + '"' +
+      '<button role="tab" data-filter="' + f.id + '" aria-selected="' +
+      String(orderFilter === f.id) + '" tabindex="' +
+      (orderFilter === f.id ? "0" : "-1") + '"' +
       (orderFilter === f.id ? ' class="active"' : "") + ">" +
       esc(f.label) + '<span class="n">' +
       num(orders.filter(f.match).length) + "</span></button>").join("") +
@@ -457,6 +484,13 @@ function renderOrders() {
   });
   root.querySelectorAll("[data-filter]").forEach((b) => {
     b.onclick = () => { orderFilter = b.getAttribute("data-filter"); renderOrders(); };
+  });
+  wireTabs(root.querySelector(".filter-tabs"), (tab) => {
+    orderFilter = tab.getAttribute("data-filter");
+    renderOrders();
+    const again = root.querySelector(
+      '[data-filter="' + orderFilter + '"]');
+    if (again) again.focus();
   });
   const search = $("orderSearch");
   search.oninput = () => {
@@ -527,22 +561,31 @@ function renderOrders() {
 }
 
 /* ================= order drawer ================= */
-function closeDrawer() { $("drawerRoot").innerHTML = ""; }
+let drawerPrevFocus = null;
+let drawerKeyHandler = null;
+function closeDrawer() {
+  $("drawerRoot").innerHTML = "";
+  if (drawerKeyHandler) {
+    document.removeEventListener("keydown", drawerKeyHandler);
+    drawerKeyHandler = null;
+  }
+  if (drawerPrevFocus && drawerPrevFocus.focus) drawerPrevFocus.focus();
+  drawerPrevFocus = null;
+}
 async function openOrderDrawer(orderId) {
   const order = orders.find((o) => o.id === orderId);
   if (!order) return;
+  drawerPrevFocus = document.activeElement;
   $("drawerRoot").innerHTML =
     '<div class="drawer-wrap"><div class="drawer-backdrop" id="drawerBackdrop"></div>' +
     '<aside class="drawer" role="dialog" aria-modal="true" aria-label="تفاصيل الطلب">' +
     skeletonRows(6) + "</aside></div>";
   $("drawerBackdrop").onclick = closeDrawer;
-  const onKey = (e) => {
-    if (e.key === "Escape") {
-      closeDrawer();
-      document.removeEventListener("keydown", onKey);
-    }
+  drawerKeyHandler = (e) => {
+    if (e.key === "Escape") closeDrawer();
+    else trapTab(document.querySelector(".drawer"), e);
   };
-  document.addEventListener("keydown", onKey);
+  document.addEventListener("keydown", drawerKeyHandler);
   let detail = { order, events: [], proofs: [] };
   try {
     detail = await api("GET", mp("/orders/" + encodeURIComponent(orderId)));
@@ -637,6 +680,7 @@ function renderDrawer({ order: o, events, proofs }) {
         '<button class="btn secondary" id="drawerCopyTrack" class="u8">نسخ</button></div></div>'
       : "");
   $("drawerClose").onclick = closeDrawer;
+  $("drawerClose").focus();
   if ($("drawerCopyTrack")) $("drawerCopyTrack").onclick = async () => {
     try {
       await navigator.clipboard.writeText($("drawerTrack").value);
@@ -720,6 +764,116 @@ function renderDrawer({ order: o, events, proofs }) {
       } catch (err) { toast(err.message, false); }
     });
   };
+}
+
+
+/* ================= merchant inbox (alerts) =================
+   Contract: GET /merchants/:id/inbox -> {alerts, unread};
+   POST .../inbox/:alertId/ack; POST .../inbox/:alertId/snooze
+   {minutes:60}. Alert: id,kind,severity,title,body,orderId,
+   status open|acknowledged|snoozed|resolved,createdAt,snoozedUntil. */
+const ALERT_SEVERITY = {
+  critical: ["problem", "حرجة"], high: ["problem", "مرتفعة"],
+  warning: ["new", "تنبيه"], medium: ["new", "متوسطة"],
+  info: ["progress", "معلومة"], low: ["neutral", "منخفضة"],
+};
+const ALERT_STATUS_AR = {
+  open: "مفتوح", acknowledged: "تم الاطلاع عليه",
+  snoozed: "مؤجل", resolved: "محلول",
+};
+function alertCard(a) {
+  const [sevClass, sevLabel] = ALERT_SEVERITY[a.severity] ||
+    ["neutral", a.severity || "—"];
+  const canAct = a.status !== "resolved";
+  return '<article class="alert-card sev-' + esc(a.severity || "info") +
+    (a.status === "open" ? " is-open" : "") +
+    (a.status === "resolved" ? " is-resolved" : "") + '">' +
+    '<div class="alert-head"><h3 class="alert-title">' + esc(a.title) +
+    '</h3><span class="spacer"></span>' +
+    '<span class="chip ' + sevClass + '">' + esc(sevLabel) + "</span>" +
+    '<span class="chip neutral plain">' +
+    esc(ALERT_STATUS_AR[a.status] || a.status) + "</span></div>" +
+    (a.body ? '<p class="alert-body">' + esc(a.body) + "</p>" : "") +
+    '<div class="alert-meta"><span>' + esc(ago(a.createdAt)) +
+    " · " + esc(when(a.createdAt)) + "</span>" +
+    (a.kind ? "<span>" + esc(a.kind) + "</span>" : "") +
+    (a.status === "snoozed" && a.snoozedUntil
+      ? "<span>مؤجل حتى " + esc(when(a.snoozedUntil)) + "</span>" : "") +
+    "</div>" +
+    (canAct || a.orderId
+      ? '<div class="alert-actions">' +
+        (a.orderId
+          ? '<button class="btn secondary sm" data-alert-order="' +
+            esc(a.orderId) + '">' + icon("box") + "فتح الطلب</button>"
+          : "") +
+        (canAct && a.status !== "acknowledged"
+          ? '<button class="btn sm" data-alert-ack="' + esc(a.id) + '">' +
+            icon("check") + "تم الاطلاع</button>"
+          : "") +
+        (canAct
+          ? '<button class="btn secondary sm" data-alert-snooze="' +
+            esc(a.id) + '">' + icon("clock") + "تأجيل ساعة</button>"
+          : "") +
+        "</div>"
+      : "") +
+    "</article>";
+}
+async function renderInbox() {
+  const root = $("viewRoot");
+  root.innerHTML = skeletonRows(4);
+  let data;
+  try {
+    data = await api("GET", mp("/inbox"));
+  } catch (err) {
+    root.innerHTML = errorState(err.message);
+    wireRetry(root, renderInbox);
+    return;
+  }
+  const alerts = Array.isArray(data.alerts) ? data.alerts : [];
+  inboxUnread = data.unread || 0;
+  renderNav();
+  root.innerHTML =
+    '<div class="page-head"><div><h2>التنبيهات</h2>' +
+    "<p>" + (inboxUnread
+      ? num(inboxUnread) + " تنبيه بانتظار اطلاعك."
+      : "لا تنبيهات جديدة بانتظارك.") + "</p></div>" +
+    '<span class="spacer"></span>' +
+    '<button class="btn secondary" id="inboxRefresh">' + icon("refresh") +
+    "تحديث</button></div>" +
+    (alerts.length
+      ? '<div class="alert-list">' + alerts.map(alertCard).join("") + "</div>"
+      : '<div class="card">' + emptyState({
+          icon: "bell",
+          title: "لا تنبيهات",
+          body: "عندما يحتاج شيء انتباهك — طلب متعثر أو نقد غير مسوّى — سيظهر هنا.",
+        }) + "</div>");
+  $("inboxRefresh").onclick = () => renderInbox();
+  const act = async (btn, path, body, doneText) => {
+    await busy(btn, async () => {
+      try {
+        await api("POST", path, body);
+        toast(doneText);
+        await renderInbox();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+  root.querySelectorAll("[data-alert-ack]").forEach((b) => {
+    b.onclick = () => act(b,
+      mp("/inbox/" + encodeURIComponent(b.getAttribute("data-alert-ack")) + "/ack"),
+      {}, "سُجل اطلاعك على التنبيه.");
+  });
+  root.querySelectorAll("[data-alert-snooze]").forEach((b) => {
+    b.onclick = () => act(b,
+      mp("/inbox/" + encodeURIComponent(b.getAttribute("data-alert-snooze")) + "/snooze"),
+      { minutes: 60 }, "أُجل التنبيه ساعة.");
+  });
+  root.querySelectorAll("[data-alert-order]").forEach((b) => {
+    b.onclick = () => {
+      const orderId = b.getAttribute("data-alert-order");
+      if (orders.some((o) => o.id === orderId)) openOrderDrawer(orderId);
+      else { go("orders"); toast("الطلب غير ظاهر في القائمة الحالية.", false); }
+    };
+  });
 }
 
 /* ================= create order ================= */
@@ -2765,7 +2919,8 @@ async function startMfaEnrollment() {
 /* ================= boot ================= */
 function renderView() {
   const views = {
-    orders: renderOrders, drivers: renderDrivers, cash: renderCash,
+    orders: renderOrders, inbox: renderInbox,
+    drivers: renderDrivers, cash: renderCash,
     reports: renderReports, billing: renderBilling,
     integrations: renderIntegrations, settings: renderSettings,
     account: renderAccount, platform: renderPlatform,

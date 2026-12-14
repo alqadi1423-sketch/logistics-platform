@@ -2399,3 +2399,304 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
+  /merchants/{merchantId}/customer-addresses:
+    get:
+      summary: Customer address book (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Customer address book (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/customer-addresses/{addressId}:
+    post:
+      summary: Update/delete saved address (delete manager only)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Update/delete saved address (delete manager only)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/customer-addresses/{addressId}/orders:
+    post:
+      summary: Create order from saved address snapshot
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/recurring-templates:
+    get:
+      summary: Recurring order templates (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Recurring order templates (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/recurring-templates/generate:
+    post:
+      summary: Generate due recurring orders idempotently
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/recurring-templates/{templateId}:
+    post:
+      summary: Update/delete recurring template
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Update/delete recurring template
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/vehicles:
+    get:
+      summary: Vehicle registry (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Vehicle registry (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/vehicles/{vehicleId}:
+    post:
+      summary: Update/delete vehicle
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Update/delete vehicle
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/driver-shifts:
+    get:
+      summary: Driver shifts/availability calendar (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Driver shifts/availability calendar (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/driver-shifts/{shiftId}:
+    post:
+      summary: Update/delete driver shift
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Update/delete driver shift
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/driver-availability:
+    get:
+      summary: Driver availability now/next shift
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/inbox:
+    get:
+      summary: In-app alert inbox {alerts, unread} (Wave 5)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/inbox/sweep:
+    post:
+      summary: Run SLA/vehicle/cash escalation rules into inbox
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/inbox/{alertId}/ack:
+    post:
+      summary: Acknowledge inbox alert
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/inbox/{alertId}/snooze:
+    post:
+      summary: Snooze inbox alert {minutes}
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/inbox/{alertId}/resolve:
+    post:
+      summary: Resolve inbox alert
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/search:
+    get:
+      summary: Arabic-aware tenant search ?q= (orders/customers/drivers)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/saved-filters:
+    get:
+      summary: Per-user saved filters
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Per-user saved filters
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/saved-filters/{filterId}:
+    delete:
+      summary: Delete own saved filter
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/config-export:
+    get:
+      summary: Export zones/branches CSV + pricing JSON bundle
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/config-import:
+    post:
+      summary: Import config bundle (zone overrides by name)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/data-quality:
+    get:
+      summary: Data-quality report (manager only)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }

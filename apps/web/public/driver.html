@@ -4,13 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>مهامي اليوم — منصة التوصيل</title>
+<meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
+<!-- ui.js in head (no defer): applies stored/system theme before paint -->
+<script src="/ui.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#ordersList">تخطَّ إلى المحتوى</a>
 <div class="driver-shell">
 
   <!-- login -->
-  <main id="loginView" class="hidden u9">
+  <main id="loginView" class="hidden u9" tabindex="-1">
+    <div class="theme-row"><button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button></div>
     <div class="brand u10">
       <span class="mark" data-icon="truck"></span>
       <span><span class="name">منصة التوصيل</span><br>
@@ -49,6 +54,7 @@
           <b id="driverName" class="u15">مهامي اليوم</b>
           <div class="muted" id="driverSub">—</div>
         </div>
+        <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button>
         <button class="icon-btn" id="refreshBtn" type="button"
           title="تحديث المهام" aria-label="تحديث المهام"></button>
         <button class="icon-btn" id="logoutBtn" type="button"
@@ -65,7 +71,7 @@
       <div id="offlineBanner"></div>
     </header>
 
-    <main>
+    <main tabindex="-1">
       <div id="ordersList"></div>
       <div id="doneSection"></div>
 
@@ -100,7 +106,7 @@
 </div>
 
 <div id="sheetRoot"></div>
-<script src="/ui.js" defer></script>
 <script src="/driver.js" defer></script>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

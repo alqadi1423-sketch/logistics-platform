@@ -10,7 +10,7 @@
  */
 const { $, esc, icon, money, num, ago, when, dateOnly, initials, chip, api,
   toast, emptyState, errorState, skeletonRows, wireRetry, busy, fieldError,
-  clearFieldErrors, confirmDialog, promptDialog } = window.UI;
+  clearFieldErrors, confirmDialog, promptDialog, trapTab } = window.UI;
 const STATUS_AR = window.UI.STATUS_AR;
 const QUEUE_KEY = "driverQueue.v1";
 const CONFLICTS_KEY = "driverConflicts.v1";
@@ -154,23 +154,34 @@ async function syncQueue() {
 window.addEventListener("online", () => { syncQueue(); });
 
 /* ================= sheets ================= */
-function closeSheet() { $("sheetRoot").innerHTML = ""; }
+let sheetPrevFocus = null;
+let sheetKeyHandler = null;
+function closeSheet() {
+  $("sheetRoot").innerHTML = "";
+  if (sheetKeyHandler) {
+    document.removeEventListener("keydown", sheetKeyHandler);
+    sheetKeyHandler = null;
+  }
+  if (sheetPrevFocus && sheetPrevFocus.focus) sheetPrevFocus.focus();
+  sheetPrevFocus = null;
+}
 function openSheet(html) {
   closeSheet();
+  sheetPrevFocus = document.activeElement;
   $("sheetRoot").innerHTML =
     '<div class="sheet-wrap"><div class="sheet-backdrop" id="sheetBackdrop"></div>' +
     '<div class="sheet" role="dialog" aria-modal="true">' +
     '<div class="grab"></div>' + html + "</div></div>";
   $("sheetBackdrop").onclick = closeSheet;
-  const onKey = (e) => {
-    if (e.key === "Escape") {
-      closeSheet();
-      document.removeEventListener("keydown", onKey);
-    }
+  sheetKeyHandler = (e) => {
+    if (e.key === "Escape") closeSheet();
+    else trapTab(document.querySelector(".sheet"), e);
   };
-  document.addEventListener("keydown", onKey);
+  document.addEventListener("keydown", sheetKeyHandler);
   const first = document.querySelector(
-    ".sheet input:not([type=file]):not([type=hidden]), .sheet button.btn");
+    ".sheet button:not([disabled]), " +
+    ".sheet input:not([type=file]):not([type=hidden]):not([disabled]), " +
+    ".sheet select:not([disabled]), .sheet textarea:not([disabled])");
   if (first) first.focus();
   return document.querySelector(".sheet");
 }

@@ -4,9 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>منصة التوصيل</title>
+<meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
+<!-- ui.js in head (no defer): applies stored/system theme before paint -->
+<script src="/ui.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#viewRoot">تخطَّ إلى المحتوى</a>
 
 <!-- ======== auth (logged out) ======== -->
 <div id="authView" class="auth-wrap hidden">
@@ -28,8 +32,9 @@
     </div>
   </aside>
 
-  <main class="auth-main">
+  <main class="auth-main" tabindex="-1">
     <div class="auth-card">
+      <div class="theme-row"><button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button></div>
       <div class="brand auth-brand-mobile">
         <span class="mark" data-icon="truck"></span>
         <span><span class="name">منصة التوصيل</span><br>
@@ -38,9 +43,9 @@
       <h1 id="authTitle">أهلًا بعودتك</h1>
       <p class="muted" id="authSub">سجّل الدخول لإدارة طلبات متجرك.</p>
 
-      <div class="auth-tabs" role="tablist">
-        <button id="tabLogin" class="active" type="button">تسجيل الدخول</button>
-        <button id="tabSignup" type="button">متجر جديد</button>
+      <div class="auth-tabs" role="tablist" aria-label="الدخول أو إنشاء حساب">
+        <button id="tabLogin" class="active" type="button" role="tab" aria-selected="true" aria-controls="loginForm">تسجيل الدخول</button>
+        <button id="tabSignup" type="button" role="tab" aria-selected="false" aria-controls="signupForm" tabindex="-1">متجر جديد</button>
       </div>
 
       <!-- login -->
@@ -146,6 +151,7 @@
         <span class="avatar" id="userAvatar">؟</span>
         <span class="who"><b id="userName">—</b><span id="userRole">—</span></span>
       </div>
+      <button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button>
       <button class="icon-btn" id="logoutBtn" type="button" title="تسجيل الخروج" aria-label="تسجيل الخروج"></button>
     </header>
     <main class="content" id="viewRoot" tabindex="-1"></main>
@@ -155,7 +161,7 @@
 </div>
 
 <div id="drawerRoot"></div>
-<script src="/ui.js" defer></script>
 <script src="/app.js" defer></script>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

@@ -4,16 +4,21 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>تتبع طلبك — منصة التوصيل</title>
+<meta name="theme-color" content="#f6f7f9">
 <link rel="stylesheet" href="/style.css">
+<!-- ui.js in head (no defer): applies stored/system theme before paint -->
+<script src="/ui.js"></script>
 </head>
 <body>
-<main class="track-wrap">
+<a class="skip-link" href="#trackBody">تخطَّ إلى المحتوى</a>
+<main class="track-wrap" tabindex="-1">
   <div class="brand u20">
     <span class="mark" data-icon="truck"></span>
     <span><span class="name">منصة التوصيل</span><br>
     <span class="sub">تتبع الطلب</span></span>
   </div>
-  <div class="track-card" id="trackBody">
+  <div class="theme-row u43"><button class="icon-btn theme-toggle" type="button" data-theme-toggle aria-label="التبديل إلى الوضع الداكن" aria-pressed="false"></button></div>
+  <div class="track-card" id="trackBody" tabindex="-1">
     <div class="skeleton u21"></div>
     <div class="skeleton u22"></div>
     <div class="skeleton u23"></div>
@@ -23,7 +28,7 @@
     تحتاج مساعدة؟ تواصل مع المتجر مباشرة.
     واذكر رمز تأكيد الاستلام للمندوب فقط عند استلام طلبك فعليًا.</p>
 </main>
-<script src="/ui.js" defer></script>
 <script src="/track.js" defer></script>
+<div id="toasts" aria-live="polite" aria-atomic="false"></div>
 </body>
 </html>

@@ -39,7 +39,9 @@ test("assets: dashboard split, tight CSP, cache + etag revalidation", async (t) 
   assert.match(csp, /style-src 'self'/);
   const html = await dash.text();
   assert.ok(html.includes('<link rel="stylesheet" href="/style.css">'));
-  assert.ok(html.includes('<script src="/ui.js" defer></script>'));
+  // ui.js loads synchronously in <head> (Wave 5) so the saved
+  // theme applies before first paint; still external, CSP-clean.
+  assert.ok(html.includes('<script src="/ui.js"></script>'));
   assert.ok(html.includes('<script src="/app.js" defer></script>'));
   assert.ok(!html.includes("<style"), "no inline style block");
   assert.ok(!/style="/.test(html), "no inline style attributes");

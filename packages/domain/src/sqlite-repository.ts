@@ -35,6 +35,12 @@ import type {
   Role,
   User,
   Zone,
+  CustomerAddress,
+  RecurringOrderTemplate,
+  DriverShift,
+  Vehicle,
+  InboxAlert,
+  SavedFilter,
 } from "./entities.ts";
 import {
   RepositoryTransactionRunner,
@@ -364,6 +370,54 @@ CREATE TABLE IF NOT EXISTS merchant_branches (
 );
 CREATE INDEX IF NOT EXISTS idx_merchant_branches_merchant
   ON merchant_branches (merchant_id);
+-- Wave 5: customer_addresses (same payload pattern).
+CREATE TABLE IF NOT EXISTS customer_addresses (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_customer_addresses_merchant ON customer_addresses (merchant_id);
+-- Wave 5: recurring_templates (same payload pattern).
+CREATE TABLE IF NOT EXISTS recurring_templates (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recurring_templates_merchant ON recurring_templates (merchant_id);
+-- Wave 5: driver_shifts (same payload pattern).
+CREATE TABLE IF NOT EXISTS driver_shifts (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_shifts_merchant ON driver_shifts (merchant_id);
+-- Wave 5: vehicles (same payload pattern).
+CREATE TABLE IF NOT EXISTS vehicles (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vehicles_merchant ON vehicles (merchant_id);
+-- Wave 5: inbox_alerts (same payload pattern).
+CREATE TABLE IF NOT EXISTS inbox_alerts (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_alerts_merchant ON inbox_alerts (merchant_id);
+-- Wave 5: saved_filters (same payload pattern).
+CREATE TABLE IF NOT EXISTS saved_filters (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_saved_filters_merchant ON saved_filters (merchant_id);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -1868,5 +1922,97 @@ export class SqliteRepository implements Repository {
         )
         .all(merchantId),
     );
+  }
+
+  // ---- Wave 5 collections -------------------------------------------
+  async insertCustomerAddress(entity: CustomerAddress): Promise<void> { this.upsertCustomerAddress(entity); }
+  async updateCustomerAddress(entity: CustomerAddress): Promise<void> { this.upsertCustomerAddress(entity); }
+  async deleteCustomerAddress(id: string): Promise<void> { this.db.prepare("DELETE FROM customer_addresses WHERE id = ?").run(id); }
+  async getCustomerAddress(id: string): Promise<CustomerAddress | null> {
+    return parse<CustomerAddress>(this.db.prepare("SELECT payload FROM customer_addresses WHERE id = ?").get(id));
+  }
+  async listCustomerAddressesByMerchant(merchantId: string): Promise<CustomerAddress[]> {
+    return parseAll<CustomerAddress>(this.db.prepare("SELECT payload FROM customer_addresses WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  async insertRecurringTemplate(entity: RecurringOrderTemplate): Promise<void> { this.upsertRecurringTemplate(entity); }
+  async updateRecurringTemplate(entity: RecurringOrderTemplate): Promise<void> { this.upsertRecurringTemplate(entity); }
+  async deleteRecurringTemplate(id: string): Promise<void> { this.db.prepare("DELETE FROM recurring_templates WHERE id = ?").run(id); }
+  async getRecurringTemplate(id: string): Promise<RecurringOrderTemplate | null> {
+    return parse<RecurringOrderTemplate>(this.db.prepare("SELECT payload FROM recurring_templates WHERE id = ?").get(id));
+  }
+  async listRecurringTemplatesByMerchant(merchantId: string): Promise<RecurringOrderTemplate[]> {
+    return parseAll<RecurringOrderTemplate>(this.db.prepare("SELECT payload FROM recurring_templates WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  async insertDriverShift(entity: DriverShift): Promise<void> { this.upsertDriverShift(entity); }
+  async updateDriverShift(entity: DriverShift): Promise<void> { this.upsertDriverShift(entity); }
+  async deleteDriverShift(id: string): Promise<void> { this.db.prepare("DELETE FROM driver_shifts WHERE id = ?").run(id); }
+  async getDriverShift(id: string): Promise<DriverShift | null> {
+    return parse<DriverShift>(this.db.prepare("SELECT payload FROM driver_shifts WHERE id = ?").get(id));
+  }
+  async listDriverShiftsByMerchant(merchantId: string): Promise<DriverShift[]> {
+    return parseAll<DriverShift>(this.db.prepare("SELECT payload FROM driver_shifts WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  async insertVehicle(entity: Vehicle): Promise<void> { this.upsertVehicle(entity); }
+  async updateVehicle(entity: Vehicle): Promise<void> { this.upsertVehicle(entity); }
+  async deleteVehicle(id: string): Promise<void> { this.db.prepare("DELETE FROM vehicles WHERE id = ?").run(id); }
+  async getVehicle(id: string): Promise<Vehicle | null> {
+    return parse<Vehicle>(this.db.prepare("SELECT payload FROM vehicles WHERE id = ?").get(id));
+  }
+  async listVehiclesByMerchant(merchantId: string): Promise<Vehicle[]> {
+    return parseAll<Vehicle>(this.db.prepare("SELECT payload FROM vehicles WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  async insertInboxAlert(entity: InboxAlert): Promise<void> { this.upsertInboxAlert(entity); }
+  async updateInboxAlert(entity: InboxAlert): Promise<void> { this.upsertInboxAlert(entity); }
+  async deleteInboxAlert(id: string): Promise<void> { this.db.prepare("DELETE FROM inbox_alerts WHERE id = ?").run(id); }
+  async getInboxAlert(id: string): Promise<InboxAlert | null> {
+    return parse<InboxAlert>(this.db.prepare("SELECT payload FROM inbox_alerts WHERE id = ?").get(id));
+  }
+  async listInboxAlertsByMerchant(merchantId: string): Promise<InboxAlert[]> {
+    return parseAll<InboxAlert>(this.db.prepare("SELECT payload FROM inbox_alerts WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  async insertSavedFilter(entity: SavedFilter): Promise<void> { this.upsertSavedFilter(entity); }
+  async updateSavedFilter(entity: SavedFilter): Promise<void> { this.upsertSavedFilter(entity); }
+  async deleteSavedFilter(id: string): Promise<void> { this.db.prepare("DELETE FROM saved_filters WHERE id = ?").run(id); }
+  async getSavedFilter(id: string): Promise<SavedFilter | null> {
+    return parse<SavedFilter>(this.db.prepare("SELECT payload FROM saved_filters WHERE id = ?").get(id));
+  }
+  async listSavedFiltersByMerchant(merchantId: string): Promise<SavedFilter[]> {
+    return parseAll<SavedFilter>(this.db.prepare("SELECT payload FROM saved_filters WHERE merchant_id = ? ORDER BY seq").all(merchantId));
+  }
+  private upsertCustomerAddress(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO customer_addresses (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
+  }
+  private upsertRecurringTemplate(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO recurring_templates (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
+  }
+  private upsertDriverShift(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO driver_shifts (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
+  }
+  private upsertVehicle(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO vehicles (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
+  }
+  private upsertInboxAlert(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO inbox_alerts (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
+  }
+  private upsertSavedFilter(entity: { id: string; merchantId: string }): void {
+    this.db.prepare(
+      `INSERT INTO saved_filters (id, merchant_id, payload) VALUES (?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET merchant_id = excluded.merchant_id, payload = excluded.payload`,
+    ).run(entity.id, entity.merchantId, payloadOf(entity));
   }
 }

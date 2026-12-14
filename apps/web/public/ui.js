@@ -40,6 +40,9 @@ window.UI = (() => {
     chev: '<path d="M9 6l6 6-6 6"/>',
     undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
     eye: '<path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+    moon: '<path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5z"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.5 4.5l1.4 1.4M18.1 18.1l1.4 1.4M19.5 4.5l-1.4 1.4M5.9 18.1l-1.4 1.4"/>',
+    bell: '<path d="M18 9a6 6 0 1 0-12 0c0 6-2.5 7-2.5 7h17S18 15 18 9z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>',
     download: '<path d="M12 3v12M6 10l6 6 6-6"/><path d="M4 21h16"/>',
     upload: '<path d="M12 15V3M6 8l6-6 6 6"/><path d="M4 21h16"/>',
   };
@@ -47,6 +50,131 @@ window.UI = (() => {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     (ICONS[name] || "") + "</svg>";
+
+  /* ---------- theme (dark mode) ----------
+     ui.js loads in <head> (no defer) so the stored choice is on
+     <html data-theme> before first paint; with no stored choice
+     the OS prefers-color-scheme decides (CSS media query too,
+     so the tracking page themes even before this runs). */
+  const THEME_KEY = "logistics.theme.v1";
+  const systemDark = () =>
+    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  function storedTheme() {
+    try {
+      const v = localStorage.getItem(THEME_KEY);
+      return v === "dark" || v === "light" ? v : null;
+    } catch { return null; }
+  }
+  const currentTheme = () =>
+    document.documentElement.getAttribute("data-theme") ||
+    (systemDark() ? "dark" : "light");
+  function applyTheme(theme, persist) {
+    document.documentElement.setAttribute("data-theme", theme);
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, theme); } catch {}
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content",
+      theme === "dark" ? "#0f141b" : "#f6f7f9");
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      const dark = theme === "dark";
+      btn.innerHTML = icon(dark ? "sun" : "moon");
+      btn.setAttribute("aria-pressed", String(dark));
+      btn.setAttribute("aria-label",
+        dark ? "التبديل إلى الوضع الفاتح" : "التبديل إلى الوضع الداكن");
+      btn.title = dark ? "الوضع الفاتح" : "الوضع الداكن";
+    });
+  }
+  applyTheme(storedTheme() || (systemDark() ? "dark" : "light"), false);
+  window.matchMedia("(prefers-color-scheme: dark)")
+    .addEventListener("change", (e) => {
+      if (!storedTheme()) applyTheme(e.matches ? "dark" : "light", false);
+    });
+  function wireThemeToggles() {
+    document.querySelectorAll("[data-theme-toggle]").forEach((btn) => {
+      if (btn._themeWired) return;
+      btn._themeWired = true;
+      btn.onclick = () =>
+        applyTheme(currentTheme() === "dark" ? "light" : "dark", true);
+    });
+    applyTheme(currentTheme(), false);
+  }
+
+  /* ---------- focus helpers (dialogs, drawer, sheets) ---------- */
+  const FOCUSABLE = "a[href],button:not([disabled])," +
+    "input:not([type=hidden]):not([disabled])," +
+    "select:not([disabled]),textarea:not([disabled])," +
+    "[tabindex]:not([tabindex='-1'])";
+  function focusFirst(container) {
+    const first = container.querySelector(
+      "input:not([type=hidden]):not([type=checkbox]):not([type=file])," +
+      "select,textarea") ||
+      container.querySelector("button.btn.secondary") ||
+      container.querySelector(FOCUSABLE);
+    if (first) first.focus();
+    return first;
+  }
+  /* Keep Tab inside an open dialog/drawer/sheet. */
+  function trapTab(container, e) {
+    if (e.key !== "Tab") return;
+    const items = [...container.querySelectorAll(FOCUSABLE)]
+      .filter((el) => el.offsetParent !== null || el === document.activeElement);
+    if (!items.length) { e.preventDefault(); return; }
+    const first = items[0], last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault(); last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault(); first.focus();
+    }
+  }
+  /* Arrow-key navigation for tablists (RTL-aware), Home/End,
+     roving tabindex; activate(tab) runs on selection. */
+  function wireTabs(container, activate) {
+    if (!container) return;
+    const tabs = [...container.querySelectorAll("[role='tab']")];
+    const sync = () => tabs.forEach((t) => {
+      const active = t.classList.contains("active");
+      t.setAttribute("aria-selected", String(active));
+      t.tabIndex = active ? 0 : -1;
+    });
+    sync();
+    container.addEventListener("keydown", (e) => {
+      const i = tabs.indexOf(document.activeElement);
+      if (i < 0) return;
+      const rtl = document.documentElement.dir === "rtl";
+      const nextKey = rtl ? "ArrowLeft" : "ArrowRight";
+      const prevKey = rtl ? "ArrowRight" : "ArrowLeft";
+      let j = null;
+      if (e.key === nextKey) j = (i + 1) % tabs.length;
+      else if (e.key === prevKey) j = (i - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") j = 0;
+      else if (e.key === "End") j = tabs.length - 1;
+      if (j === null) return;
+      e.preventDefault();
+      tabs[j].focus();
+      activate(tabs[j]);
+      sync();
+    });
+  }
+  /* Skip-to-content: focus the first visible <main>. */
+  function wireSkipLinks() {
+    document.querySelectorAll(".skip-link").forEach((link) => {
+      link.addEventListener("click", (e) => {
+        const main = [...document.querySelectorAll("main")]
+          .find((m) => !m.closest(".hidden") && m.offsetParent !== null) ||
+          document.querySelector("main");
+        if (!main) return;
+        e.preventDefault();
+        if (!main.hasAttribute("tabindex")) main.setAttribute("tabindex", "-1");
+        main.focus({ preventScroll: false });
+        main.scrollIntoView();
+      });
+    });
+  }
+  document.addEventListener("DOMContentLoaded", () => {
+    wireThemeToggles();
+    wireSkipLinks();
+  });
 
   /* ---------- formatting ---------- */
   const money = (minor) =>
@@ -127,11 +255,13 @@ window.UI = (() => {
     if (!host) {
       host = document.createElement("div");
       host.id = "toasts";
-      host.setAttribute("aria-live", "polite");
       document.body.appendChild(host);
     }
+    host.setAttribute("aria-live", "polite");
+    host.setAttribute("aria-atomic", "false");
     const el = document.createElement("div");
     el.className = "toast " + (ok ? "ok" : "err");
+    el.setAttribute("role", ok ? "status" : "alert");
     el.innerHTML = icon(ok ? "check" : "alert") +
       '<div class="toast-body"></div>';
     el.querySelector(".toast-body").textContent = text;
@@ -147,22 +277,27 @@ window.UI = (() => {
     wrap.id = "modalWrap";
     wrap.innerHTML = '<div class="modal' + (wide ? " wide" : "") +
       '" role="dialog" aria-modal="true">' + html + "</div>";
+    const heading = wrap.querySelector("h2");
+    if (heading) {
+      if (!heading.id) heading.id = "dlgTitle";
+      wrap.querySelector(".modal")
+        .setAttribute("aria-labelledby", heading.id);
+    }
     document.body.appendChild(wrap);
     const prevFocus = document.activeElement;
     wrap.addEventListener("mousedown", (e) => {
       if (e.target === wrap) closeModal();
     });
-    const onKey = (e) => { if (e.key === "Escape") closeModal(); };
+    const onKey = (e) => {
+      if (e.key === "Escape") closeModal();
+      else trapTab(wrap, e);
+    };
     document.addEventListener("keydown", onKey);
     wrap._cleanup = () => {
       document.removeEventListener("keydown", onKey);
       if (prevFocus && prevFocus.focus) prevFocus.focus();
     };
-    const first = wrap.querySelector(
-      "input:not([type=hidden]):not([type=checkbox]),select,textarea") ||
-      wrap.querySelector("button.btn.secondary") ||
-      wrap.querySelector("button.btn");
-    if (first) first.focus();
+    focusFirst(wrap);
     return wrap;
   }
   function closeModal() {
@@ -296,5 +431,7 @@ window.UI = (() => {
     openModal, closeModal, confirmDialog, promptDialog, secretDialog,
     emptyState, errorState, skeletonRows, wireRetry, busy,
     fieldError, clearFieldErrors,
+    applyTheme, currentTheme, wireThemeToggles,
+    focusFirst, trapTab, wireTabs, wireSkipLinks,
   };
 })();

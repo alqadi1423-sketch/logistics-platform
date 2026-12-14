@@ -58,6 +58,15 @@ import type {
   WebhookEndpointView,
   WebhookEventType,
   Zone,
+  CustomerAddress,
+  RecurringOrderTemplate,
+  RecurringOrderPayload,
+  RecurrenceCadence,
+  DriverShift,
+  DriverShiftStatus,
+  Vehicle,
+  InboxAlert,
+  SavedFilter,
 } from "./entities.ts";
 import {
   API_KEY_SCOPES,
@@ -395,6 +404,71 @@ export interface CreateOrderInput {
   zoneId?: string | null;
   /** Wave 4: optional merchant branch; validated tenant-scoped. */
   branchId?: string | null;
+  /** Wave 5 provenance (address book / recurring template). */
+  customerAddressId?: string | null;
+  recurringTemplateId?: string | null;
+}
+
+// ---- Wave 5 input/result types ---------------------------------------
+export interface CustomerAddressInput {
+  label: string; customerName: string; customerPhone: string;
+  address: string; city?: string | null; zoneId?: string | null;
+  location?: GeoPoint | null; notes?: string | null; active?: boolean;
+}
+export interface RecurringTemplateInput {
+  name: string; active?: boolean; cadence: RecurrenceCadence;
+  intervalCount?: number; nextRunAt: string; endsAt?: string | null;
+  order: CreateOrderInput;
+}
+export interface RecurringGenerationResult {
+  generated: { templateId: string; orderId: string; occurrence: string }[];
+  skippedExisting: number; templatesDue: number;
+}
+export interface VehicleInput {
+  plate: string; label: string; type?: string | null;
+  capacityKg?: number | null; capacityOrders?: number | null;
+  maintenanceDueAt?: string | null; insuranceDueAt?: string | null;
+  active?: boolean; assignedDriverId?: string | null;
+}
+export interface DriverShiftInput {
+  driverId: string; vehicleId?: string | null;
+  startsAt: string; endsAt: string;
+  status?: DriverShiftStatus; note?: string | null;
+}
+export interface DriverAvailability {
+  driverId: string; driverName: string; active: boolean;
+  onShiftNow: boolean; currentShift: DriverShift | null;
+  nextShift: DriverShift | null; hasCalendar: boolean;
+}
+export interface InboxSweepResult {
+  created: number; resolved: number; alerts: InboxAlert[]; unread: number;
+}
+export interface SearchResult {
+  type: "order" | "customer" | "driver"; id: string; score: number;
+  title: string; subtitle: string; status: string;
+}
+export interface MerchantConfigBundle {
+  format: "logistics-config/v1"; exportedAt: string;
+  zonesCsv: string; branchesCsv: string;
+  pricing: {
+    enabled: boolean; currency: string;
+    deliveryFee: unknown; driverPay: unknown; zoneOverridesByName: true;
+  } | null;
+}
+export interface ConfigImportResult {
+  zonesCreated: number; zonesUpdated: number;
+  branchesCreated: number; branchesUpdated: number;
+  pricingImported: boolean;
+}
+export interface DataQualityReport {
+  generatedAt: string;
+  ordersMissingDropoffCoords: number; ordersMissingZone: number;
+  ordersMissingBranch: number; addressesMissingCoords: number;
+  addressesMissingZone: number;
+  duplicateCustomerPhones: { phoneSuffix: string; addressIds: string[]; labels: string[] }[];
+  driversWithoutPhone: number; driversWithoutZones: number;
+  inactiveZonesReferenced: string[]; vehiclesMaintenanceOverdue: string[];
+  openOrders: number; totalOrders: number;
 }
 
 
@@ -1174,6 +1248,26 @@ export class LogisticsService {
       "createBranch",
       "updateBranch",
       "deleteBranch",
+      // Wave 5 mutations.
+      "createCustomerAddress",
+      "updateCustomerAddress",
+      "deleteCustomerAddress",
+      "createRecurringTemplate",
+      "updateRecurringTemplate",
+      "deleteRecurringTemplate",
+      "createVehicle",
+      "updateVehicle",
+      "deleteVehicle",
+      "createDriverShift",
+      "updateDriverShift",
+      "deleteDriverShift",
+      "sweepInboxAlerts",
+      "acknowledgeInboxAlert",
+      "snoozeInboxAlert",
+      "resolveInboxAlert",
+      "createSavedFilter",
+      "deleteSavedFilter",
+      "importMerchantConfig",
     ] as const;
     const queueOnly = [
       // deliverOrder manages its own transactions (G-08): a failed
@@ -1202,6 +1296,10 @@ export class LogisticsService {
       "recordInvoicePayment",
       "voidInvoice",
       "createCreditNote",
+      // Wave 5: plan enforcement commits separately, generation
+      // itself is one transaction (see generateRecurringOrders).
+      "generateRecurringOrders",
+      "createOrderFromAddress",
     ] as const;
     for (const name of transactional) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -1798,6 +1896,8 @@ export class LogisticsService {
       weightGrams: input.weightGrams ?? null,
       codAmountMinor,
       ...validateScheduling(input),
+      customerAddressId: optionalText(input.customerAddressId, "customerAddressId", 128),
+      recurringTemplateId: optionalText(input.recurringTemplateId, "recurringTemplateId", 128),
     };
   }
 
@@ -2061,6 +2161,87 @@ export class LogisticsService {
           details: { zoneId: order.zoneId, driverId: driver.id },
         },
       );
+    }
+    // Wave 5 shift/vehicle guards (proposal, opt-in calendar):
+    // a driver with a live calendar must be on a scheduled shift
+    // now; no calendar (or only stale shifts) stays assignable so
+    // existing merchants are never locked out.
+    const nowMs = Date.parse(this.now());
+    const shifts = (
+      await this.repo.listDriverShiftsByMerchant(merchantId)
+    ).filter((s) => s.driverId === driver.id && s.status === "scheduled");
+    const liveCalendar = shifts.some(
+      (s) => Date.parse(s.endsAt) > nowMs - 24 * 3600_000,
+    );
+    if (liveCalendar) {
+      const current = shifts.find(
+        (s) => Date.parse(s.startsAt) <= nowMs && nowMs < Date.parse(s.endsAt),
+      );
+      if (!current) {
+        throw new DomainError(
+          "DRIVER_OFF_SHIFT",
+          "Driver is not on a scheduled shift now",
+          {
+            messageAr: "المندوب ليس في وردية مجدولة الآن.",
+            details: { driverId: driver.id },
+          },
+        );
+      }
+      if (current.vehicleId) {
+        const vehicle = await this.repo.getVehicle(current.vehicleId);
+        if (vehicle && vehicle.merchantId === merchantId) {
+          if (!vehicle.active) {
+            throw new DomainError("VEHICLE_INACTIVE", "Shift vehicle is inactive", {
+              messageAr: "مركبة الوردية غير مفعلة.",
+              details: { vehicleId: vehicle.id },
+            });
+          }
+          if (
+            vehicle.maintenanceDueAt !== null &&
+            Date.parse(vehicle.maintenanceDueAt) < nowMs
+          ) {
+            throw new DomainError(
+              "VEHICLE_MAINTENANCE_OVERDUE",
+              "Shift vehicle maintenance is overdue",
+              {
+                messageAr: "صيانة مركبة الوردية متأخرة.",
+                details: { vehicleId: vehicle.id },
+              },
+            );
+          }
+          if (
+            vehicle.capacityKg !== null &&
+            order.weightGrams !== null &&
+            order.weightGrams > vehicle.capacityKg * 1000
+          ) {
+            throw new DomainError(
+              "VEHICLE_OVERWEIGHT",
+              "Order weight exceeds vehicle capacity",
+              {
+                messageAr: "وزن الطلب يتجاوز سعة المركبة.",
+                details: { vehicleId: vehicle.id, capacityKg: vehicle.capacityKg },
+              },
+            );
+          }
+          if (vehicle.capacityOrders !== null) {
+            const orders = await this.repo.listOrdersByMerchant(merchantId);
+            const active = orders.filter(
+              (c) => c.id !== order.id && c.driverId === driver.id &&
+                ACTIVE_ORDER_STATUSES.includes(c.status),
+            ).length;
+            if (active >= vehicle.capacityOrders) {
+              throw new DomainError(
+                "VEHICLE_AT_CAPACITY",
+                "Vehicle order capacity reached",
+                {
+                  messageAr: "وصلت المركبة إلى حد طلباتها.",
+                  details: { vehicleId: vehicle.id, capacityOrders: vehicle.capacityOrders },
+                },
+              );
+            }
+          }
+        }
+      }
     }
     const max = driver.maxActiveOrders ?? null;
     if (max !== null) {
@@ -11067,6 +11248,1217 @@ export class LogisticsService {
     return this.reactivateSubscriptionInternal(actor, merchantId);
   }
 
+  // ---- Wave 5: address book + recurring orders -----------------------
+
+  private async requireStaffOrManager(
+    actorId: string,
+    merchantId: string,
+  ): Promise<User> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError("Only merchant manager/staff can do this");
+    }
+    return actor;
+  }
+
+  private async requireWave5InMerchant<T extends { merchantId: string }>(
+    entity: T | null,
+    merchantId: string,
+    label: string,
+  ): Promise<T> {
+    if (!entity) throw new NotFoundError(`${label} not found`);
+    if (entity.merchantId !== merchantId) {
+      throw new TenantIsolationError(`${label} belongs to a different merchant`);
+    }
+    return entity;
+  }
+
+  private async validateCustomerAddressInput(
+    merchantId: string,
+    input: CustomerAddressInput,
+  ) {
+    const zoneId = optionalText(input.zoneId, "zoneId", 128);
+    if (zoneId !== null) await this.requireZoneInMerchant(merchantId, zoneId);
+    return {
+      label: requireText(input.label, "label", LIMITS.name),
+      customerName: requireText(input.customerName, "customerName", LIMITS.name),
+      customerPhone: requirePhone(input.customerPhone, "customerPhone"),
+      address: requireText(input.address, "address", LIMITS.address),
+      city: optionalText(input.city, "city", LIMITS.city),
+      zoneId,
+      location: optionalGeoPoint(input.location, "location"),
+      notes: optionalText(input.notes, "notes", LIMITS.note),
+      active: input.active !== false,
+    };
+  }
+
+  async createCustomerAddress(
+    actorId: string,
+    merchantId: string,
+    input: CustomerAddressInput,
+  ): Promise<CustomerAddress> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const fields = await this.validateCustomerAddressInput(merchantId, input);
+    const at = this.now();
+    const entry: CustomerAddress = {
+      id: this.idGen(), merchantId, ...fields, createdAt: at, updatedAt: at,
+    };
+    await this.repo.insertCustomerAddress(entry);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "customer_address_created",
+      orderId: null, driverId: null, amountMinor: null,
+      note: entry.label, at,
+    });
+    return entry;
+  }
+
+  async listCustomerAddresses(
+    actorId: string,
+    merchantId: string,
+    options: { includeInactive?: boolean } = {},
+  ): Promise<CustomerAddress[]> {
+    await this.requireStaffOrManager(actorId, merchantId);
+    const all = await this.repo.listCustomerAddressesByMerchant(merchantId);
+    return options.includeInactive ? all : all.filter((a) => a.active);
+  }
+
+  async updateCustomerAddress(
+    actorId: string,
+    merchantId: string,
+    addressId: string,
+    input: CustomerAddressInput,
+  ): Promise<CustomerAddress> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getCustomerAddress(addressId), merchantId, "Customer address",
+    );
+    const fields = await this.validateCustomerAddressInput(merchantId, input);
+    const updated: CustomerAddress = {
+      ...existing, ...fields, updatedAt: this.now(),
+    };
+    await this.repo.updateCustomerAddress(updated);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "customer_address_updated",
+      orderId: null, driverId: null, amountMinor: null,
+      note: updated.label, at: updated.updatedAt,
+    });
+    return updated;
+  }
+
+  /** Hard delete is safe: orders snapshot address fields at creation. */
+  async deleteCustomerAddress(
+    actorId: string,
+    merchantId: string,
+    addressId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getCustomerAddress(addressId), merchantId, "Customer address",
+    );
+    await this.repo.deleteCustomerAddress(addressId);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "customer_address_deleted",
+      orderId: null, driverId: null, amountMinor: null,
+      note: existing.label, at: this.now(),
+    });
+  }
+
+  /** Creates an order from a saved address (dropoff snapshot). */
+  async createOrderFromAddress(
+    actorId: string,
+    merchantId: string,
+    addressId: string,
+    input: Omit<CreateOrderInput, "customerName" | "customerPhone" | "dropoffAddress"> &
+      Partial<Pick<CreateOrderInput, "customerName" | "customerPhone" | "dropoffAddress">>,
+  ): Promise<Order> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const entry = await this.requireWave5InMerchant(
+      await this.repo.getCustomerAddress(addressId), merchantId, "Customer address",
+    );
+    if (!entry.active) throw new ValidationError("Customer address is inactive");
+    await this.enforceOrderCreationAllowed(actor, merchantId, 1);
+    return this.repo.transaction(() =>
+      this.createOrderInternal(actor, merchantId, {
+        ...input,
+        customerName: input.customerName ?? entry.customerName,
+        customerPhone: input.customerPhone ?? entry.customerPhone,
+        dropoffAddress: input.dropoffAddress ?? entry.address,
+        dropoffLocation: input.dropoffLocation ?? entry.location,
+        zoneId: input.zoneId ?? entry.zoneId,
+        customerAddressId: entry.id,
+      }),
+    );
+  }
+
+  private async validateRecurringTemplateInput(
+    merchantId: string,
+    input: RecurringTemplateInput,
+  ) {
+    if (!["daily", "weekly", "monthly"].includes(input.cadence)) {
+      throw new ValidationError("cadence must be daily, weekly, or monthly");
+    }
+    const intervalCount = input.intervalCount ?? 1;
+    if (!Number.isInteger(intervalCount) || intervalCount < 1 || intervalCount > 365) {
+      throw new ValidationError("intervalCount must be an integer between 1 and 365");
+    }
+    const nextRunAt = optionalTimestamp(input.nextRunAt, "nextRunAt");
+    if (nextRunAt === null) throw new ValidationError("nextRunAt is required");
+    const endsAt = optionalTimestamp(input.endsAt, "endsAt");
+    if (endsAt !== null && Date.parse(endsAt) < Date.parse(nextRunAt)) {
+      throw new ValidationError("endsAt must not be before nextRunAt");
+    }
+    // Reuse full order validation so a template can never hold an
+    // order the create path would reject.
+    const fields = this.validateCreateOrderInput(input.order);
+    if (fields.zoneId !== null) {
+      await this.requireZoneInMerchant(merchantId, fields.zoneId);
+    }
+    if (fields.branchId !== null) {
+      await this.requireBranchInMerchant(merchantId, fields.branchId);
+    }
+    if (fields.customerAddressId !== null) {
+      await this.requireWave5InMerchant(
+        await this.repo.getCustomerAddress(fields.customerAddressId),
+        merchantId, "Customer address",
+      );
+    }
+    return {
+      name: requireText(input.name, "name", LIMITS.name),
+      active: input.active !== false,
+      cadence: input.cadence,
+      intervalCount,
+      nextRunAt,
+      endsAt,
+      order: {
+        customerName: fields.customerName,
+        customerPhone: fields.customerPhone,
+        pickupAddress: fields.pickupAddress,
+        dropoffAddress: fields.dropoffAddress,
+        pickupLocation: fields.pickupLocation,
+        dropoffLocation: fields.dropoffLocation,
+        items: fields.items,
+        weightGrams: fields.weightGrams,
+        codAmountMinor: fields.codAmountMinor,
+        priority: fields.priority,
+        zoneId: fields.zoneId,
+        branchId: fields.branchId,
+        customerAddressId: fields.customerAddressId,
+      } satisfies RecurringOrderPayload,
+    };
+  }
+
+  async createRecurringTemplate(
+    actorId: string,
+    merchantId: string,
+    input: RecurringTemplateInput,
+  ): Promise<RecurringOrderTemplate> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const fields = await this.validateRecurringTemplateInput(merchantId, input);
+    const at = this.now();
+    const template: RecurringOrderTemplate = {
+      id: this.idGen(), merchantId, ...fields,
+      lastGeneratedAt: null, lastGeneratedOrderId: null, generationCount: 0,
+      createdBy: actor.id, createdAt: at, updatedAt: at,
+    };
+    await this.repo.insertRecurringTemplate(template);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "recurring_template_created",
+      orderId: null, driverId: null, amountMinor: null,
+      note: template.name, at,
+    });
+    return template;
+  }
+
+  async listRecurringTemplates(
+    actorId: string,
+    merchantId: string,
+  ): Promise<RecurringOrderTemplate[]> {
+    await this.requireStaffOrManager(actorId, merchantId);
+    return this.repo.listRecurringTemplatesByMerchant(merchantId);
+  }
+
+  async updateRecurringTemplate(
+    actorId: string,
+    merchantId: string,
+    templateId: string,
+    input: RecurringTemplateInput,
+  ): Promise<RecurringOrderTemplate> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getRecurringTemplate(templateId), merchantId, "Recurring template",
+    );
+    const fields = await this.validateRecurringTemplateInput(merchantId, input);
+    const updated: RecurringOrderTemplate = {
+      ...existing, ...fields, updatedAt: this.now(),
+    };
+    await this.repo.updateRecurringTemplate(updated);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "recurring_template_updated",
+      orderId: null, driverId: null, amountMinor: null,
+      note: updated.name, at: updated.updatedAt,
+    });
+    return updated;
+  }
+
+  async deleteRecurringTemplate(
+    actorId: string,
+    merchantId: string,
+    templateId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getRecurringTemplate(templateId), merchantId, "Recurring template",
+    );
+    await this.repo.deleteRecurringTemplate(templateId);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "recurring_template_deleted",
+      orderId: null, driverId: null, amountMinor: null,
+      note: existing.name, at: this.now(),
+    });
+  }
+
+  /**
+   * Generates due recurring orders (Wave 5). Each occurrence is
+   * idempotent via externalRef `recurring:<id>:<occurrenceISO>`
+   * (unique per merchant): re-running the sweep, or crashing after
+   * order creation but before template advance, never duplicates.
+   * Catch-up is capped per template per run (proposal: 31) so a
+   * long-paused template cannot flood the merchant; skipped
+   * occurrences beyond the cap stay due for the next run. Plan
+   * limits are enforced for the whole batch up front.
+   */
+  async generateRecurringOrders(
+    actorId: string,
+    merchantId: string,
+    options: { asOf?: string; maxPerTemplate?: number } = {},
+  ): Promise<RecurringGenerationResult> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const asOf = optionalTimestamp(options.asOf, "asOf") ?? this.now();
+    const cap = options.maxPerTemplate ?? 31;
+    if (!Number.isInteger(cap) || cap < 1 || cap > 366) {
+      throw new ValidationError("maxPerTemplate must be an integer between 1 and 366");
+    }
+    const templates = (
+      await this.repo.listRecurringTemplatesByMerchant(merchantId)
+    ).filter((t) => t.active && Date.parse(t.nextRunAt) <= Date.parse(asOf));
+    // Count occurrences first so plan enforcement sees the batch.
+    const plan: { template: RecurringOrderTemplate; occurrences: string[] }[] = [];
+    let total = 0;
+    for (const template of templates) {
+      const occurrences: string[] = [];
+      let cursor = template.nextRunAt;
+      while (
+        Date.parse(cursor) <= Date.parse(asOf) &&
+        (template.endsAt === null || Date.parse(cursor) <= Date.parse(template.endsAt)) &&
+        occurrences.length < cap
+      ) {
+        occurrences.push(cursor);
+        cursor = advanceRecurrence(cursor, template.cadence, template.intervalCount);
+      }
+      if (occurrences.length > 0) {
+        plan.push({ template, occurrences });
+        total += occurrences.length;
+      }
+    }
+    if (total === 0) return { generated: [], skippedExisting: 0, templatesDue: 0 };
+    await this.enforceOrderCreationAllowed(actor, merchantId, total);
+    return this.repo.transaction(async () => {
+      const generated: { templateId: string; orderId: string; occurrence: string }[] = [];
+      let skippedExisting = 0;
+      for (const { template, occurrences } of plan) {
+        let lastOrderId = template.lastGeneratedOrderId;
+        let created = 0;
+        for (const occurrence of occurrences) {
+          const externalRef = `recurring:${template.id}:${occurrence}`;
+          const existing = await this.repo.getOrderByExternalRef(merchantId, externalRef);
+          if (existing) {
+            skippedExisting += 1;
+            lastOrderId = existing.id;
+            continue;
+          }
+          const order = await this.createOrderInternal(actor, merchantId, {
+            ...template.order,
+            externalRef,
+            recurringTemplateId: template.id,
+          });
+          generated.push({ templateId: template.id, orderId: order.id, occurrence });
+          lastOrderId = order.id;
+          created += 1;
+        }
+        const nextRunAt = advanceRecurrence(
+          occurrences[occurrences.length - 1], template.cadence, template.intervalCount,
+        );
+        await this.repo.updateRecurringTemplate({
+          ...template,
+          nextRunAt,
+          lastGeneratedAt: this.now(),
+          lastGeneratedOrderId: lastOrderId,
+          generationCount: template.generationCount + created,
+          updatedAt: this.now(),
+        });
+      }
+      await this.recordAudit({
+        merchantId, actorId: actor.id, action: "recurring_orders_generated",
+        orderId: null, driverId: null, amountMinor: null,
+        note: `generated=${generated.length} skipped=${skippedExisting}`,
+        at: this.now(),
+      });
+      return { generated, skippedExisting, templatesDue: plan.length };
+    });
+  }
+
+  // ---- Wave 5: vehicles + driver shifts ------------------------------
+
+  private async validateVehicleInput(
+    merchantId: string,
+    input: VehicleInput,
+    excludeId?: string,
+  ) {
+    const plate = requireText(input.plate, "plate", 40);
+    const siblings = await this.repo.listVehiclesByMerchant(merchantId);
+    if (siblings.some((v) => v.id !== excludeId && v.plate.toLowerCase() === plate.toLowerCase())) {
+      throw new ValidationError(`Vehicle plate already exists for this merchant: ${plate}`);
+    }
+    const capacityKg = input.capacityKg ?? null;
+    if (capacityKg !== null && (!Number.isFinite(capacityKg) || capacityKg <= 0 || capacityKg > 100_000)) {
+      throw new ValidationError("capacityKg must be between 0 and 100000");
+    }
+    const capacityOrders = input.capacityOrders ?? null;
+    if (capacityOrders !== null && (!Number.isInteger(capacityOrders) || capacityOrders < 1 || capacityOrders > 1000)) {
+      throw new ValidationError("capacityOrders must be an integer between 1 and 1000");
+    }
+    const assignedDriverId = optionalText(input.assignedDriverId, "assignedDriverId", 128);
+    if (assignedDriverId !== null) {
+      const driver = await this.repo.getDriver(assignedDriverId);
+      if (!driver) throw new NotFoundError(`Driver ${assignedDriverId} not found`);
+      if (driver.merchantId !== merchantId) {
+        throw new TenantIsolationError("Driver belongs to a different merchant");
+      }
+    }
+    return {
+      plate,
+      label: requireText(input.label, "label", LIMITS.name),
+      type: optionalText(input.type, "type", 80),
+      capacityKg,
+      capacityOrders,
+      maintenanceDueAt: optionalTimestamp(input.maintenanceDueAt, "maintenanceDueAt"),
+      insuranceDueAt: optionalTimestamp(input.insuranceDueAt, "insuranceDueAt"),
+      active: input.active !== false,
+      assignedDriverId,
+    };
+  }
+
+  async createVehicle(
+    actorId: string, merchantId: string, input: VehicleInput,
+  ): Promise<Vehicle> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const fields = await this.validateVehicleInput(merchantId, input);
+    const at = this.now();
+    const vehicle: Vehicle = {
+      id: this.idGen(), merchantId, ...fields, createdAt: at, updatedAt: at,
+    };
+    await this.repo.insertVehicle(vehicle);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "vehicle_created",
+      orderId: null, driverId: vehicle.assignedDriverId, amountMinor: null,
+      note: vehicle.plate, at,
+    });
+    return vehicle;
+  }
+
+  async listVehicles(actorId: string, merchantId: string): Promise<Vehicle[]> {
+    await this.requireStaffOrManager(actorId, merchantId);
+    return this.repo.listVehiclesByMerchant(merchantId);
+  }
+
+  async updateVehicle(
+    actorId: string, merchantId: string, vehicleId: string, input: VehicleInput,
+  ): Promise<Vehicle> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getVehicle(vehicleId), merchantId, "Vehicle",
+    );
+    const fields = await this.validateVehicleInput(merchantId, input, vehicleId);
+    const updated: Vehicle = { ...existing, ...fields, updatedAt: this.now() };
+    await this.repo.updateVehicle(updated);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "vehicle_updated",
+      orderId: null, driverId: updated.assignedDriverId, amountMinor: null,
+      note: updated.plate, at: updated.updatedAt,
+    });
+    return updated;
+  }
+
+  async deleteVehicle(
+    actorId: string, merchantId: string, vehicleId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getVehicle(vehicleId), merchantId, "Vehicle",
+    );
+    const shifts = await this.repo.listDriverShiftsByMerchant(merchantId);
+    if (shifts.some((s) => s.vehicleId === vehicleId && s.status === "scheduled")) {
+      throw new ValidationError(
+        "Vehicle is referenced by scheduled shifts; cancel them or deactivate the vehicle instead",
+      );
+    }
+    await this.repo.deleteVehicle(vehicleId);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "vehicle_deleted",
+      orderId: null, driverId: null, amountMinor: null,
+      note: existing.plate, at: this.now(),
+    });
+  }
+
+  private async validateShiftInput(
+    merchantId: string,
+    input: DriverShiftInput,
+    excludeId?: string,
+  ) {
+    const driver = await this.repo.getDriver(input.driverId);
+    if (!driver) throw new NotFoundError(`Driver ${input.driverId} not found`);
+    if (driver.merchantId !== merchantId) {
+      throw new TenantIsolationError("Driver belongs to a different merchant");
+    }
+    const startsAt = optionalTimestamp(input.startsAt, "startsAt");
+    const endsAt = optionalTimestamp(input.endsAt, "endsAt");
+    if (startsAt === null || endsAt === null) {
+      throw new ValidationError("startsAt and endsAt are required");
+    }
+    if (Date.parse(endsAt) <= Date.parse(startsAt)) {
+      throw new ValidationError("endsAt must be after startsAt");
+    }
+    if (Date.parse(endsAt) - Date.parse(startsAt) > 7 * 24 * 3600_000) {
+      throw new ValidationError("A shift may not exceed 7 days");
+    }
+    const status = input.status ?? "scheduled";
+    if (!["scheduled", "off", "cancelled"].includes(status)) {
+      throw new ValidationError("status must be scheduled, off, or cancelled");
+    }
+    const vehicleId = optionalText(input.vehicleId, "vehicleId", 128);
+    if (vehicleId !== null) {
+      const vehicle = await this.requireWave5InMerchant(
+        await this.repo.getVehicle(vehicleId), merchantId, "Vehicle",
+      );
+      if (status === "scheduled") {
+        if (!vehicle.active) throw new ValidationError("Vehicle is inactive");
+        if (
+          vehicle.maintenanceDueAt !== null &&
+          Date.parse(vehicle.maintenanceDueAt) < Date.parse(startsAt)
+        ) {
+          throw new ValidationError(
+            "Vehicle maintenance is overdue before this shift starts",
+          );
+        }
+      }
+    }
+    if (status === "scheduled") {
+      const siblings = await this.repo.listDriverShiftsByMerchant(merchantId);
+      const overlap = siblings.some(
+        (s) =>
+          s.id !== excludeId &&
+          s.driverId === input.driverId &&
+          s.status === "scheduled" &&
+          Date.parse(s.startsAt) < Date.parse(endsAt) &&
+          Date.parse(startsAt) < Date.parse(s.endsAt),
+      );
+      if (overlap) {
+        throw new ValidationError("Driver already has a scheduled shift overlapping this window");
+      }
+      if (vehicleId !== null) {
+        const vehicleBusy = siblings.some(
+          (s) =>
+            s.id !== excludeId &&
+            s.vehicleId === vehicleId &&
+            s.status === "scheduled" &&
+            Date.parse(s.startsAt) < Date.parse(endsAt) &&
+            Date.parse(startsAt) < Date.parse(s.endsAt),
+        );
+        if (vehicleBusy) {
+          throw new ValidationError("Vehicle is already booked in an overlapping shift");
+        }
+      }
+    }
+    return {
+      driverId: input.driverId, vehicleId, startsAt, endsAt, status,
+      note: optionalText(input.note, "note", LIMITS.note),
+    };
+  }
+
+  async createDriverShift(
+    actorId: string, merchantId: string, input: DriverShiftInput,
+  ): Promise<DriverShift> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const fields = await this.validateShiftInput(merchantId, input);
+    const at = this.now();
+    const shift: DriverShift = {
+      id: this.idGen(), merchantId, ...fields, createdAt: at, updatedAt: at,
+    };
+    await this.repo.insertDriverShift(shift);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "driver_shift_created",
+      orderId: null, driverId: shift.driverId, amountMinor: null,
+      note: `${shift.startsAt}..${shift.endsAt}`, at,
+    });
+    return shift;
+  }
+
+  async listDriverShifts(
+    actorId: string,
+    merchantId: string,
+    options: { driverId?: string; from?: string; to?: string } = {},
+  ): Promise<DriverShift[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    let shifts = await this.repo.listDriverShiftsByMerchant(merchantId);
+    if (actor.role === "driver") {
+      const driver = await this.repo.getDriverByUserId(actor.id);
+      shifts = shifts.filter((s) => s.driverId === driver?.id);
+    }
+    if (options.driverId !== undefined) {
+      shifts = shifts.filter((s) => s.driverId === options.driverId);
+    }
+    const from = optionalTimestamp(options.from, "from");
+    const to = optionalTimestamp(options.to, "to");
+    if (from !== null) shifts = shifts.filter((s) => Date.parse(s.endsAt) > Date.parse(from));
+    if (to !== null) shifts = shifts.filter((s) => Date.parse(s.startsAt) < Date.parse(to));
+    return shifts.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+  }
+
+  async updateDriverShift(
+    actorId: string, merchantId: string, shiftId: string, input: DriverShiftInput,
+  ): Promise<DriverShift> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getDriverShift(shiftId), merchantId, "Driver shift",
+    );
+    const fields = await this.validateShiftInput(merchantId, input, shiftId);
+    const updated: DriverShift = { ...existing, ...fields, updatedAt: this.now() };
+    await this.repo.updateDriverShift(updated);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "driver_shift_updated",
+      orderId: null, driverId: updated.driverId, amountMinor: null,
+      note: updated.status, at: updated.updatedAt,
+    });
+    return updated;
+  }
+
+  async deleteDriverShift(
+    actorId: string, merchantId: string, shiftId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const existing = await this.requireWave5InMerchant(
+      await this.repo.getDriverShift(shiftId), merchantId, "Driver shift",
+    );
+    await this.repo.deleteDriverShift(shiftId);
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "driver_shift_deleted",
+      orderId: null, driverId: existing.driverId, amountMinor: null,
+      note: null, at: this.now(),
+    });
+  }
+
+  /** Availability view: who is on shift now / next shift per driver. */
+  async driverAvailability(
+    actorId: string, merchantId: string,
+  ): Promise<DriverAvailability[]> {
+    await this.requireStaffOrManager(actorId, merchantId);
+    const nowMs = Date.parse(this.now());
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const shifts = await this.repo.listDriverShiftsByMerchant(merchantId);
+    return drivers.map((driver) => {
+      const mine = shifts
+        .filter((s) => s.driverId === driver.id && s.status === "scheduled")
+        .sort((a, b) => a.startsAt.localeCompare(b.startsAt));
+      const current = mine.find(
+        (s) => Date.parse(s.startsAt) <= nowMs && nowMs < Date.parse(s.endsAt),
+      ) ?? null;
+      const next = mine.find((s) => Date.parse(s.startsAt) > nowMs) ?? null;
+      return {
+        driverId: driver.id, driverName: driver.name, active: driver.active,
+        onShiftNow: current !== null,
+        currentShift: current, nextShift: next,
+        hasCalendar: mine.length > 0,
+      };
+    });
+  }
+
+  // ---- Wave 5: SLA escalation inbox ----------------------------------
+
+  /**
+   * Rule sweep into the in-app inbox (Wave 5). Internal only — no
+   * external channel. Idempotent by dedupeKey among live alerts;
+   * alerts whose condition cleared are auto-resolved. Thresholds
+   * are proposals (owner policy), overridable per run.
+   */
+  async sweepInboxAlerts(
+    actorId: string,
+    merchantId: string,
+    options: {
+      slaAtRiskMinutes?: number;
+      stuckHours?: number;
+      vehicleDueDays?: number;
+      driverCashThresholdMinor?: number;
+    } = {},
+  ): Promise<InboxSweepResult> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const atRiskMs = (options.slaAtRiskMinutes ?? 60) * 60_000;
+    const stuckMs = (options.stuckHours ?? DEFAULT_STUCK_THRESHOLD_HOURS) * 3600_000;
+    const vehicleDueMs = (options.vehicleDueDays ?? 14) * 24 * 3600_000;
+    const cashThreshold = options.driverCashThresholdMinor ?? 100_000;
+    for (const [name, value] of Object.entries({
+      slaAtRiskMinutes: options.slaAtRiskMinutes,
+      stuckHours: options.stuckHours,
+      vehicleDueDays: options.vehicleDueDays,
+      driverCashThresholdMinor: options.driverCashThresholdMinor,
+    })) {
+      if (value !== undefined && (!Number.isFinite(value) || value < 0)) {
+        throw new ValidationError(`${name} must be a non-negative number`);
+      }
+    }
+    const now = this.now();
+    const nowMs = Date.parse(now);
+    const desired = new Map<string, Omit<InboxAlert,
+      "id" | "merchantId" | "status" | "acknowledgedBy" | "acknowledgedAt" |
+      "snoozedUntil" | "resolvedAt" | "createdAt" | "updatedAt">>();
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const terminal = ["delivered", "returned", "cancelled"];
+    for (const order of orders) {
+      if (terminal.includes(order.status)) continue;
+      const label = order.orderNumber ? `#${order.orderNumber}` : order.id;
+      if (order.slaDueAt) {
+        const due = Date.parse(order.slaDueAt);
+        if (due < nowMs) {
+          desired.set(`sla_breach:${order.id}`, {
+            kind: "sla_breach", severity: "critical",
+            title: `تجاوز SLA للطلب ${label}`,
+            body: `الموعد ${order.slaDueAt} والحالة ${order.status}`,
+            orderId: order.id, driverId: order.driverId,
+            dedupeKey: `sla_breach:${order.id}`,
+          });
+        } else if (due - nowMs <= atRiskMs) {
+          desired.set(`sla_at_risk:${order.id}`, {
+            kind: "sla_at_risk", severity: "warning",
+            title: `طلب ${label} يقترب من موعد SLA`,
+            body: `الموعد ${order.slaDueAt} والحالة ${order.status}`,
+            orderId: order.id, driverId: order.driverId,
+            dedupeKey: `sla_at_risk:${order.id}`,
+          });
+        }
+      }
+      if (nowMs - Date.parse(order.updatedAt) > stuckMs) {
+        desired.set(`stuck_order:${order.id}`, {
+          kind: "stuck_order", severity: "warning",
+          title: `طلب ${label} عالق`,
+          body: `آخر تحديث ${order.updatedAt} والحالة ${order.status}`,
+          orderId: order.id, driverId: order.driverId,
+          dedupeKey: `stuck_order:${order.id}`,
+        });
+      }
+    }
+    for (const vehicle of await this.repo.listVehiclesByMerchant(merchantId)) {
+      if (!vehicle.active) continue;
+      const checks = [
+        ["vehicle_maintenance_due", vehicle.maintenanceDueAt, "صيانة"] as const,
+        ["vehicle_insurance_due", vehicle.insuranceDueAt, "تأمين"] as const,
+      ];
+      for (const [kind, dueAt, labelAr] of checks) {
+        if (dueAt && Date.parse(dueAt) - nowMs <= vehicleDueMs) {
+          const overdue = Date.parse(dueAt) < nowMs;
+          desired.set(`${kind}:${vehicle.id}`, {
+            kind, severity: overdue ? "critical" : "warning",
+            title: `${labelAr} المركبة ${vehicle.plate} ${overdue ? "متأخر" : "قريب"}`,
+            body: `الاستحقاق ${dueAt}`,
+            orderId: null, driverId: vehicle.assignedDriverId,
+            dedupeKey: `${kind}:${vehicle.id}`,
+          });
+        }
+      }
+    }
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    for (const driver of drivers) {
+      const summary = await this.driverCodSummary(actorId, merchantId, driver.id);
+      if (summary.outstandingMinor > cashThreshold) {
+        desired.set(`driver_cash_high:${driver.id}`, {
+          kind: "driver_cash_high", severity: "warning",
+          title: `نقد مرتفع مع المندوب ${driver.name}`,
+          body: `المستحق ${summary.outstandingMinor} هللة يتجاوز الحد ${cashThreshold}`,
+          orderId: null, driverId: driver.id,
+          dedupeKey: `driver_cash_high:${driver.id}`,
+        });
+      }
+    }
+    const existing = await this.repo.listInboxAlertsByMerchant(merchantId);
+    const liveByKey = new Map(
+      existing.filter((a) => a.status !== "resolved").map((a) => [a.dedupeKey, a]),
+    );
+    let created = 0;
+    let resolved = 0;
+    for (const [key, draft] of desired) {
+      const live = liveByKey.get(key);
+      if (!live) {
+        await this.repo.insertInboxAlert({
+          ...draft, id: this.idGen(), merchantId, status: "open",
+          acknowledgedBy: null, acknowledgedAt: null, snoozedUntil: null,
+          resolvedAt: null, createdAt: now, updatedAt: now,
+        });
+        created += 1;
+      } else if (
+        live.status === "snoozed" &&
+        live.snoozedUntil !== null &&
+        Date.parse(live.snoozedUntil) <= nowMs
+      ) {
+        await this.repo.updateInboxAlert({
+          ...live, status: "open", snoozedUntil: null,
+          severity: draft.severity, title: draft.title, body: draft.body,
+          updatedAt: now,
+        });
+      } else if (live.severity !== draft.severity || live.title !== draft.title) {
+        await this.repo.updateInboxAlert({
+          ...live, severity: draft.severity, title: draft.title,
+          body: draft.body, updatedAt: now,
+        });
+      }
+    }
+    for (const alert of existing) {
+      if (alert.status !== "resolved" && !desired.has(alert.dedupeKey)) {
+        await this.repo.updateInboxAlert({
+          ...alert, status: "resolved", resolvedAt: now, updatedAt: now,
+        });
+        resolved += 1;
+      }
+    }
+    const alerts = await this.listInboxAlerts(actorId, merchantId);
+    return { created, resolved, ...alerts };
+  }
+
+  async listInboxAlerts(
+    actorId: string,
+    merchantId: string,
+    options: { includeResolved?: boolean } = {},
+  ): Promise<{ alerts: InboxAlert[]; unread: number }> {
+    await this.requireStaffOrManager(actorId, merchantId);
+    const nowMs = Date.parse(this.now());
+    let alerts = await this.repo.listInboxAlertsByMerchant(merchantId);
+    if (!options.includeResolved) {
+      alerts = alerts.filter((a) => a.status !== "resolved");
+    }
+    const severityRank = { critical: 0, warning: 1, info: 2 } as const;
+    alerts.sort(
+      (a, b) =>
+        severityRank[a.severity] - severityRank[b.severity] ||
+        b.createdAt.localeCompare(a.createdAt),
+    );
+    const unread = alerts.filter(
+      (a) =>
+        a.status === "open" ||
+        (a.status === "snoozed" &&
+          a.snoozedUntil !== null &&
+          Date.parse(a.snoozedUntil) <= nowMs),
+    ).length;
+    return { alerts, unread };
+  }
+
+  private async mutateInboxAlert(
+    actorId: string,
+    merchantId: string,
+    alertId: string,
+    action: "acknowledge" | "snooze" | "resolve",
+    snoozeMinutes?: number,
+  ): Promise<InboxAlert> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const alert = await this.requireWave5InMerchant(
+      await this.repo.getInboxAlert(alertId), merchantId, "Inbox alert",
+    );
+    if (alert.status === "resolved") {
+      throw new ValidationError("Alert is already resolved");
+    }
+    const at = this.now();
+    let updated: InboxAlert;
+    if (action === "acknowledge") {
+      updated = {
+        ...alert, status: "acknowledged", acknowledgedBy: actor.id,
+        acknowledgedAt: at, snoozedUntil: null, updatedAt: at,
+      };
+    } else if (action === "snooze") {
+      const minutes = snoozeMinutes ?? 60;
+      if (!Number.isFinite(minutes) || minutes <= 0 || minutes > 7 * 24 * 60) {
+        throw new ValidationError("snooze minutes must be between 1 and 10080");
+      }
+      updated = {
+        ...alert, status: "snoozed",
+        snoozedUntil: new Date(Date.parse(at) + minutes * 60_000).toISOString(),
+        updatedAt: at,
+      };
+    } else {
+      updated = { ...alert, status: "resolved", resolvedAt: at, updatedAt: at };
+    }
+    await this.repo.updateInboxAlert(updated);
+    await this.recordAudit({
+      merchantId, actorId: actor.id,
+      action: action === "acknowledge"
+        ? "inbox_alert_acknowledged"
+        : action === "snooze" ? "inbox_alert_snoozed" : "inbox_alert_resolved",
+      orderId: alert.orderId, driverId: alert.driverId, amountMinor: null,
+      note: alert.kind, at,
+    });
+    return updated;
+  }
+
+  async acknowledgeInboxAlert(actorId: string, merchantId: string, alertId: string) {
+    return this.mutateInboxAlert(actorId, merchantId, alertId, "acknowledge");
+  }
+  async snoozeInboxAlert(
+    actorId: string, merchantId: string, alertId: string, minutes?: number,
+  ) {
+    return this.mutateInboxAlert(actorId, merchantId, alertId, "snooze", minutes);
+  }
+  async resolveInboxAlert(actorId: string, merchantId: string, alertId: string) {
+    return this.mutateInboxAlert(actorId, merchantId, alertId, "resolve");
+  }
+
+  // ---- Wave 5: search + saved filters --------------------------------
+
+  /**
+   * Tenant-scoped search over orders/customers/drivers (Wave 5).
+   * Arabic-aware normalization; drivers only ever see own orders
+   * and no customer/driver directory. No tracking token or code
+   * hash is ever included in results.
+   */
+  async searchMerchant(
+    actorId: string,
+    merchantId: string,
+    query: string,
+    options: { limit?: number } = {},
+  ): Promise<SearchResult[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const q = normalizeSearchText(requireText(query, "query", 200));
+    if (q.length === 0) throw new ValidationError("query is required");
+    const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
+    const tokens = q.split(" ").filter(Boolean);
+    const score = (fields: string[]): number => {
+      const hay = fields.map(normalizeSearchText);
+      if (hay.some((h) => h === q)) return 100;
+      if (hay.some((h) => h.startsWith(q))) return 80;
+      if (tokens.every((t) => hay.some((h) => h.includes(t)))) return 60;
+      if (hay.some((h) => h.includes(q))) return 40;
+      return 0;
+    };
+    const results: SearchResult[] = [];
+    let orders = await this.repo.listOrdersByMerchant(merchantId);
+    if (actor.role === "driver") {
+      const driver = await this.repo.getDriverByUserId(actor.id);
+      orders = orders.filter((o) => o.driverId === driver?.id);
+    }
+    for (const order of orders) {
+      const s = score([
+        order.customerName, order.customerPhone, order.dropoffAddress,
+        order.pickupAddress, order.externalRef ?? "",
+        order.orderNumber ? String(order.orderNumber) : "",
+        order.orderNumber ? `#${order.orderNumber}` : "",
+        ...order.items.map((i) => i.description),
+      ]);
+      if (s > 0) {
+        results.push({
+          type: "order", id: order.id, score: s,
+          title: `${order.orderNumber ? `#${order.orderNumber} ` : ""}${order.customerName}`,
+          subtitle: `${order.customerPhone} · ${order.status} · ${order.dropoffAddress}`,
+          status: order.status,
+        });
+      }
+    }
+    if (actor.role !== "driver") {
+      for (const entry of await this.repo.listCustomerAddressesByMerchant(merchantId)) {
+        const s = score([entry.label, entry.customerName, entry.customerPhone, entry.address, entry.city ?? ""]);
+        if (s > 0) {
+          results.push({
+            type: "customer", id: entry.id, score: s,
+            title: entry.customerName,
+            subtitle: `${entry.label} · ${entry.customerPhone} · ${entry.address}`,
+            status: entry.active ? "active" : "inactive",
+          });
+        }
+      }
+      for (const driver of await this.repo.listDriversByMerchant(merchantId)) {
+        const s = score([driver.name, driver.phone, driver.vehicle ?? ""]);
+        if (s > 0) {
+          results.push({
+            type: "driver", id: driver.id, score: s,
+            title: driver.name,
+            subtitle: `${driver.phone}${driver.vehicle ? ` · ${driver.vehicle}` : ""}`,
+            status: driver.active ? "active" : "inactive",
+          });
+        }
+      }
+    }
+    return results
+      .sort((a, b) => b.score - a.score || a.title.localeCompare(b.title))
+      .slice(0, limit);
+  }
+
+  async createSavedFilter(
+    actorId: string,
+    merchantId: string,
+    input: { name: string; query?: string; filters?: Record<string, string> },
+  ): Promise<SavedFilter> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const filters: Record<string, string> = {};
+    for (const [key, value] of Object.entries(input.filters ?? {})) {
+      if (typeof value !== "string" || key.length > 64 || value.length > 200) {
+        throw new ValidationError("filters must be short string pairs");
+      }
+      filters[key] = value;
+    }
+    if (Object.keys(filters).length > 20) {
+      throw new ValidationError("At most 20 filter fields");
+    }
+    const at = this.now();
+    const saved: SavedFilter = {
+      id: this.idGen(), merchantId, userId: actor.id,
+      name: requireText(input.name, "name", LIMITS.name),
+      query: optionalText(input.query, "query", 200) ?? "",
+      filters, createdAt: at, updatedAt: at,
+    };
+    await this.repo.insertSavedFilter(saved);
+    return saved;
+  }
+
+  async listSavedFilters(actorId: string, merchantId: string): Promise<SavedFilter[]> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const all = await this.repo.listSavedFiltersByMerchant(merchantId);
+    return all.filter((f) => f.userId === actor.id);
+  }
+
+  async deleteSavedFilter(
+    actorId: string, merchantId: string, filterId: string,
+  ): Promise<void> {
+    const actor = await this.requireStaffOrManager(actorId, merchantId);
+    const saved = await this.requireWave5InMerchant(
+      await this.repo.getSavedFilter(filterId), merchantId, "Saved filter",
+    );
+    if (saved.userId !== actor.id) {
+      throw new ForbiddenError("Saved filters are private to their owner");
+    }
+    await this.repo.deleteSavedFilter(filterId);
+  }
+
+  // ---- Wave 5: config import/export + data quality -------------------
+
+  /**
+   * Round-trip export of merchant configuration (Wave 5): zones and
+   * branches as CSV, pricing policy as JSON. Import matches by
+   * name/code (zones/branches) and re-validates pricing through the
+   * same policy validators; zone overrides in pricing are remapped
+   * by zone NAME so a bundle moves between merchants safely.
+   */
+  async exportMerchantConfig(
+    actorId: string, merchantId: string,
+  ): Promise<MerchantConfigBundle> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const zones = await this.repo.listZonesByMerchant(merchantId);
+    const branches = await this.repo.listBranchesByMerchant(merchantId);
+    const policy = await this.repo.getPricingPolicyByMerchant(merchantId);
+    const zoneName = new Map(zones.map((z) => [z.id, z.name]));
+    const remap = (overrides: Record<string, number>) =>
+      Object.fromEntries(
+        Object.entries(overrides).map(([zoneId, value]) => [
+          zoneName.get(zoneId) ?? zoneId, value,
+        ]),
+      );
+    return {
+      format: "logistics-config/v1",
+      exportedAt: this.now(),
+      zonesCsv: toCsv(
+        ["name", "description", "active"],
+        zones.map((z) => [z.name, z.description ?? "", z.active ? "true" : "false"]),
+      ),
+      branchesCsv: toCsv(
+        ["name", "code", "address", "city", "phone", "lat", "lng", "active"],
+        branches.map((b) => [
+          b.name, b.code ?? "", b.address ?? "", b.city ?? "", b.phone ?? "",
+          b.location?.lat ?? "", b.location?.lng ?? "", b.active ? "true" : "false",
+        ]),
+      ),
+      pricing: policy
+        ? {
+            enabled: policy.enabled,
+            currency: policy.currency,
+            deliveryFee: {
+              ...policy.deliveryFee,
+              zoneFeeOverrides: remap(policy.deliveryFee.zoneFeeOverrides),
+            },
+            driverPay: {
+              ...policy.driverPay,
+              zonePayOverrides: remap(policy.driverPay.zonePayOverrides),
+            },
+            zoneOverridesByName: true,
+          }
+        : null,
+    };
+  }
+
+  async importMerchantConfig(
+    actorId: string,
+    merchantId: string,
+    bundle: Partial<MerchantConfigBundle>,
+  ): Promise<ConfigImportResult> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const result: ConfigImportResult = {
+      zonesCreated: 0, zonesUpdated: 0,
+      branchesCreated: 0, branchesUpdated: 0, pricingImported: false,
+    };
+    const at = this.now();
+    if (bundle.zonesCsv !== undefined) {
+      const rows = parseConfigCsv(bundle.zonesCsv, ["name", "description", "active"]);
+      const existing = await this.repo.listZonesByMerchant(merchantId);
+      const byName = new Map(existing.map((z) => [z.name.toLowerCase(), z]));
+      for (const row of rows) {
+        const name = requireText(row.name, "zone name", LIMITS.zoneName);
+        const found = byName.get(name.toLowerCase());
+        const zone: Zone = {
+          id: found?.id ?? this.idGen(), merchantId, name,
+          description: optionalText(row.description, "description", LIMITS.zoneDescription),
+          active: row.active !== "false",
+          createdAt: found?.createdAt ?? at, updatedAt: at,
+        };
+        if (found) { await this.repo.updateZone(zone); result.zonesUpdated += 1; }
+        else { await this.repo.insertZone(zone); result.zonesCreated += 1; }
+        byName.set(name.toLowerCase(), zone);
+      }
+    }
+    if (bundle.branchesCsv !== undefined) {
+      const rows = parseConfigCsv(
+        bundle.branchesCsv,
+        ["name", "code", "address", "city", "phone", "lat", "lng", "active"],
+      );
+      const existing = await this.repo.listBranchesByMerchant(merchantId);
+      const byKey = new Map(
+        existing.map((b) => [(b.code ?? b.name).toLowerCase(), b]),
+      );
+      for (const row of rows) {
+        const name = requireText(row.name, "branch name", LIMITS.branchName);
+        const code = optionalText(row.code, "code", LIMITS.branchCode);
+        const found = byKey.get((code ?? name).toLowerCase());
+        const location = parseOptionalPoint(row.lat ?? "", row.lng ?? "", "branch");
+        if (location !== null && !isValidGeoPoint(location)) {
+          throw new ValidationError("branch coordinates out of range");
+        }
+        const branch: MerchantBranch = {
+          id: found?.id ?? this.idGen(), merchantId, name, code,
+          address: optionalText(row.address, "address", LIMITS.address),
+          city: optionalText(row.city, "city", LIMITS.city),
+          phone: row.phone ? requirePhone(row.phone, "phone") : null,
+          location, active: row.active !== "false",
+          createdAt: found?.createdAt ?? at, updatedAt: at,
+        };
+        if (found) { await this.repo.updateBranch(branch); result.branchesUpdated += 1; }
+        else { await this.repo.insertBranch(branch); result.branchesCreated += 1; }
+        byKey.set((code ?? name).toLowerCase(), branch);
+      }
+    }
+    if (bundle.pricing) {
+      const zones = await this.repo.listZonesByMerchant(merchantId);
+      const byName = new Map(zones.map((z) => [z.name, z.id]));
+      const remapBack = (overrides: Record<string, number> | undefined) =>
+        Object.fromEntries(
+          Object.entries(overrides ?? {}).map(([key, value]) => {
+            const zoneId = byName.get(key);
+            if (!zoneId) {
+              throw new ValidationError(
+                `Pricing override references unknown zone name: ${key}`,
+              );
+            }
+            return [zoneId, value];
+          }),
+        );
+      const deliveryFee = {
+        ...(bundle.pricing.deliveryFee as Record<string, unknown>),
+        zoneFeeOverrides: remapBack(
+          (bundle.pricing.deliveryFee as any)?.zoneFeeOverrides,
+        ),
+      };
+      const driverPay = {
+        ...(bundle.pricing.driverPay as Record<string, unknown>),
+        zonePayOverrides: remapBack(
+          (bundle.pricing.driverPay as any)?.zonePayOverrides,
+        ),
+      };
+      // Inline policy save (not updatePricingPolicy: that method is
+      // queue-wrapped and this import already holds the queue).
+      const currency = requireText(bundle.pricing.currency ?? "SAR", "currency", 3);
+      if (!/^[A-Z]{3}$/.test(currency)) {
+        throw new ValidationError("currency must be a 3-letter ISO code");
+      }
+      const existingPolicy = await this.repo.getPricingPolicyByMerchant(merchantId);
+      await this.repo.upsertPricingPolicy({
+        id: existingPolicy?.id ?? this.idGen(),
+        merchantId,
+        enabled: bundle.pricing.enabled === true,
+        currency,
+        deliveryFee: validateDeliveryFeePolicy(deliveryFee),
+        driverPay: validateDriverPayPolicy(driverPay),
+        version: (existingPolicy?.version ?? 0) + 1,
+        updatedBy: actor.id,
+        createdAt: existingPolicy?.createdAt ?? at,
+        updatedAt: this.now(),
+      });
+      result.pricingImported = true;
+    }
+    await this.recordAudit({
+      merchantId, actorId: actor.id, action: "config_imported",
+      orderId: null, driverId: null, amountMinor: null,
+      note: JSON.stringify(result), at: this.now(),
+    });
+    return result;
+  }
+
+  /** Read-only data-quality report (Wave 5); fixes nothing itself. */
+  async dataQualityReport(
+    actorId: string, merchantId: string,
+  ): Promise<DataQualityReport> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const addresses = await this.repo.listCustomerAddressesByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const zones = await this.repo.listZonesByMerchant(merchantId);
+    const vehicles = await this.repo.listVehiclesByMerchant(merchantId);
+    const terminal = ["delivered", "returned", "cancelled"];
+    const open = orders.filter((o) => !terminal.includes(o.status));
+    const phoneKey = (phone: string) => phone.replace(/[^0-9]/g, "").slice(-9);
+    const byPhone = new Map<string, CustomerAddress[]>();
+    for (const entry of addresses.filter((a) => a.active)) {
+      const key = phoneKey(entry.customerPhone);
+      byPhone.set(key, [...(byPhone.get(key) ?? []), entry]);
+    }
+    const duplicatePhones = [...byPhone.entries()]
+      .filter(([, group]) => group.length > 1)
+      .map(([phone, group]) => ({
+        phoneSuffix: phone,
+        addressIds: group.map((g) => g.id),
+        labels: group.map((g) => g.label),
+      }));
+    const nowMs = Date.parse(this.now());
+    return {
+      generatedAt: this.now(),
+      ordersMissingDropoffCoords: open.filter((o) => !o.dropoffLocation).length,
+      ordersMissingZone: open.filter((o) => !o.zoneId).length,
+      ordersMissingBranch: open.filter((o) => !o.branchId).length,
+      addressesMissingCoords: addresses.filter((a) => a.active && !a.location).length,
+      addressesMissingZone: addresses.filter((a) => a.active && !a.zoneId).length,
+      duplicateCustomerPhones: duplicatePhones,
+      driversWithoutPhone: drivers.filter((d) => !d.phone).length,
+      driversWithoutZones: drivers.filter((d) => !d.zoneIds || d.zoneIds.length === 0).length,
+      inactiveZonesReferenced: zones.filter(
+        (z) => !z.active && open.some((o) => o.zoneId === z.id),
+      ).map((z) => z.id),
+      vehiclesMaintenanceOverdue: vehicles.filter(
+        (v) => v.active && v.maintenanceDueAt && Date.parse(v.maintenanceDueAt) < nowMs,
+      ).map((v) => v.id),
+      openOrders: open.length,
+      totalOrders: orders.length,
+    };
+  }
+
+
   // ---- guards ----------------------------------------------------------
 
   /** Any merchant member (incl. driver), or the platform admin. */
@@ -11930,4 +13322,77 @@ function requireWebhookUrl(value: string, allowHttp: boolean): string {
     throw new ValidationError("url must contain a hostname");
   }
   return url;
+}
+
+/** Next recurrence instant (UTC; monthly clamps to month end). */
+export function advanceRecurrence(
+  fromIso: string,
+  cadence: RecurrenceCadence,
+  intervalCount: number,
+): string {
+  const d = new Date(Date.parse(fromIso));
+  if (cadence === "daily") d.setUTCDate(d.getUTCDate() + intervalCount);
+  else if (cadence === "weekly") d.setUTCDate(d.getUTCDate() + 7 * intervalCount);
+  else {
+    const day = d.getUTCDate();
+    d.setUTCDate(1);
+    d.setUTCMonth(d.getUTCMonth() + intervalCount);
+    const lastDay = new Date(
+      Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0),
+    ).getUTCDate();
+    d.setUTCDate(Math.min(day, lastDay));
+  }
+  return d.toISOString();
+}
+
+/**
+ * Arabic-aware search normalization (Wave 5): strips diacritics
+ * and tatweel, folds ة/ه, ى/ي, hamza forms, and Arabic-Indic
+ * digits, lowercases Latin, collapses whitespace.
+ */
+export function normalizeSearchText(value: string): string {
+  return value
+    .replace(/[ً-ٰٟـ]/g, "")
+    .replace(/[إأآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/ؤ/g, "و")
+    .replace(/ئ/g, "ي")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Header-checked CSV rows for config import (Wave 5). */
+function parseConfigCsv(
+  text: string,
+  expectedHeader: string[],
+): Record<string, string>[] {
+  if (typeof text !== "string" || text.length > 1_000_000) {
+    throw new ValidationError("config CSV must be text under 1MB");
+  }
+  const records = parseCsv(text);
+  if (records.length === 0) return [];
+  const header = records[0].cells.map((c) => c.trim());
+  if (header.join(",") !== expectedHeader.join(",")) {
+    throw new ValidationError(
+      `config CSV header must be: ${expectedHeader.join(",")}`,
+    );
+  }
+  if (records.length - 1 > 1000) {
+    throw new ValidationError("config CSV may contain at most 1000 rows");
+  }
+  return records.slice(1).map((record) => {
+    const row: Record<string, string> = {};
+    expectedHeader.forEach((key, i) => {
+      // Undo the writer's formula-injection quote prefix.
+      const cell = record.cells[i] ?? "";
+      row[key] = cell.startsWith("'") && /^[=+\-@\t\r]/.test(cell.slice(1))
+        ? cell.slice(1)
+        : cell;
+    });
+    return row;
+  });
 }

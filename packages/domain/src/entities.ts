@@ -527,6 +527,10 @@ export interface Order {
    */
   deliveryFee?: DeliveryFeeSnapshot | null;
   /** Driver accept/reject state for the current assignment. */
+  /** Wave 5 provenance: address-book entry the order was made from. */
+  customerAddressId?: string | null;
+  /** Wave 5 provenance: recurring template that generated the order. */
+  recurringTemplateId?: string | null;
   assignmentResponse?: AssignmentResponse | null;
   assignmentRespondedAt?: string | null;
   createdBy: string;
@@ -896,7 +900,25 @@ export type AuditAction =
   | "branch_created"
   | "branch_updated"
   | "branch_deleted"
-  | "invoice_period_lock_blocked";
+  | "invoice_period_lock_blocked"
+  // Wave 5: address book / recurring / shifts / vehicles / inbox.
+  | "customer_address_created"
+  | "customer_address_updated"
+  | "customer_address_deleted"
+  | "recurring_template_created"
+  | "recurring_template_updated"
+  | "recurring_template_deleted"
+  | "recurring_orders_generated"
+  | "driver_shift_created"
+  | "driver_shift_updated"
+  | "driver_shift_deleted"
+  | "vehicle_created"
+  | "vehicle_updated"
+  | "vehicle_deleted"
+  | "inbox_alert_acknowledged"
+  | "inbox_alert_snoozed"
+  | "inbox_alert_resolved"
+  | "config_imported";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -1339,6 +1361,164 @@ export interface MerchantBranch {
   /** Optional WGS84 coordinates (route-suggestion start point). */
   location?: GeoPoint | null;
   active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+// ---- Wave 5: address book, recurring, shifts, vehicles, inbox --------
+
+/** Saved customer address (Wave 5). Orders snapshot its fields. */
+export interface CustomerAddress {
+  id: string;
+  merchantId: string;
+  label: string;
+  customerName: string;
+  customerPhone: string;
+  address: string;
+  city: string | null;
+  zoneId: string | null;
+  location: GeoPoint | null;
+  notes: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type RecurrenceCadence = "daily" | "weekly" | "monthly";
+
+/** Order payload frozen on a recurring template (Wave 5). */
+export interface RecurringOrderPayload {
+  customerName: string;
+  customerPhone: string;
+  pickupAddress: string;
+  dropoffAddress: string;
+  pickupLocation: GeoPoint | null;
+  dropoffLocation: GeoPoint | null;
+  items: OrderItem[];
+  weightGrams: number | null;
+  codAmountMinor: number;
+  priority: OrderPriority;
+  zoneId: string | null;
+  branchId: string | null;
+  customerAddressId: string | null;
+}
+
+/**
+ * Recurring/scheduled order template (Wave 5). Generation is
+ * idempotent per occurrence: the generated order carries
+ * externalRef `recurring:<templateId>:<occurrenceISO>`, unique per
+ * merchant, so a repeated sweep never double-creates. Cadence math
+ * is UTC (proposal; merchant-local scheduling is an owner policy).
+ */
+export interface RecurringOrderTemplate {
+  id: string;
+  merchantId: string;
+  name: string;
+  active: boolean;
+  cadence: RecurrenceCadence;
+  intervalCount: number;
+  nextRunAt: string;
+  endsAt: string | null;
+  lastGeneratedAt: string | null;
+  lastGeneratedOrderId: string | null;
+  generationCount: number;
+  order: RecurringOrderPayload;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type DriverShiftStatus = "scheduled" | "off" | "cancelled";
+
+/**
+ * Driver availability window (Wave 5). Assignment guard proposal:
+ * when a driver HAS scheduled shifts covering a window around now,
+ * assignment outside any scheduled shift is refused; drivers with
+ * no shifts at all stay assignable (opt-in scheduling, so existing
+ * merchants are never locked out by an empty calendar).
+ */
+export interface DriverShift {
+  id: string;
+  merchantId: string;
+  driverId: string;
+  vehicleId: string | null;
+  startsAt: string;
+  endsAt: string;
+  status: DriverShiftStatus;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Vehicle registry (Wave 5). Maintenance/insurance dates feed the
+ * inbox escalation engine; an inactive or maintenance-overdue
+ * vehicle cannot be attached to a new shift (proposal guard).
+ */
+export interface Vehicle {
+  id: string;
+  merchantId: string;
+  plate: string;
+  label: string;
+  type: string | null;
+  capacityKg: number | null;
+  capacityOrders: number | null;
+  maintenanceDueAt: string | null;
+  insuranceDueAt: string | null;
+  active: boolean;
+  assignedDriverId: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type InboxAlertKind =
+  | "sla_breach"
+  | "sla_at_risk"
+  | "stuck_order"
+  | "vehicle_maintenance_due"
+  | "vehicle_insurance_due"
+  | "driver_cash_high"
+  | "data_quality";
+export type InboxAlertSeverity = "info" | "warning" | "critical";
+export type InboxAlertStatus =
+  | "open"
+  | "acknowledged"
+  | "snoozed"
+  | "resolved";
+
+/**
+ * In-app notification-center alert (Wave 5). Internal only: no
+ * external channel is contacted. dedupeKey makes rule sweeps
+ * idempotent — one live alert per (merchant, dedupeKey); a resolved
+ * alert may re-fire as a new row if the condition returns.
+ */
+export interface InboxAlert {
+  id: string;
+  merchantId: string;
+  kind: InboxAlertKind;
+  severity: InboxAlertSeverity;
+  title: string;
+  body: string;
+  orderId: string | null;
+  driverId: string | null;
+  dedupeKey: string;
+  status: InboxAlertStatus;
+  acknowledgedBy: string | null;
+  acknowledgedAt: string | null;
+  snoozedUntil: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Per-user saved search/filter (Wave 5); private to its owner. */
+export interface SavedFilter {
+  id: string;
+  merchantId: string;
+  userId: string;
+  name: string;
+  query: string;
+  filters: Record<string, string>;
   createdAt: string;
   updatedAt: string;
 }
