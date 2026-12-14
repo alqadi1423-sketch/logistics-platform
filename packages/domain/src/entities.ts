@@ -35,6 +35,46 @@ export interface MerchantProfile {
   commercialRegistrationNumber?: string | null;
 }
 
+/**
+ * New-merchant onboarding wizard progress (Wave 6). Stored on the
+ * merchant record so the wizard is resumable across devices and
+ * sessions; every step is optional and skippable. Absent on older
+ * records = not started.
+ */
+export const ONBOARDING_STEPS = ["branch", "zone", "driver", "pricing"] as const;
+export type OnboardingStep = (typeof ONBOARDING_STEPS)[number];
+export type OnboardingStepStatus = "pending" | "done" | "skipped";
+export interface MerchantOnboarding {
+  steps: Record<OnboardingStep, OnboardingStepStatus>;
+  /** Step the wizard resumes on; null once finished. */
+  currentStep: OnboardingStep | null;
+  /** Set when every step is done/skipped or the manager finishes. */
+  completedAt: string | null;
+  /** Manager hid the reminder banner; wizard stays reachable. */
+  dismissedAt: string | null;
+  updatedAt: string | null;
+}
+export function merchantOnboarding(merchant: Merchant): MerchantOnboarding {
+  const stored = merchant.onboarding;
+  const steps = {} as Record<OnboardingStep, OnboardingStepStatus>;
+  for (const step of ONBOARDING_STEPS) {
+    const value = stored?.steps?.[step];
+    steps[step] =
+      value === "done" || value === "skipped" ? value : "pending";
+  }
+  const current = stored?.currentStep;
+  return {
+    steps,
+    currentStep:
+      current && (ONBOARDING_STEPS as readonly string[]).includes(current)
+        ? current
+        : ONBOARDING_STEPS.find((step) => steps[step] === "pending") ?? null,
+    completedAt: stored?.completedAt ?? null,
+    dismissedAt: stored?.dismissedAt ?? null,
+    updatedAt: stored?.updatedAt ?? null,
+  };
+}
+
 /** Merchant notification toggles (Phase F); all default to true. */
 export interface MerchantNotificationPreferences {
   /** Status updates sent to the end customer. */
@@ -87,6 +127,8 @@ export interface Merchant {
   origin?: MerchantOrigin;
   profile?: MerchantProfile;
   notificationPreferences?: MerchantNotificationPreferences;
+  /** Wave 6 onboarding wizard progress; absent = not started. */
+  onboarding?: MerchantOnboarding;
 }
 
 export function merchantTimezone(merchant: Merchant): string {
@@ -1023,20 +1065,162 @@ export function apiKeyView(key: ApiKey): ApiKeyView {
   return view;
 }
 
-/** Events a merchant can subscribe a webhook endpoint to. */
+/**
+ * Events a merchant can subscribe a webhook endpoint to (Wave 6).
+ * Every payload is built from an explicit field allowlist in
+ * services.ts and passed through a secret-key sanitizer at enqueue
+ * time: no tokens, codes, secrets, subject references, free-text
+ * reasons/notes, or customer PII ever leave in a webhook payload
+ * (docs/API.md documents each event and its payload shape).
+ *
+ * Deliberately NOT webhook events: MFA/auth changes (user security
+ * state; a platform admin has no merchant), API-key and webhook
+ * endpoint management (security configuration), saved filters
+ * (private to their owner), feature flags / plan catalogue
+ * (platform-wide), and driver location (high-frequency + privacy).
+ */
 export type WebhookEventType =
   | "order.created"
   | "order.status_changed"
   | "order.delivered"
   | "order.failed"
-  | "cod.handed_over";
+  | "cod.handed_over"
+  | "cod.handover_acknowledged"
+  | "cod.handover_disputed"
+  | "cod.handover_dispute_resolved"
+  | "cash_adjustment.recorded"
+  | "debt.collected"
+  | "debt.written_off"
+  | "return.reported"
+  | "return.confirmed"
+  | "zone.created"
+  | "zone.updated"
+  | "zone.deleted"
+  | "branch.created"
+  | "branch.updated"
+  | "branch.deleted"
+  | "pricing_policy.updated"
+  | "driver_earning.recorded"
+  | "financial_period.closed"
+  | "financial_period.reopened"
+  | "data_request.created"
+  | "data_request.status_changed"
+  | "merchant.suspended"
+  | "merchant.reactivated"
+  | "subscription.trial_extended"
+  | "subscription.plan_changed"
+  | "subscription.cancelled"
+  | "subscription.reactivated"
+  | "subscription.status_changed"
+  | "invoice.generated"
+  | "invoice.issued"
+  | "invoice.payment_recorded"
+  | "invoice.paid"
+  | "invoice.voided"
+  | "invoice.overdue"
+  | "invoice.credit_note_issued"
+  | "checkout_session.created"
+  | "checkout_session.cancelled"
+  | "checkout_session.completed"
+  | "checkout_session.expired"
+  | "payment.succeeded"
+  | "payment.failed"
+  | "refund.requested"
+  | "refund.cancelled"
+  | "refund.succeeded"
+  | "refund.failed"
+  | "customer_address.created"
+  | "customer_address.updated"
+  | "customer_address.deleted"
+  | "recurring_template.created"
+  | "recurring_template.updated"
+  | "recurring_template.deleted"
+  | "recurring_orders.generated"
+  | "vehicle.created"
+  | "vehicle.updated"
+  | "vehicle.deleted"
+  | "driver_shift.created"
+  | "driver_shift.updated"
+  | "driver_shift.deleted"
+  | "inbox_alert.created"
+  | "inbox_alert.status_changed"
+  | "config.imported";
 
 export const WEBHOOK_EVENT_TYPES: readonly WebhookEventType[] = [
+  // Orders + COD (original integrations surface).
   "order.created",
   "order.status_changed",
   "order.delivered",
   "order.failed",
   "cod.handed_over",
+  // Wave 1 money: handover ack/dispute, adjustments, customer debt.
+  "cod.handover_acknowledged",
+  "cod.handover_disputed",
+  "cod.handover_dispute_resolved",
+  "cash_adjustment.recorded",
+  "debt.collected",
+  "debt.written_off",
+  // Returns (reported + confirmed with disposition).
+  "return.reported",
+  "return.confirmed",
+  // Zones (Wave 2) + branches (Wave 4).
+  "zone.created",
+  "zone.updated",
+  "zone.deleted",
+  "branch.created",
+  "branch.updated",
+  "branch.deleted",
+  // Pricing / driver pay / financial periods (Wave 3).
+  "pricing_policy.updated",
+  "driver_earning.recorded",
+  "financial_period.closed",
+  "financial_period.reopened",
+  // Data rights (Wave 2, G-30) — payload never carries subjectRef.
+  "data_request.created",
+  "data_request.status_changed",
+  // Commercial: merchant + subscription lifecycle.
+  "merchant.suspended",
+  "merchant.reactivated",
+  "subscription.trial_extended",
+  "subscription.plan_changed",
+  "subscription.cancelled",
+  "subscription.reactivated",
+  "subscription.status_changed",
+  // Invoices, checkout, payments, refunds (Wave 3, G-31).
+  "invoice.generated",
+  "invoice.issued",
+  "invoice.payment_recorded",
+  "invoice.paid",
+  "invoice.voided",
+  "invoice.overdue",
+  "invoice.credit_note_issued",
+  "checkout_session.created",
+  "checkout_session.cancelled",
+  "checkout_session.completed",
+  "checkout_session.expired",
+  "payment.succeeded",
+  "payment.failed",
+  "refund.requested",
+  "refund.cancelled",
+  "refund.succeeded",
+  "refund.failed",
+  // Wave 5 entities.
+  "customer_address.created",
+  "customer_address.updated",
+  "customer_address.deleted",
+  "recurring_template.created",
+  "recurring_template.updated",
+  "recurring_template.deleted",
+  "recurring_orders.generated",
+  "vehicle.created",
+  "vehicle.updated",
+  "vehicle.deleted",
+  "driver_shift.created",
+  "driver_shift.updated",
+  "driver_shift.deleted",
+  "inbox_alert.created",
+  "inbox_alert.status_changed",
+  "config.imported",
 ];
 
 /**

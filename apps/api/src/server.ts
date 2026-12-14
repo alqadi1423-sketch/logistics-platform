@@ -8,6 +8,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -208,13 +209,90 @@ class HttpError extends Error {
   }
 }
 
+/**
+ * Wave 6 response compression: gzip (node:zlib, no dependency) for
+ * compressible text bodies at/above GZIP_MIN_BYTES when the client
+ * accepts it. Small bodies (most API replies, every secret-issuing
+ * response) and binary bodies (proof photos image/*) are never
+ * compressed — gzip overhead / already-compressed data would only
+ * cost CPU. Correctness rules: Content-Encoding only when actually
+ * gzipped, Vary: Accept-Encoding on every compressible response
+ * (caches must not serve a gzipped variant to a plain client),
+ * Content-Length always the on-the-wire length, HEAD gets the GET
+ * headers with no body, and a body that does not shrink is sent
+ * as-is. The request's Accept-Encoding/method are stashed on `res`
+ * by the server callback (see createServer) so every send path —
+ * JSON, CSV, HTML pages, static assets, metrics — shares this.
+ */
+export const GZIP_MIN_BYTES = 1024;
+const COMPRESSIBLE_TYPES = new Set([
+  "application/json",
+  "application/javascript",
+  "image/svg+xml",
+  "text/css",
+  "text/csv",
+  "text/html",
+  "text/javascript",
+  "text/plain",
+]);
+
+export function acceptsGzip(header: unknown): boolean {
+  if (typeof header !== "string" || header.length === 0) return false;
+  let gzipQ: number | null = null;
+  let starQ: number | null = null;
+  for (const part of header.split(",")) {
+    const [tokenRaw, ...params] = part.split(";");
+    const token = tokenRaw.trim().toLowerCase();
+    if (token !== "gzip" && token !== "*") continue;
+    let q = 1;
+    for (const param of params) {
+      const match = /^\s*q\s*=\s*([0-9.]+)\s*$/.exec(param);
+      if (match) q = Number(match[1]);
+    }
+    if (!Number.isFinite(q)) q = 0;
+    if (token === "gzip") gzipQ = q;
+    else starQ = q;
+  }
+  // An explicit gzip entry (including q=0 refusal) beats "*".
+  return (gzipQ ?? starQ ?? 0) > 0;
+}
+
+function sendBody(
+  res: any,
+  status: number,
+  contentType: string,
+  body: string | Buffer,
+  extraHeaders: Record<string, string> = {},
+): void {
+  const raw = Buffer.isBuffer(body) ? body : Buffer.from(body, "utf8");
+  const baseType = contentType.split(";")[0].trim().toLowerCase();
+  const compressible = COMPRESSIBLE_TYPES.has(baseType);
+  const headers: Record<string, string> = {
+    ...extraHeaders,
+    "content-type": contentType,
+  };
+  let payload = raw;
+  if (compressible) {
+    headers["vary"] = "Accept-Encoding";
+    if (
+      raw.length >= GZIP_MIN_BYTES &&
+      acceptsGzip(res.__acceptEncoding) &&
+      headers["content-encoding"] === undefined
+    ) {
+      const gzipped = gzipSync(raw, { level: 6 });
+      if (gzipped.length < raw.length) {
+        payload = gzipped;
+        headers["content-encoding"] = "gzip";
+      }
+    }
+  }
+  headers["content-length"] = String(payload.length);
+  res.writeHead(status, headers);
+  res.end(res.__method === "HEAD" ? undefined : payload);
+}
+
 function sendJson(res: any, status: number, body: unknown): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "content-length": Buffer.byteLength(payload),
-  });
-  res.end(payload);
+  sendBody(res, status, "application/json; charset=utf-8", JSON.stringify(body));
 }
 
 function sendError(
@@ -392,13 +470,9 @@ async function readRawBody(req: any, maxBytes: number): Promise<string> {
 
 /** CSV download response (BOM so Excel renders Arabic correctly). */
 function sendCsv(res: any, filename: string, csv: string): void {
-  const payload = "\uFEFF" + csv;
-  res.writeHead(200, {
-    "content-type": "text/csv; charset=utf-8",
-    "content-length": Buffer.byteLength(payload),
+  sendBody(res, 200, "text/csv; charset=utf-8", "\uFEFF" + csv, {
     "content-disposition": `attachment; filename="${filename}"`,
   });
-  res.end(payload);
 }
 
 /** Rejects unknown keys in a nested object / array of objects. */
@@ -2714,6 +2788,49 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Wave 6: onboarding wizard progress (manager only, resumable
+      // server-side; settings has no free-form store for it).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/onboarding$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          onboarding: await service.getOnboardingProgress(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/onboarding$/,
+      auth: true,
+      bodyFields: ["steps", "currentStep", "completed", "dismissed", "reset"],
+      handler: async ({ actorId, params, body }) => {
+        rejectUnknownKeys(
+          body.steps,
+          ["branch", "zone", "driver", "pricing"],
+          "steps",
+        );
+        return {
+          body: {
+            onboarding: await service.updateOnboardingProgress(
+              actorId,
+              params.merchantId,
+              {
+                steps: body.steps,
+                currentStep: body.currentStep,
+                completed: body.completed,
+                dismissed: body.dismissed,
+                reset: body.reset,
+              },
+            ),
+          },
+        };
+      },
+    },
+    {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/invoices$/,
       auth: true,
@@ -2748,11 +2865,7 @@ export function createApp(options: AppOptions = {}): any {
         }
         const merchant = await repo.getMerchant(params.merchantId);
         const page = invoiceHtml(invoice, merchant?.name ?? "");
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "content-length": Buffer.byteLength(page),
-        });
-        res.end(page);
+        sendBody(res, 200, "text/html; charset=utf-8", page);
         return { raw: true };
       },
     },
@@ -3186,8 +3299,7 @@ export function createApp(options: AppOptions = {}): any {
           if (header !== `Bearer ${metricsToken}`) throw new HttpError(401, "UNAUTHORIZED", "Metrics token required");
         }
         const body = metrics.render();
-        res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8", "content-length": Buffer.byteLength(body) });
-        res.end(body);
+        sendBody(res, 200, "text/plain; version=0.0.4; charset=utf-8", body);
         return { raw: true };
       } },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones$/, auth: true, bodyFields: ["name","description"], handler: async ({actorId,params,body}) => ({ status: 201, body: { zone: await service.createZone(actorId, params.merchantId, body) } }) },
@@ -3504,11 +3616,7 @@ export function createApp(options: AppOptions = {}): any {
         // clients (Accept: application/json or */*) get JSON.
         const accept = String(req.headers.accept ?? "");
         if (accept.includes("text/html") && trackHtml !== null) {
-          res.writeHead(200, {
-            "content-type": "text/html; charset=utf-8",
-            "content-length": Buffer.byteLength(trackHtml),
-          });
-          res.end(trackHtml);
+          sendBody(res, 200, "text/html; charset=utf-8", trackHtml);
           return { raw: true };
         }
         return {
@@ -3521,6 +3629,9 @@ export function createApp(options: AppOptions = {}): any {
   ];
 
   const server = createServer(async (req: any, res: any) => {
+    // For sendBody compression (Wave 6); see GZIP_MIN_BYTES.
+    res.__acceptEncoding = req.headers["accept-encoding"];
+    res.__method = req.method;
     inFlight += 1;
     res.on("close", () => {
       inFlight -= 1;
@@ -3571,11 +3682,7 @@ export function createApp(options: AppOptions = {}): any {
           sendError(res, 404, "NOT_FOUND", "Page not built");
           return;
         }
-        res.writeHead(200, {
-          "content-type": "text/html; charset=utf-8",
-          "content-length": Buffer.byteLength(page),
-        });
-        res.end(req.method === "HEAD" ? undefined : page);
+        sendBody(res, 200, "text/html; charset=utf-8", page);
         return;
       }
       if (
@@ -3602,23 +3709,30 @@ export function createApp(options: AppOptions = {}): any {
           return;
         }
         const { body, etag } = staticAsset.asset;
-        res.setHeader("etag", etag);
+        // A gzipped variant is a different representation: it gets
+        // its own ETag so a cache never revalidates one variant
+        // against the other (sendBody decides compression the same
+        // way: compressible type, >= threshold, client accepts).
+        const willGzip =
+          Buffer.byteLength(body) >= GZIP_MIN_BYTES &&
+          acceptsGzip(req.headers["accept-encoding"]);
+        const variantEtag = willGzip
+          ? etag.replace(/"$/, '-gzip"')
+          : etag;
+        res.setHeader("etag", variantEtag);
         // Short cache + revalidation: deploys take effect within
         // minutes, repeat visits are cheap, no stale-forever risk.
         res.setHeader(
           "cache-control",
           "public, max-age=300, must-revalidate",
         );
-        if (req.headers["if-none-match"] === etag) {
+        if (req.headers["if-none-match"] === variantEtag) {
+          res.setHeader("vary", "Accept-Encoding");
           res.writeHead(304);
           res.end();
           return;
         }
-        res.writeHead(200, {
-          "content-type": staticAsset.contentType,
-          "content-length": Buffer.byteLength(body),
-        });
-        res.end(req.method === "HEAD" ? undefined : body);
+        sendBody(res, 200, staticAsset.contentType, body);
         return;
       }
 

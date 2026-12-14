@@ -13,7 +13,10 @@
     "backup:retention": "node scripts/backup.mjs",
     "load:smoke": "node scripts/load-smoke.mjs",
     "onboard": "node scripts/onboard-merchant.mjs",
-    "security:check": "node scripts/security-check.mjs"
+    "security:check": "node scripts/security-check.mjs",
+    "benchmark": "node scripts/benchmark.mjs",
+    "sdk:generate": "node scripts/generate-sdk.mjs",
+    "sdk:check": "node scripts/generate-sdk.mjs --check"
   },
   "type": "module",
   "version": "0.1.0"

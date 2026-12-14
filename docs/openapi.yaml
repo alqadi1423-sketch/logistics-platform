@@ -694,9 +694,12 @@ paths:
       summary: Register a webhook endpoint (manager; secret shown once)
       description: |
         URL must be https and resolve only to public IPs (SSRF guard,
-        re-checked at delivery). Events: order.created,
-        order.status_changed, order.delivered, order.failed,
-        cod.handed_over. Deliveries are signed:
+        re-checked at delivery). Events: the full catalogue is the
+        WebhookEvent enum below (orders/COD, money, returns, zones,
+        branches, pricing/driver pay, periods, data requests,
+        subscription/invoice/payment/refund, Wave 5 entities);
+        payload shapes are documented in docs/API.md and never carry
+        tokens, codes, secrets, or customer PII. Deliveries are signed:
         x-webhook-signature = sha256=HMAC(secret, timestamp + "." + body).
       requestBody:
         required: true
@@ -1838,7 +1841,6 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
-  /merchants/{merchantId}/pricing-policy:
     post:
       summary: Update pricing policy (manager)
       parameters:
@@ -2069,7 +2071,6 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
-  /admin/feature-flags:
     post:
       summary: Upsert feature flag (admin)
       responses:
@@ -2700,3 +2701,606 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
+
+  # ---- Wave 6: contract-drift additions (routes that existed in
+  # the router but were missing from this document) ----
+  /merchants/{merchantId}/zones:
+    post:
+      summary: Create delivery zone (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 80 }
+                description: { type: [string, "null"], maxLength: 300 }
+      responses:
+        "201": { description: "{zone}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    get:
+      summary: List zones (manager/staff; ?limit&cursor for a page)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          description: Page size; enables cursor pagination
+          schema: { type: integer }
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque pagination cursor
+          schema: { type: string }
+      responses:
+        "200": { description: "{zones} or {items, nextCursor, total}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/zones/{zoneId}:
+    post:
+      summary: Update zone name/description/active (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 80 }
+                description: { type: [string, "null"], maxLength: 300 }
+                active: { type: boolean }
+      responses:
+        "200": { description: "{zone}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Delete zone (manager only; refused while referenced by orders/drivers — deactivate instead)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: zoneId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{ok: true}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/bulk-assign:
+    post:
+      summary: Bulk assign/reassign orders to drivers (manager only; per-order results)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [assignments]
+              properties:
+                assignments: { type: array, items: { type: object, required: [orderId, driverId], properties: { orderId: { type: string }, driverId: { type: string } } } }
+                reassign: { type: boolean, description: "Allow moving already-assigned orders" }
+      responses:
+        "200": { description: "{results}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/reassign:
+    post:
+      summary: Reassign an order to another driver (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [driverId]
+              properties:
+                driverId: { type: string }
+      responses:
+        "200": { description: "{order}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/api-keys/{keyId}/rotate:
+    post:
+      summary: Rotate an API key (manager; new secret shown once, old stops immediately)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: keyId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{apiKey, secret} — secret is returned only here" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/webhook-deliveries:
+    get:
+      summary: Recent webhook deliveries, newest first (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: limit
+          in: query
+          required: false
+          description: 1-200, default 50
+          schema: { type: integer }
+      responses:
+        "200": { description: "{deliveries}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/audit/verify:
+    get:
+      summary: Verify the audit hash chain for this merchant (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{verification}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/audit/export:
+    get:
+      summary: Export this merchant audit log with chain verification (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{entries, verification, exportedAt}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/audit/verify:
+    get:
+      summary: Verify the platform-wide audit hash chain (platform admin)
+      responses:
+        "200": { description: "{verification}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/audit/export:
+    get:
+      summary: Export the platform-wide audit log with chain verification (platform admin)
+      responses:
+        "200": { description: "{entries, verification, exportedAt}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices/{invoiceId}/credit-notes:
+    post:
+      summary: Issue and apply a credit note to an invoice (platform admin; 409 when the invoice period intersects a closed financial period)
+      parameters:
+        - name: invoiceId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amountMinor, reason]
+              properties:
+                amountMinor: { type: integer, minimum: 1, description: "Minor units; never exceeds the invoice balance" }
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "201": { description: "{creditNote, invoice}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/credit-notes:
+    get:
+      summary: List credit notes of the merchant (manager or platform admin)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{creditNotes}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices/dunning-sweep:
+    post:
+      summary: "Dunning sweep: mark past-due invoices overdue and record reminders (platform admin)"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                reminderIntervalDays: { type: integer, minimum: 0, maximum: 365 }
+      responses:
+        "200": { description: "{checked, markedOverdue, reminders}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/data-requests:
+    post:
+      summary: Create a data-subject rights request (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, subjectRef]
+              properties:
+                type: { type: string, enum: [export, delete, correct] }
+                subjectRef: { type: string, maxLength: 254, description: "Who the data is about, e.g. customer phone" }
+                description: { type: [string, "null"] }
+      responses:
+        "201": { description: "{dataRequest}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    get:
+      summary: List data-subject rights requests (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{dataRequests}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/data-requests/{requestId}/status:
+    post:
+      summary: Advance a data request (pending -> in_review -> completed/rejected; completing export returns the bundle, delete anonymizes terminal-order PII)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: requestId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [in_review, completed, rejected] }
+                note: { type: [string, "null"] }
+      responses:
+        "200": { description: "{request, exportBundle?}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/data-export:
+    get:
+      summary: Secret-free merchant data bundle (manager own merchant, or platform admin)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "Merchant data bundle (no tokens, hashes, or secrets)" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/onboarding:
+    get:
+      summary: Onboarding wizard progress (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{onboarding}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Update onboarding wizard progress (manager only; partial, resumable)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                steps: { type: object, description: "branch/zone/driver/pricing -> pending|done|skipped", additionalProperties: { type: string, enum: [pending, done, skipped] } }
+                currentStep: { type: [string, "null"], enum: [branch, zone, driver, pricing, null] }
+                completed: { type: boolean }
+                dismissed: { type: boolean }
+                reset: { type: boolean }
+      responses:
+        "200": { description: "{onboarding}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+components:
+  securitySchemes:
+    bearerSession:
+      type: http
+      scheme: bearer
+      description: Session token from POST /login (or the httpOnly session cookie + x-csrf-token for dashboard mutations).
+    merchantApiKey:
+      type: http
+      scheme: bearer
+      description: "Merchant API key (lk_...) with limited scopes: orders:read, orders:write, reports:read. Own merchant only, only on routes marked with this scheme."
+  parameters:
+    MerchantId:
+      name: merchantId
+      in: path
+      required: true
+      schema: { type: string }
+    OrderId:
+      name: orderId
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    WebhookEvent:
+      type: string
+      description: |
+        Subscribable webhook events (docs/API.md documents when each
+        fires and its payload shape). The signed test ping uses the
+        additional non-subscribable event webhook.test.
+      enum:
+          - order.created
+          - order.status_changed
+          - order.delivered
+          - order.failed
+          - cod.handed_over
+          - cod.handover_acknowledged
+          - cod.handover_disputed
+          - cod.handover_dispute_resolved
+          - cash_adjustment.recorded
+          - debt.collected
+          - debt.written_off
+          - return.reported
+          - return.confirmed
+          - zone.created
+          - zone.updated
+          - zone.deleted
+          - branch.created
+          - branch.updated
+          - branch.deleted
+          - pricing_policy.updated
+          - driver_earning.recorded
+          - financial_period.closed
+          - financial_period.reopened
+          - data_request.created
+          - data_request.status_changed
+          - merchant.suspended
+          - merchant.reactivated
+          - subscription.trial_extended
+          - subscription.plan_changed
+          - subscription.cancelled
+          - subscription.reactivated
+          - subscription.status_changed
+          - invoice.generated
+          - invoice.issued
+          - invoice.payment_recorded
+          - invoice.paid
+          - invoice.voided
+          - invoice.overdue
+          - invoice.credit_note_issued
+          - checkout_session.created
+          - checkout_session.cancelled
+          - checkout_session.completed
+          - checkout_session.expired
+          - payment.succeeded
+          - payment.failed
+          - refund.requested
+          - refund.cancelled
+          - refund.succeeded
+          - refund.failed
+          - customer_address.created
+          - customer_address.updated
+          - customer_address.deleted
+          - recurring_template.created
+          - recurring_template.updated
+          - recurring_template.deleted
+          - recurring_orders.generated
+          - vehicle.created
+          - vehicle.updated
+          - vehicle.deleted
+          - driver_shift.created
+          - driver_shift.updated
+          - driver_shift.deleted
+          - inbox_alert.created
+          - inbox_alert.status_changed
+          - config.imported
+    Webhook:
+      type: object
+      description: Webhook endpoint view; the signing secret is never included.
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        url: { type: string, format: uri }
+        events:
+          type: array
+          items: { $ref: "#/components/schemas/WebhookEvent" }
+        enabled: { type: boolean }
+        disabledReason: { type: [string, "null"] }
+        consecutiveFailures: { type: integer }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    WebhookDelivery:
+      type: object
+      description: One delivery attempt series; payload is the exact signed JSON body sent.
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        endpointId: { type: string }
+        event: { type: string, description: "WebhookEvent value, or webhook.test" }
+        payload: { type: object }
+        status: { type: string, enum: [pending, delivered, failed] }
+        attempts: { type: integer }
+        lastError: { type: [string, "null"] }
+        lastStatusCode: { type: [integer, "null"] }
+        nextAttemptAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time }
+        deliveredAt: { type: [string, "null"], format: date-time }
+    ApiKey:
+      type: object
+      description: API-key view; never the secret or its hash.
+      properties:
+        id: { type: string }
+        merchantId: { type: string }
+        name: { type: string }
+        prefix: { type: string, description: "Non-secret head of the secret, e.g. lk_a1b2c3d4" }
+        scopes:
+          type: array
+          items: { type: string, enum: [orders:read, orders:write, reports:read] }
+        createdBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+        revokedAt: { type: [string, "null"], format: date-time }
+        expiresAt: { type: [string, "null"], format: date-time }
+    CreateOrder:
+      type: object
+      required: [customerName, customerPhone, pickupAddress, dropoffAddress, items]
+      properties:
+        externalRef: { type: [string, "null"], maxLength: 120, description: "Store order reference; unique per merchant" }
+        customerName: { type: string }
+        customerPhone: { type: string }
+        pickupAddress: { type: string }
+        dropoffAddress: { type: string }
+        pickupLocation:
+          type: [object, "null"]
+          properties:
+            lat: { type: number }
+            lng: { type: number }
+        dropoffLocation:
+          type: [object, "null"]
+          properties:
+            lat: { type: number }
+            lng: { type: number }
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [description, quantity]
+            properties:
+              description: { type: string }
+              quantity: { type: integer, minimum: 1 }
+        weightGrams: { type: [integer, "null"], minimum: 0 }
+        codAmountMinor: { type: integer, minimum: 0, description: "Cash to collect, minor units (halalas)" }
+        zoneId: { type: [string, "null"] }
+        branchId: { type: [string, "null"] }
+        customerAddressId: { type: [string, "null"] }
+        deliveryWindowStart: { type: [string, "null"], format: date-time }
+        deliveryWindowEnd: { type: [string, "null"], format: date-time }
+        priority: { type: string, enum: [low, normal, high, urgent] }
+        slaDueAt: { type: [string, "null"], format: date-time }

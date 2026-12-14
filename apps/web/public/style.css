@@ -548,6 +548,76 @@ tbody tr.clickable:hover{background:var(--surface-2)}
 .u65{margin:8px 0}
 .u66{margin:18px 0 8px}
 
+/* ---------- wizards (onboarding, end-of-day close) ---------- */
+.wizard-steps{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
+.wizard-step{display:flex;align-items:center;gap:8px;border:1px solid var(--line);
+  background:var(--surface);border-radius:99px;padding:7px 14px;min-height:40px;
+  font-weight:600;font-size:13.5px;color:var(--ink-2)}
+.wizard-step .step-dot{width:24px;height:24px;border-radius:50%;flex:none;
+  display:flex;align-items:center;justify-content:center;font-size:12.5px;
+  font-weight:800;background:var(--surface-2);color:var(--ink-2)}
+.wizard-step .step-dot svg{width:14px;height:14px}
+.wizard-step.current{border-color:var(--accent);color:var(--accent);
+  background:var(--accent-soft)}
+.wizard-step.current .step-dot{background:var(--accent);color:var(--accent-ink)}
+.wizard-step.done{color:var(--green)}
+.wizard-step.done .step-dot{background:var(--green-soft);color:var(--green)}
+.wizard-step.skipped{color:var(--muted)}
+.wizard-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:20px;align-items:center}
+.wizard-actions .spacer{flex:1}
+.wizard-existing{background:var(--surface-2);border-radius:var(--radius);
+  padding:12px 14px;margin-bottom:14px;font-size:14px}
+.check-list{display:grid;gap:10px;margin:14px 0}
+.check-row-item{display:flex;gap:10px;align-items:flex-start;
+  border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;
+  background:var(--surface)}
+.check-row-item svg{width:20px;height:20px;flex:none;margin-top:1px}
+.check-row-item.ok svg{color:var(--green)}
+.check-row-item.bad svg{color:var(--red)}
+.check-row-item .spacer{flex:1}
+
+/* ---------- printable sheets (labels, driver route) ---------- */
+.print-preview{max-height:62dvh;overflow-y:auto;border:1px solid var(--line);
+  border-radius:var(--radius);padding:14px;background:var(--surface-2)}
+.print-sheet{background:#fff;color:#111;border-radius:6px;padding:18px}
+.print-sheet h2{font-size:19px;color:#111}
+.print-sheet .sheet-meta{color:#444;font-size:13px;margin:4px 0 14px;
+  display:flex;gap:16px;flex-wrap:wrap}
+.label-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.label-grid{grid-template-columns:1fr}}
+.ship-label{border:1.5px solid #111;border-radius:8px;padding:12px 14px;
+  background:#fff;color:#111;break-inside:avoid;page-break-inside:avoid}
+.ship-label .label-top{display:flex;justify-content:space-between;gap:10px;
+  align-items:flex-start;border-bottom:1px dashed #999;padding-bottom:8px;
+  margin-bottom:8px}
+.ship-label .label-order{font-size:20px;font-weight:800}
+.ship-label .label-cod{font-size:17px;font-weight:800;text-align:end}
+.ship-label .label-name{font-size:16px;font-weight:700}
+.ship-label .label-addr{font-size:14px;margin:2px 0}
+.ship-label .label-sub{font-size:12.5px;color:#444}
+.ship-label .label-barcode{margin-top:8px;text-align:center}
+.ship-label .label-barcode svg{max-width:100%;height:auto}
+.route-table{width:100%;border-collapse:collapse;font-size:13.5px;color:#111}
+.route-table th,.route-table td{border:1px solid #bbb;padding:8px;
+  text-align:start;vertical-align:top;background:#fff}
+.route-table th{background:#f0f0f0;font-size:12.5px}
+.route-table .seq{font-size:17px;font-weight:800;text-align:center;width:38px}
+.route-table .sign{width:110px}
+.sheet-totals{display:flex;gap:22px;flex-wrap:wrap;margin-top:14px;
+  font-size:14px;border-top:2px solid #111;padding-top:10px}
+.sheet-sign{display:flex;gap:40px;flex-wrap:wrap;margin-top:28px;font-size:13.5px}
+.sheet-note{font-size:12.5px;color:#444;margin-top:10px}
+#printRoot{display:none}
+@media print{
+  @page{margin:12mm}
+  body{background:#fff}
+  body>*:not(#printRoot){display:none!important}
+  #printRoot{display:block!important}
+  #printRoot .print-sheet{padding:0;border-radius:0}
+  .label-grid{grid-template-columns:1fr 1fr}
+  .route-table tr{break-inside:avoid;page-break-inside:avoid}
+}
+
 .auth-brand-mobile{display:none;padding:0 0 20px}
 @media(max-width:860px){
   .auth-brand-mobile{display:flex}

@@ -420,6 +420,115 @@ CREATE TABLE IF NOT EXISTS saved_filters (
 CREATE INDEX IF NOT EXISTS idx_saved_filters_merchant ON saved_filters (merchant_id);
 `;
 
+
+/**
+ * Wave 6 (performance): generated columns + composite indexes for
+ * the hot filters that previously lived only inside the JSON
+ * payload (order driver/date, outbox due time, audit actor/action,
+ * handover ack state, ...). Generated VIRTUAL columns are derived
+ * from the payload by SQLite itself, so the payload stays canonical,
+ * existing databases migrate in place on open with no backfill, and
+ * every insert/update maintains them automatically. Composite
+ * indexes end in `seq` so `WHERE merchant_id = ? ... ORDER BY seq`
+ * is served in index order with no separate sort and no full scan.
+ */
+const GENERATED_COLUMNS: Array<[string, string, string]> = [
+  // [table, column, expression over payload]
+  ["orders", "driver_id", "json_extract(payload, '$.driverId')"],
+  ["orders", "created_at", "json_extract(payload, '$.createdAt')"],
+  ["orders", "sla_due_at", "json_extract(payload, '$.slaDueAt')"],
+  ["orders", "zone_id", "json_extract(payload, '$.zoneId')"],
+  ["order_events", "to_status", "json_extract(payload, '$.toStatus')"],
+  ["order_events", "event_at", "json_extract(payload, '$.at')"],
+  ["order_events", "actor_id", "json_extract(payload, '$.actorId')"],
+  ["notifications", "order_id", "json_extract(payload, '$.orderId')"],
+  ["notifications", "next_attempt_at", "json_extract(payload, '$.nextAttemptAt')"],
+  // due_at coalesces "no backoff" to the epoch so the due filter is
+  // a single index range instead of `IS NULL OR <= ?` (which can
+  // only scan the whole pending set).
+  ["notifications", "due_at", "COALESCE(json_extract(payload, '$.nextAttemptAt'), '1970-01-01T00:00:00.000Z')"],
+  ["notifications", "created_at", "json_extract(payload, '$.createdAt')"],
+  ["webhook_deliveries", "next_attempt_at", "json_extract(payload, '$.nextAttemptAt')"],
+  ["webhook_deliveries", "due_at", "COALESCE(json_extract(payload, '$.nextAttemptAt'), '1970-01-01T00:00:00.000Z')"],
+  ["webhook_deliveries", "created_at", "json_extract(payload, '$.createdAt')"],
+  ["cod_handovers", "handover_at", "json_extract(payload, '$.at')"],
+  ["cod_handovers", "ack_status", "COALESCE(json_extract(payload, '$.ackStatus'), 'pending')"],
+  ["cod_collections", "collection_at", "json_extract(payload, '$.at')"],
+  ["audit_entries", "actor_id", "json_extract(payload, '$.actorId')"],
+  ["audit_entries", "action", "json_extract(payload, '$.action')"],
+  ["audit_entries", "order_id", "json_extract(payload, '$.orderId')"],
+  ["audit_entries", "driver_id", "json_extract(payload, '$.driverId')"],
+  ["audit_entries", "audit_at", "json_extract(payload, '$.at')"],
+  ["invoices", "created_at", "json_extract(payload, '$.createdAt')"],
+  ["invoices", "due_at", "json_extract(payload, '$.dueAt')"],
+  ["order_returns", "driver_id", "json_extract(payload, '$.driverId')"],
+  ["order_returns", "created_at", "json_extract(payload, '$.createdAt')"],
+  ["driver_earnings", "earning_at", "json_extract(payload, '$.at')"],
+  ["checkout_sessions", "session_status", "json_extract(payload, '$.status')"],
+  ["checkout_sessions", "expires_at", "json_extract(payload, '$.expiresAt')"],
+  ["payment_events", "merchant_id", "json_extract(payload, '$.merchantId')"],
+  ["payment_events", "received_at", "json_extract(payload, '$.receivedAt')"],
+];
+
+const WAVE6_INDEXES = `
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_seq ON orders (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_status_seq ON orders (merchant_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_driver_seq ON orders (merchant_id, driver_id, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_driver_status_seq ON orders (merchant_id, driver_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_created_seq ON orders (merchant_id, created_at, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_merchant_status_created ON orders (merchant_id, status, created_at, seq);
+CREATE INDEX IF NOT EXISTS idx_orders_status_sla ON orders (status, sla_due_at, seq);
+CREATE INDEX IF NOT EXISTS idx_order_events_merchant_seq ON order_events (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_order_events_order_seq ON order_events (merchant_id, order_id, seq);
+CREATE INDEX IF NOT EXISTS idx_order_events_merchant_status_at ON order_events (merchant_id, to_status, event_at, seq);
+CREATE INDEX IF NOT EXISTS idx_notifications_merchant_status_seq ON notifications (merchant_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_notifications_pending_due ON notifications (status, due_at, seq);
+CREATE INDEX IF NOT EXISTS idx_notifications_merchant_order_seq ON notifications (merchant_id, order_id, seq);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending_due ON webhook_deliveries (status, due_at, seq);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_merchant_seq ON webhook_deliveries (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint_status ON webhook_deliveries (endpoint_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_merchant_seq ON cod_handovers (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_driver_seq ON cod_handovers (merchant_id, driver_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_handovers_merchant_ack_seq ON cod_handovers (merchant_id, ack_status, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_merchant_seq ON cod_collections (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_driver_seq ON cod_collections (merchant_id, driver_id, seq);
+CREATE INDEX IF NOT EXISTS idx_cod_collections_order_seq ON cod_collections (merchant_id, order_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_merchant_seq ON audit_entries (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_merchant_at_seq ON audit_entries (merchant_id, audit_at, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_merchant_action_seq ON audit_entries (merchant_id, action, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_order_seq ON audit_entries (merchant_id, order_id, seq);
+CREATE INDEX IF NOT EXISTS idx_invoices_merchant_seq ON invoices (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_invoices_merchant_status_seq ON invoices (merchant_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_invoices_status_due ON invoices (status, due_at, seq);
+CREATE INDEX IF NOT EXISTS idx_order_returns_merchant_seq ON order_returns (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_order_returns_merchant_status_seq ON order_returns (merchant_id, status, seq);
+CREATE INDEX IF NOT EXISTS idx_order_returns_order_seq ON order_returns (merchant_id, order_id, seq);
+CREATE INDEX IF NOT EXISTS idx_driver_earnings_merchant_seq ON driver_earnings (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_driver_earnings_driver_at ON driver_earnings (merchant_id, driver_id, earning_at, seq);
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_merchant_invoice ON checkout_sessions (merchant_id, invoice_id, seq);
+CREATE INDEX IF NOT EXISTS idx_checkout_sessions_status_expiry ON checkout_sessions (session_status, expires_at, seq);
+CREATE INDEX IF NOT EXISTS idx_payment_events_merchant_received ON payment_events (merchant_id, received_at, seq);
+CREATE INDEX IF NOT EXISTS idx_users_merchant_seq ON users (merchant_id, seq);
+CREATE INDEX IF NOT EXISTS idx_drivers_merchant_seq ON drivers (merchant_id, seq);
+`;
+
+function applyWave6Indexes(db: DatabaseSync): void {
+  for (const [table, column, expression] of GENERATED_COLUMNS) {
+    // table_xinfo (unlike table_info) also lists generated columns,
+    // so re-opening a migrated database is a no-op.
+    // security-check: allow sql-interpolation table/column/expression are static GENERATED_COLUMNS constants, never user input
+    const columns = db.prepare(`PRAGMA table_xinfo(${table})`).all() as any[];
+    if (!columns.some((c) => c.name === column)) {
+      // security-check: allow sql-interpolation DDL from static GENERATED_COLUMNS constants, never user input
+      db.exec(
+        `ALTER TABLE ${table} ADD COLUMN ${column} TEXT ` +
+          `GENERATED ALWAYS AS (${expression}) VIRTUAL`,
+      );
+    }
+  }
+  db.exec(WAVE6_INDEXES);
+}
+
 function payloadOf(entity: unknown): string {
   return JSON.stringify(entity);
 }
@@ -575,6 +684,8 @@ export class SqliteRepository implements Repository {
       `CREATE INDEX IF NOT EXISTS idx_orders_merchant_branch
        ON orders (merchant_id, branch_id)`,
     );
+    // Wave 6: generated columns + hot-path composite indexes.
+    applyWave6Indexes(this.db);
   }
 
   close(): void {
@@ -895,6 +1006,70 @@ export class SqliteRepository implements Repository {
     );
   }
 
+  // ---- Wave 6 indexed hot-path queries ---------------------------
+  // These use the generated columns + composite indexes above so
+  // merchant/status/driver/date filtering happens in SQLite
+  // instead of loading every merchant order and filtering in JS.
+  // Tenant scoping (merchant_id) is part of every query.
+
+  async listOrdersByMerchantStatus(
+    merchantId: string,
+    status: string,
+  ): Promise<Order[]> {
+    return parseAll<Order>(
+      this.db
+        .prepare(
+          `SELECT payload FROM orders
+           WHERE merchant_id = ? AND status = ? ORDER BY seq`,
+        )
+        .all(merchantId, status),
+    );
+  }
+
+  async listOrdersByDriver(
+    merchantId: string,
+    driverId: string,
+    statuses?: string[],
+  ): Promise<Order[]> {
+    if (!statuses || statuses.length === 0) {
+      return parseAll<Order>(
+        this.db
+          .prepare(
+            `SELECT payload FROM orders
+             WHERE merchant_id = ? AND driver_id = ? ORDER BY seq`,
+          )
+          .all(merchantId, driverId),
+      );
+    }
+    const placeholders = statuses.map(() => "?").join(", ");
+    return parseAll<Order>(
+      // security-check: allow sql-interpolation only the count of ? placeholders is interpolated; values are bound
+      this.db.prepare(
+        `SELECT payload FROM orders
+           WHERE merchant_id = ? AND driver_id = ?
+             AND status IN (${placeholders}) ORDER BY seq`,
+        )
+        .all(merchantId, driverId, ...statuses),
+    );
+  }
+
+  /** Orders created in [fromIso, toIso), oldest first. */
+  async listOrdersByMerchantCreatedBetween(
+    merchantId: string,
+    fromIso: string,
+    toIso: string,
+  ): Promise<Order[]> {
+    return parseAll<Order>(
+      this.db
+        .prepare(
+          `SELECT payload FROM orders
+           WHERE merchant_id = ? AND created_at >= ? AND created_at < ?
+           ORDER BY seq`,
+        )
+        .all(merchantId, fromIso, toIso),
+    );
+  }
+
   async insertOrderEvent(event: OrderStatusEvent): Promise<void> {
     this.db
       .prepare(
@@ -1042,14 +1217,36 @@ export class SqliteRepository implements Repository {
     );
   }
 
-  async listPendingNotifications(limit: number): Promise<Notification[]> {
+  /**
+   * Pending notifications, oldest first. When `dueBeforeIso` is
+   * given, records still backing off (next_attempt_at in the
+   * future) are excluded IN SQL, before LIMIT (Wave 6 chaos fix):
+   * previously they consumed limit slots and a head of poison /
+   * backing-off messages could starve every due message behind
+   * them. ISO-8601 UTC strings compare lexicographically.
+   */
+  async listPendingNotifications(
+    limit: number,
+    dueBeforeIso?: string,
+  ): Promise<Notification[]> {
+    if (dueBeforeIso === undefined) {
+      return parseAll<Notification>(
+        this.db
+          .prepare(
+            `SELECT payload FROM notifications
+             WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+          )
+          .all(limit),
+      );
+    }
     return parseAll<Notification>(
       this.db
         .prepare(
           `SELECT payload FROM notifications
-           WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+           WHERE status = 'pending' AND due_at <= ?
+           ORDER BY seq LIMIT ?`,
         )
-        .all(limit),
+        .all(dueBeforeIso, limit),
     );
   }
 
@@ -1501,16 +1698,29 @@ export class SqliteRepository implements Repository {
     );
   }
 
+  /** Same due-before-LIMIT rule as listPendingNotifications. */
   async listPendingWebhookDeliveries(
     limit: number,
+    dueBeforeIso?: string,
   ): Promise<WebhookDelivery[]> {
+    if (dueBeforeIso === undefined) {
+      return parseAll<WebhookDelivery>(
+        this.db
+          .prepare(
+            `SELECT payload FROM webhook_deliveries
+             WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+          )
+          .all(limit),
+      );
+    }
     return parseAll<WebhookDelivery>(
       this.db
         .prepare(
           `SELECT payload FROM webhook_deliveries
-           WHERE status = 'pending' ORDER BY seq LIMIT ?`,
+           WHERE status = 'pending' AND due_at <= ?
+           ORDER BY seq LIMIT ?`,
         )
-        .all(limit),
+        .all(dueBeforeIso, limit),
     );
   }
 

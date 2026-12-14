@@ -37,8 +37,11 @@ import type {
   Merchant,
   MerchantBranch,
   MerchantNotificationPreferences,
+  MerchantOnboarding,
   MerchantProfile,
   Notification,
+  OnboardingStep,
+  OnboardingStepStatus,
   Order,
   OrderChange,
   OrderReasonCode,
@@ -77,7 +80,9 @@ import {
   isStoredProofPhotoRef,
   isValidIanaTimezone,
   merchantNotificationPreferences,
+  merchantOnboarding,
   merchantProfile,
+  ONBOARDING_STEPS,
   merchantStatus,
   merchantTimezone,
   ORDER_PRIORITIES,
@@ -1211,6 +1216,7 @@ export class LogisticsService {
       // check must audit a blocked attempt OUTSIDE the mutation
       // transaction, or the rollback would erase the audit.
       "updateMerchantSettings",
+      "updateOnboardingProgress",
       // Integrations mutations.
       "createApiKey",
       "revokeApiKey",
@@ -2430,6 +2436,9 @@ export class LogisticsService {
       afterSummary: `zone=${zone.id} name=${zone.name}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "zone.created", this.webhookZoneData(zone), at,
+    );
     return zone;
   }
 
@@ -2501,6 +2510,9 @@ export class LogisticsService {
       afterSummary: `name=${updated.name} active=${updated.active}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "zone.updated", this.webhookZoneData(updated), at,
+    );
     return updated;
   }
 
@@ -2534,6 +2546,9 @@ export class LogisticsService {
       beforeSummary: `zone=${zone.id} name=${zone.name}`,
       at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "zone.deleted", this.webhookZoneData(zone), this.now(),
+    );
   }
 
   // ---- Wave 4: merchant branches -------------------------------------
@@ -2577,6 +2592,9 @@ export class LogisticsService {
       afterSummary: `branch=${branch.id} name=${branch.name}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "branch.created", this.webhookBranchData(branch), at,
+    );
     return branch;
   }
 
@@ -2648,6 +2666,9 @@ export class LogisticsService {
       afterSummary: `name=${updated.name} active=${updated.active}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "branch.updated", this.webhookBranchData(updated), at,
+    );
     return updated;
   }
 
@@ -2677,6 +2698,9 @@ export class LogisticsService {
       beforeSummary: `branch=${branch.id} name=${branch.name}`,
       at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "branch.deleted", this.webhookBranchData(branch), this.now(),
+    );
   }
 
   private validateBranchInput(input: {
@@ -3867,7 +3891,7 @@ export class LogisticsService {
       );
     }
     const nowMs = Date.parse(this.now());
-    const pending = await this.repo.listPendingNotifications(limit);
+    const pending = await this.repo.listPendingNotifications(limit, this.now());
     const result: DispatchResult = {
       attempted: 0,
       sent: 0,
@@ -4410,6 +4434,10 @@ export class LogisticsService {
       note: handover.id,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "cod.handover_acknowledged",
+      this.webhookHandoverData(updated), at,
+    );
     return updated;
   }
 
@@ -4456,6 +4484,10 @@ export class LogisticsService {
       note: reason,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "cod.handover_disputed",
+      this.webhookHandoverData(updated), at,
+    );
     return updated;
   }
 
@@ -4504,6 +4536,10 @@ export class LogisticsService {
       note: resolutionNote,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "cod.handover_dispute_resolved",
+      this.webhookHandoverData(updated), at,
+    );
     return updated;
   }
 
@@ -4681,6 +4717,24 @@ export class LogisticsService {
       note: `${input.kind}: ${reason}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId,
+      "cash_adjustment.recorded",
+      {
+        cashAdjustment: {
+          id: adjustment.id,
+          driverId: adjustment.driverId,
+          kind: adjustment.kind,
+          amountMinor: adjustment.amountMinor,
+          magnitudeMinor: adjustment.magnitudeMinor,
+          handoverId: adjustment.handoverId,
+          collectionId: adjustment.collectionId,
+          status: adjustment.status,
+          at: adjustment.at,
+        },
+      },
+      at,
+    );
     return adjustment;
   }
 
@@ -4945,6 +4999,23 @@ export class LogisticsService {
           : "Customer debt paid directly to merchant",
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId,
+      "debt.collected",
+      {
+        debtCollection: {
+          id: collection.id,
+          orderId: collection.orderId,
+          collectionId: collection.collectionId,
+          collectedBy: collection.collectedBy,
+          driverId: collection.driverId,
+          amountMinor: collection.amountMinor,
+          outstandingMinor: debt.outstandingMinor - collection.amountMinor,
+          at: collection.at,
+        },
+      },
+      at,
+    );
     return collection;
   }
 
@@ -4989,6 +5060,21 @@ export class LogisticsService {
       note: reason,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId,
+      "debt.written_off",
+      {
+        debtWriteOff: {
+          id: writeOff.id,
+          orderId: writeOff.orderId,
+          collectionId: writeOff.collectionId,
+          amountMinor: writeOff.amountMinor,
+          outstandingMinor: debt.outstandingMinor - writeOff.amountMinor,
+          at: writeOff.at,
+        },
+      },
+      at,
+    );
     return writeOff;
   }
 
@@ -5164,6 +5250,9 @@ export class LogisticsService {
         `status=confirmed disposition=${orderReturn.disposition ?? "unspecified"}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "return.confirmed", this.webhookReturnData(orderReturn), at,
+    );
     return orderReturn;
   }
 
@@ -6209,6 +6298,10 @@ export class LogisticsService {
       confirmedBy: null,
     };
     await this.repo.insertOrderReturn(orderReturn);
+    await this.enqueueWebhookEvent(
+      order.merchantId, "return.reported",
+      this.webhookReturnData(orderReturn), at,
+    );
     return orderReturn;
   }
 
@@ -6603,6 +6696,7 @@ export class LogisticsService {
     }
     const now = this.now();
     let subscription = { ...stored };
+    const statusBeforeRefresh = stored.status;
     let changed = false;
     let guard = 0;
     while (
@@ -6643,6 +6737,15 @@ export class LogisticsService {
     }
     if (changed) {
       await this.repo.updateSubscription(subscription);
+      if (subscription.status !== statusBeforeRefresh) {
+        await this.enqueueWebhookEvent(
+          merchantId, "subscription.status_changed",
+          this.webhookSubscriptionData(subscription, {
+            previousStatus: statusBeforeRefresh,
+          }),
+          now,
+        );
+      }
     }
     return subscription;
   }
@@ -6902,6 +7005,11 @@ export class LogisticsService {
       note: updated.suspensionReason,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "merchant.suspended",
+      { merchant: { id: updated.id, status: "suspended", suspendedAt: at } },
+      at,
+    );
     return updated;
   }
 
@@ -6932,6 +7040,11 @@ export class LogisticsService {
       note: null,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "merchant.reactivated",
+      { merchant: { id: updated.id, status: "active", suspendedAt: null } },
+      at,
+    );
     return updated;
   }
 
@@ -7017,6 +7130,11 @@ export class LogisticsService {
       note: `+${input.days} days`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "subscription.trial_extended",
+      this.webhookSubscriptionData(subscription, { extendedDays: input.days }),
+      at,
+    );
     return subscription;
   }
 
@@ -7098,6 +7216,14 @@ export class LogisticsService {
       note: `${previousPlanId ?? "none"} -> ${plan.slug} (no proration)`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "subscription.plan_changed",
+      this.webhookSubscriptionData(subscription, {
+        previousPlanId,
+        planSlug: plan.slug,
+      }),
+      at,
+    );
     return subscription;
   }
 
@@ -7149,6 +7275,11 @@ export class LogisticsService {
         : "immediate",
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "subscription.cancelled",
+      this.webhookSubscriptionData(subscription),
+      at,
+    );
     return subscription;
   }
 
@@ -7202,6 +7333,11 @@ export class LogisticsService {
       note: null,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "subscription.reactivated",
+      this.webhookSubscriptionData(subscription),
+      at,
+    );
     return subscription;
   }
 
@@ -7456,6 +7592,10 @@ export class LogisticsService {
       updatedAt: at,
     };
     await this.repo.insertInvoice(invoice);
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "invoice.generated",
+      this.webhookInvoiceData(invoice), at,
+    );
     return invoice;
   }
 
@@ -7674,6 +7814,10 @@ export class LogisticsService {
       note: invoice.number,
       at,
     });
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "invoice.issued",
+      this.webhookInvoiceData(updated), at,
+    );
     return updated;
   }
 
@@ -7787,11 +7931,19 @@ export class LogisticsService {
         subscription.status === "past_due" &&
         invoice.periodStart === subscription.currentPeriodStart
       ) {
-        await this.repo.updateSubscription({
+        const revived = {
           ...subscription,
-          status: "active",
+          status: "active" as const,
           updatedAt: at,
-        });
+        };
+        await this.repo.updateSubscription(revived);
+        await this.enqueueWebhookEvent(
+          invoice.merchantId, "subscription.status_changed",
+          this.webhookSubscriptionData(revived, {
+            previousStatus: "past_due",
+          }),
+          at,
+        );
       }
     }
     await this.recordAudit({
@@ -7807,6 +7959,19 @@ export class LogisticsService {
         `status=${updated.status} balance=${invoiceBalanceMinor(updated)}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "invoice.payment_recorded",
+      this.webhookInvoiceData(updated, {
+        payment: { amountMinor, method, at },
+      }),
+      at,
+    );
+    if (settled) {
+      await this.enqueueWebhookEvent(
+        invoice.merchantId, "invoice.paid",
+        this.webhookInvoiceData(updated), at,
+      );
+    }
     return updated;
   }
 
@@ -7839,6 +8004,11 @@ export class LogisticsService {
       afterSummary: "status=void",
       at,
     });
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "invoice.voided",
+      this.webhookInvoiceData(updated, { previousStatus: invoice.status }),
+      at,
+    );
     return updated;
   }
 
@@ -7925,6 +8095,13 @@ export class LogisticsService {
           afterSummary: "status=overdue",
           at,
         });
+        await this.enqueueWebhookEvent(
+          invoice.merchantId, "invoice.overdue",
+          this.webhookInvoiceData(updated, {
+            previousStatus: invoice.status,
+          }),
+          at,
+        );
       }
       if (reminderDue) {
         reminders.push(invoice.id);
@@ -8023,6 +8200,26 @@ export class LogisticsService {
       afterSummary: `balance=${invoiceBalanceMinor(updated)} status=${updated.status}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "invoice.credit_note_issued",
+      this.webhookInvoiceData(updated, {
+        creditNote: {
+          id: creditNote.id,
+          number: creditNote.number,
+          amountMinor: creditNote.amountMinor,
+          status: creditNote.status,
+          createdAt: creditNote.createdAt,
+          appliedAt: creditNote.appliedAt,
+        },
+      }),
+      at,
+    );
+    if (settled) {
+      await this.enqueueWebhookEvent(
+        invoice.merchantId, "invoice.paid",
+        this.webhookInvoiceData(updated), at,
+      );
+    }
     return { creditNote, invoice: updated };
   }
 
@@ -8129,6 +8326,10 @@ export class LogisticsService {
       afterSummary: "status=pending",
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "data_request.created",
+      this.webhookDataRequestData(request), at,
+    );
     return request;
   }
 
@@ -8233,6 +8434,10 @@ export class LogisticsService {
           : ""),
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "data_request.status_changed",
+      this.webhookDataRequestData(updated, request.status), at,
+    );
     return exportBundle === undefined
       ? { request: updated }
       : { request: updated, exportBundle };
@@ -8597,6 +8802,130 @@ export class LogisticsService {
     };
     await this.repo.updateMerchant(updated);
     return updated;
+  }
+
+  // ---- onboarding wizard progress (Wave 6) ---------------------------
+  // Progress lives on the merchant record (settings has no free-form
+  // store), so the wizard resumes on any device. Manager-only: the
+  // steps create branches/zones/drivers/pricing, all manager actions.
+
+  async getOnboardingProgress(
+    actorId: string,
+    merchantId: string,
+  ): Promise<MerchantOnboarding> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    return merchantOnboarding(merchant);
+  }
+
+  /**
+   * Partial progress update. Unknown steps/statuses are rejected.
+   * Completion is derived: once no step is pending, completedAt is
+   * stamped (unless already stamped); reopening a step clears it.
+   * `completed: true` finishes early (remaining steps stay pending
+   * in the record but the wizard counts as completed); `reset: true`
+   * returns every step to pending. `dismissed` toggles the reminder
+   * banner only.
+   */
+  async updateOnboardingProgress(
+    actorId: string,
+    merchantId: string,
+    input: {
+      steps?: Partial<Record<OnboardingStep, OnboardingStepStatus>>;
+      currentStep?: OnboardingStep | null;
+      completed?: boolean;
+      dismissed?: boolean;
+      reset?: boolean;
+    },
+  ): Promise<MerchantOnboarding> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    const progress = merchantOnboarding(merchant);
+    if (input.reset !== undefined && typeof input.reset !== "boolean") {
+      throw new ValidationError("reset must be a boolean");
+    }
+    if (input.completed !== undefined && typeof input.completed !== "boolean") {
+      throw new ValidationError("completed must be a boolean");
+    }
+    if (input.dismissed !== undefined && typeof input.dismissed !== "boolean") {
+      throw new ValidationError("dismissed must be a boolean");
+    }
+    if (input.reset) {
+      for (const step of ONBOARDING_STEPS) progress.steps[step] = "pending";
+      progress.completedAt = null;
+      progress.dismissedAt = null;
+      progress.currentStep = ONBOARDING_STEPS[0];
+    }
+    if (input.steps !== undefined) {
+      if (
+        input.steps === null ||
+        typeof input.steps !== "object" ||
+        Array.isArray(input.steps)
+      ) {
+        throw new ValidationError("steps must be an object");
+      }
+      for (const [step, status] of Object.entries(input.steps)) {
+        if (!(ONBOARDING_STEPS as readonly string[]).includes(step)) {
+          throw new ValidationError(`Unknown onboarding step: ${step}`);
+        }
+        if (status !== "pending" && status !== "done" && status !== "skipped") {
+          throw new ValidationError(
+            `Onboarding step ${step} status must be pending, done or skipped`,
+          );
+        }
+        progress.steps[step as OnboardingStep] = status;
+      }
+    }
+    if (input.currentStep !== undefined) {
+      if (
+        input.currentStep !== null &&
+        !(ONBOARDING_STEPS as readonly string[]).includes(input.currentStep)
+      ) {
+        throw new ValidationError(
+          `currentStep must be one of ${ONBOARDING_STEPS.join(", ")} or null`,
+        );
+      }
+      progress.currentStep = input.currentStep;
+    } else if (input.steps !== undefined || input.reset) {
+      progress.currentStep =
+        ONBOARDING_STEPS.find((step) => progress.steps[step] === "pending") ??
+        null;
+    }
+    const at = this.now();
+    if (input.dismissed !== undefined) {
+      progress.dismissedAt = input.dismissed ? at : null;
+    }
+    const allSettled = ONBOARDING_STEPS.every(
+      (step) => progress.steps[step] !== "pending",
+    );
+    if (input.completed === false) {
+      progress.completedAt = null;
+    } else if (input.completed === true || allSettled) {
+      progress.completedAt = progress.completedAt ?? at;
+      if (allSettled) progress.currentStep = null;
+    } else if (!allSettled) {
+      // Reopening (explicit or by setting a step back to pending)
+      // clears completion so the wizard resumes honestly.
+      if (input.completed === false || input.steps !== undefined || input.reset) {
+        progress.completedAt = null;
+      }
+    }
+    progress.updatedAt = at;
+    await this.repo.updateMerchant({ ...merchant, onboarding: progress });
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "onboarding_progress_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: null,
+      afterSummary:
+        ONBOARDING_STEPS.map((s) => `${s}=${progress.steps[s]}`).join(" ") +
+        ` completed=${progress.completedAt !== null}`,
+      at,
+    });
+    return progress;
   }
 
   // ---- integrations: API keys, webhooks, externalRef ------------------
@@ -9034,6 +9363,227 @@ export class LogisticsService {
     return delivery;
   }
 
+  // ---- Wave 6: webhook payload allowlists ---------------------------
+  // Every payload below is an explicit field allowlist: ids, statuses,
+  // amounts (minor units), and timestamps only. Free-text reasons and
+  // notes, customer PII, payment references, redirect URLs, tax
+  // identities/QR payloads, and every secret-shaped field are excluded
+  // by construction, and sanitizeWebhookData() strips secret-shaped
+  // keys again at enqueue time as defense in depth.
+
+  private webhookInvoiceData(
+    invoice: Invoice,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      invoice: {
+        id: invoice.id,
+        number: invoice.number,
+        subscriptionId: invoice.subscriptionId,
+        planId: invoice.planId,
+        status: invoice.status,
+        periodStart: invoice.periodStart,
+        periodEnd: invoice.periodEnd,
+        subtotalMinor: invoice.subtotalMinor,
+        vatRateBps: invoice.vatRateBps,
+        vatMinor: invoice.vatMinor,
+        totalMinor: invoice.totalMinor,
+        currency: invoice.currency,
+        amountPaidMinor: invoice.amountPaidMinor ?? 0,
+        amountCreditedMinor: invoice.amountCreditedMinor ?? 0,
+        amountRefundedMinor: invoice.amountRefundedMinor ?? 0,
+        balanceMinor: invoiceBalanceMinor(invoice),
+        issuedAt: invoice.issuedAt,
+        dueAt: invoice.dueAt,
+        paidAt: invoice.paidAt,
+        createdAt: invoice.createdAt,
+        updatedAt: invoice.updatedAt,
+      },
+      ...extra,
+    };
+  }
+
+  private webhookSubscriptionData(
+    subscription: Subscription,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      subscription: {
+        id: subscription.id,
+        planId: subscription.planId,
+        status: subscription.status,
+        trialEndsAt: subscription.trialEndsAt,
+        currentPeriodStart: subscription.currentPeriodStart,
+        currentPeriodEnd: subscription.currentPeriodEnd,
+        cancelAtPeriodEnd: subscription.cancelAtPeriodEnd === true,
+        cancelledAt: subscription.cancelledAt,
+        createdAt: subscription.createdAt,
+        updatedAt: subscription.updatedAt,
+      },
+      ...extra,
+    };
+  }
+
+  private webhookReturnData(
+    orderReturn: OrderReturn,
+  ): Record<string, unknown> {
+    return {
+      return: {
+        id: orderReturn.id,
+        orderId: orderReturn.orderId,
+        driverId: orderReturn.driverId,
+        status: orderReturn.status,
+        reasonCode: orderReturn.reasonCode ?? null,
+        disposition: orderReturn.disposition ?? null,
+        createdAt: orderReturn.createdAt,
+        receivedBackAt: orderReturn.receivedBackAt,
+      },
+    };
+  }
+
+  private webhookHandoverData(
+    handover: CodHandover,
+  ): Record<string, unknown> {
+    return {
+      handover: {
+        id: handover.id,
+        driverId: handover.driverId,
+        amountMinor: handover.amountMinor,
+        ackStatus: handoverAckStatus(handover),
+        at: handover.at,
+        acknowledgedAt: handover.acknowledgedAt ?? null,
+        disputedAt: handover.disputedAt ?? null,
+        disputeResolvedAt: handover.disputeResolvedAt ?? null,
+      },
+    };
+  }
+
+  private webhookZoneData(zone: Zone): Record<string, unknown> {
+    return {
+      zone: {
+        id: zone.id,
+        name: zone.name,
+        description: zone.description,
+        active: zone.active,
+        createdAt: zone.createdAt,
+        updatedAt: zone.updatedAt,
+      },
+    };
+  }
+
+  private webhookBranchData(branch: MerchantBranch): Record<string, unknown> {
+    // Address/phone/location stay out: id + code + city identify the
+    // branch for sync purposes without shipping contact details.
+    return {
+      branch: {
+        id: branch.id,
+        name: branch.name,
+        code: branch.code,
+        city: branch.city,
+        active: branch.active,
+        createdAt: branch.createdAt,
+        updatedAt: branch.updatedAt,
+      },
+    };
+  }
+
+  private webhookCheckoutData(
+    session: CheckoutSession,
+  ): Record<string, unknown> {
+    // No success/cancel/redirect URLs (they may carry tokens) and no
+    // idempotency key / provider session id.
+    return {
+      checkoutSession: {
+        id: session.id,
+        invoiceId: session.invoiceId,
+        provider: session.provider,
+        status: session.status,
+        amountMinor: session.amountMinor,
+        currency: session.currency,
+        createdAt: session.createdAt,
+        expiresAt: session.expiresAt,
+        completedAt: session.completedAt,
+      },
+    };
+  }
+
+  private webhookRefundData(
+    refund: PaymentRefund,
+    extra: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    return {
+      refund: {
+        id: refund.id,
+        invoiceId: refund.invoiceId,
+        amountMinor: refund.amountMinor,
+        currency: refund.currency,
+        status: refund.status,
+        provider: refund.provider,
+        requestedAt: refund.requestedAt,
+        resolvedAt: refund.resolvedAt,
+      },
+      ...extra,
+    };
+  }
+
+  private webhookDataRequestData(
+    request: DataRequest,
+    previousStatus?: DataRequestStatus,
+  ): Record<string, unknown> {
+    // subjectRef / description / decisionNote are the sensitive core
+    // of a data request and never leave in a webhook.
+    return {
+      dataRequest: {
+        id: request.id,
+        type: request.type,
+        status: request.status,
+        previousStatus: previousStatus ?? null,
+        requestedAt: request.requestedAt,
+        decidedAt: request.decidedAt,
+        completedAt: request.completedAt,
+        anonymizedOrders: request.anonymizedOrders ?? 0,
+      },
+    };
+  }
+
+  private webhookPeriodData(
+    close: FinancialPeriodClose,
+  ): Record<string, unknown> {
+    return {
+      financialPeriod: {
+        id: close.id,
+        periodStart: close.periodStart,
+        periodEnd: close.periodEnd,
+        status: close.status,
+        closedAt: close.closedAt,
+        reopenedAt: close.reopenedAt,
+      },
+    };
+  }
+
+  private webhookInboxAlertData(
+    alert: InboxAlert,
+    previousStatus?: InboxAlert["status"],
+  ): Record<string, unknown> {
+    // Title/body embed driver names and cash amounts; kind + ids are
+    // enough for a receiver to fetch the alert through the API.
+    return {
+      inboxAlert: {
+        id: alert.id,
+        kind: alert.kind,
+        severity: alert.severity,
+        status: alert.status,
+        previousStatus: previousStatus ?? null,
+        orderId: alert.orderId,
+        driverId: alert.driverId,
+        snoozedUntil: alert.snoozedUntil,
+        resolvedAt: alert.resolvedAt,
+        createdAt: alert.createdAt,
+        updatedAt: alert.updatedAt,
+      },
+    };
+  }
+
   /** Fans an event out to the merchant's enabled, subscribed endpoints. */
   private async enqueueWebhookEvent(
     merchantId: string,
@@ -9041,6 +9591,7 @@ export class LogisticsService {
     data: Record<string, unknown>,
     at: string,
   ): Promise<void> {
+    const safeData = sanitizeWebhookData(data) as Record<string, unknown>;
     const endpoints =
       await this.repo.listWebhookEndpointsByMerchant(merchantId);
     for (const endpoint of endpoints) {
@@ -9052,7 +9603,7 @@ export class LogisticsService {
         merchantId,
         endpointId: endpoint.id,
         event,
-        payload: { event, createdAt: at, merchantId, data },
+        payload: { event, createdAt: at, merchantId, data: safeData },
         status: "pending",
         attempts: 0,
         lastError: null,
@@ -9110,7 +9661,7 @@ export class LogisticsService {
       );
     }
     const nowMs = Date.parse(this.now());
-    const pending = await this.repo.listPendingWebhookDeliveries(limit);
+    const pending = await this.repo.listPendingWebhookDeliveries(limit, this.now());
     let attempted = 0;
     let sent = 0;
     let failed = 0;
@@ -9305,6 +9856,24 @@ export class LogisticsService {
       afterSummary: `enabled=${policy.enabled} version=${policy.version}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId,
+      "pricing_policy.updated",
+      {
+        pricingPolicy: {
+          id: policy.id,
+          enabled: policy.enabled,
+          currency: policy.currency,
+          deliveryFee: policy.deliveryFee,
+          driverPay: policy.driverPay,
+          version: policy.version,
+          previousVersion: existing?.version ?? null,
+          createdAt: policy.createdAt,
+          updatedAt: policy.updatedAt,
+        },
+      },
+      at,
+    );
     return policy;
   }
 
@@ -9395,6 +9964,26 @@ export class LogisticsService {
       note: kind,
       at,
     });
+    await this.enqueueWebhookEvent(
+      order.merchantId,
+      "driver_earning.recorded",
+      {
+        driverEarning: {
+          id: earning.id,
+          driverId: earning.driverId,
+          orderId: earning.orderId,
+          kind: earning.kind,
+          amountMinor: earning.amountMinor,
+          baseMinor: earning.baseMinor,
+          commissionMinor: earning.commissionMinor,
+          collectedMinor: earning.collectedMinor,
+          currency: earning.currency,
+          policyVersion: earning.policyVersion,
+          at: earning.at,
+        },
+      },
+      at,
+    );
   }
 
   /**
@@ -9544,6 +10133,10 @@ export class LogisticsService {
       note: `${invoice.number} status=${session.status}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "checkout_session.created",
+      this.webhookCheckoutData(session), at,
+    );
     return session;
   }
 
@@ -9577,6 +10170,10 @@ export class LogisticsService {
     }
     const updated = { ...session, status: "cancelled" as const };
     await this.repo.updateCheckoutSession(updated);
+    await this.enqueueWebhookEvent(
+      merchantId, "checkout_session.cancelled",
+      this.webhookCheckoutData(updated), this.now(),
+    );
     return updated;
   }
 
@@ -9642,6 +10239,10 @@ export class LogisticsService {
       note: `${invoice.number}: ${reason}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      invoice.merchantId, "refund.requested",
+      this.webhookRefundData(refund), at,
+    );
     return refund;
   }
 
@@ -9665,6 +10266,10 @@ export class LogisticsService {
       resolvedAt: this.now(),
     };
     await this.repo.updatePaymentRefund(updated);
+    await this.enqueueWebhookEvent(
+      refund.merchantId, "refund.cancelled",
+      this.webhookRefundData(updated), updated.resolvedAt ?? this.now(),
+    );
     return updated;
   }
 
@@ -9784,6 +10389,13 @@ export class LogisticsService {
           note: providerEventId,
           at,
         });
+        await this.enqueueWebhookEvent(
+          refund.merchantId, "refund.failed",
+          this.webhookRefundData({
+            ...refund, status: "failed", resolvedAt: at,
+          }),
+          at,
+        );
         return { event: record, duplicate: false };
       }
       const invoice = await this.requireInvoice(refund.invoiceId);
@@ -9823,6 +10435,21 @@ export class LogisticsService {
         note: `${invoice.number} balance=${invoiceBalanceMinor(updated)}`,
         at,
       });
+      await this.enqueueWebhookEvent(
+        refund.merchantId, "refund.succeeded",
+        this.webhookRefundData(
+          { ...refund, status: "succeeded", resolvedAt: at },
+          {
+            invoice: {
+              id: updated.id,
+              number: updated.number,
+              status: updated.status,
+              balanceMinor: invoiceBalanceMinor(updated),
+            },
+          },
+        ),
+        at,
+      );
       return { event: record, duplicate: false };
     }
 
@@ -9838,7 +10465,12 @@ export class LogisticsService {
       return reject(`checkout session is ${session.status}`);
     }
     if (Date.parse(session.expiresAt) < Date.parse(at) && session.status !== "completed") {
-      await this.repo.updateCheckoutSession({ ...session, status: "expired" });
+      const expired = { ...session, status: "expired" as const };
+      await this.repo.updateCheckoutSession(expired);
+      await this.enqueueWebhookEvent(
+        session.merchantId, "checkout_session.expired",
+        this.webhookCheckoutData(expired), at,
+      );
       return reject("checkout session expired");
     }
 
@@ -9857,6 +10489,15 @@ export class LogisticsService {
       record.detail = "session completed; no money applied";
       record.appliedAt = at;
       await this.repo.insertPaymentEvent(record);
+      if (session.status !== "completed") {
+        await this.enqueueWebhookEvent(
+          session.merchantId, "checkout_session.completed",
+          this.webhookCheckoutData({
+            ...session, status: "completed", completedAt: at,
+          }),
+          at,
+        );
+      }
       return { event: record, duplicate: false };
     }
 
@@ -9875,6 +10516,21 @@ export class LogisticsService {
         note: providerEventId,
         at,
       });
+      await this.enqueueWebhookEvent(
+        session.merchantId,
+        "payment.failed",
+        {
+          payment: {
+            checkoutSessionId: session.id,
+            invoiceId: session.invoiceId,
+            provider,
+            amountMinor: session.amountMinor,
+            currency: session.currency,
+            at,
+          },
+        },
+        at,
+      );
       return { event: record, duplicate: false };
     }
 
@@ -9946,6 +10602,43 @@ export class LogisticsService {
       note: `${invoice.number} balance=${invoiceBalanceMinor(updated)}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      session.merchantId,
+      "payment.succeeded",
+      {
+        payment: {
+          checkoutSessionId: session.id,
+          invoiceId: session.invoiceId,
+          provider,
+          amountMinor: session.amountMinor,
+          currency: session.currency,
+          at,
+        },
+      },
+      at,
+    );
+    await this.enqueueWebhookEvent(
+      session.merchantId, "invoice.payment_recorded",
+      this.webhookInvoiceData(updated, {
+        payment: { amountMinor: session.amountMinor, method: provider, at },
+      }),
+      at,
+    );
+    if (updated.status === "paid") {
+      await this.enqueueWebhookEvent(
+        session.merchantId, "invoice.paid",
+        this.webhookInvoiceData(updated), at,
+      );
+    }
+    if (session.status !== "completed") {
+      await this.enqueueWebhookEvent(
+        session.merchantId, "checkout_session.completed",
+        this.webhookCheckoutData({
+          ...session, status: "completed", completedAt: at,
+        }),
+        at,
+      );
+    }
     return { event: record, duplicate: false };
   }
 
@@ -10168,6 +10861,10 @@ export class LogisticsService {
       note: `${periodStart} to ${periodEnd}`,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "financial_period.closed",
+      this.webhookPeriodData(close), at,
+    );
     return close;
   }
 
@@ -10210,6 +10907,10 @@ export class LogisticsService {
       note: reason,
       at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "financial_period.reopened",
+      this.webhookPeriodData(updated), at,
+    );
     return updated;
   }
 
@@ -11309,6 +12010,19 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: entry.label, at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "customer_address.created", {
+        customerAddress: {
+          id: entry.id,
+          label: entry.label,
+          city: entry.city,
+          zoneId: entry.zoneId,
+          active: entry.active,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+        },
+      }, at,
+    );
     return entry;
   }
 
@@ -11342,6 +12056,19 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: updated.label, at: updated.updatedAt,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "customer_address.updated", {
+        customerAddress: {
+          id: updated.id,
+          label: updated.label,
+          city: updated.city,
+          zoneId: updated.zoneId,
+          active: updated.active,
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        },
+      }, updated.updatedAt,
+    );
     return updated;
   }
 
@@ -11361,6 +12088,19 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: existing.label, at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "customer_address.deleted", {
+        customerAddress: {
+          id: existing.id,
+          label: existing.label,
+          city: existing.city,
+          zoneId: existing.zoneId,
+          active: existing.active,
+          createdAt: existing.createdAt,
+          updatedAt: existing.updatedAt,
+        },
+      }, this.now(),
+    );
   }
 
   /** Creates an order from a saved address (dropoff snapshot). */
@@ -11466,6 +12206,22 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: template.name, at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "recurring_template.created", {
+        recurringTemplate: {
+          id: template.id,
+          name: template.name,
+          active: template.active,
+          cadence: template.cadence,
+          intervalCount: template.intervalCount,
+          nextRunAt: template.nextRunAt,
+          endsAt: template.endsAt,
+          generationCount: template.generationCount,
+          createdAt: template.createdAt,
+          updatedAt: template.updatedAt,
+        },
+      }, at,
+    );
     return template;
   }
 
@@ -11497,6 +12253,22 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: updated.name, at: updated.updatedAt,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "recurring_template.updated", {
+        recurringTemplate: {
+          id: updated.id,
+          name: updated.name,
+          active: updated.active,
+          cadence: updated.cadence,
+          intervalCount: updated.intervalCount,
+          nextRunAt: updated.nextRunAt,
+          endsAt: updated.endsAt,
+          generationCount: updated.generationCount,
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        },
+      }, updated.updatedAt,
+    );
     return updated;
   }
 
@@ -11515,6 +12287,22 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: existing.name, at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "recurring_template.deleted", {
+        recurringTemplate: {
+          id: existing.id,
+          name: existing.name,
+          active: existing.active,
+          cadence: existing.cadence,
+          intervalCount: existing.intervalCount,
+          nextRunAt: existing.nextRunAt,
+          endsAt: existing.endsAt,
+          generationCount: existing.generationCount,
+          createdAt: existing.createdAt,
+          updatedAt: existing.updatedAt,
+        },
+      }, this.now(),
+    );
   }
 
   /**
@@ -11603,6 +12391,12 @@ export class LogisticsService {
         note: `generated=${generated.length} skipped=${skippedExisting}`,
         at: this.now(),
       });
+      await this.enqueueWebhookEvent(
+        merchantId,
+        "recurring_orders.generated",
+        { generated, skippedExisting, templatesDue: plan.length },
+        this.now(),
+      );
       return { generated, skippedExisting, templatesDue: plan.length };
     });
   }
@@ -11663,6 +12457,24 @@ export class LogisticsService {
       orderId: null, driverId: vehicle.assignedDriverId, amountMinor: null,
       note: vehicle.plate, at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "vehicle.created", {
+        vehicle: {
+          id: vehicle.id,
+          plate: vehicle.plate,
+          label: vehicle.label,
+          type: vehicle.type,
+          capacityKg: vehicle.capacityKg,
+          capacityOrders: vehicle.capacityOrders,
+          maintenanceDueAt: vehicle.maintenanceDueAt,
+          insuranceDueAt: vehicle.insuranceDueAt,
+          active: vehicle.active,
+          assignedDriverId: vehicle.assignedDriverId,
+          createdAt: vehicle.createdAt,
+          updatedAt: vehicle.updatedAt,
+        },
+      }, at,
+    );
     return vehicle;
   }
 
@@ -11686,6 +12498,24 @@ export class LogisticsService {
       orderId: null, driverId: updated.assignedDriverId, amountMinor: null,
       note: updated.plate, at: updated.updatedAt,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "vehicle.updated", {
+        vehicle: {
+          id: updated.id,
+          plate: updated.plate,
+          label: updated.label,
+          type: updated.type,
+          capacityKg: updated.capacityKg,
+          capacityOrders: updated.capacityOrders,
+          maintenanceDueAt: updated.maintenanceDueAt,
+          insuranceDueAt: updated.insuranceDueAt,
+          active: updated.active,
+          assignedDriverId: updated.assignedDriverId,
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        },
+      }, updated.updatedAt,
+    );
     return updated;
   }
 
@@ -11708,6 +12538,24 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: existing.plate, at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "vehicle.deleted", {
+        vehicle: {
+          id: existing.id,
+          plate: existing.plate,
+          label: existing.label,
+          type: existing.type,
+          capacityKg: existing.capacityKg,
+          capacityOrders: existing.capacityOrders,
+          maintenanceDueAt: existing.maintenanceDueAt,
+          insuranceDueAt: existing.insuranceDueAt,
+          active: existing.active,
+          assignedDriverId: existing.assignedDriverId,
+          createdAt: existing.createdAt,
+          updatedAt: existing.updatedAt,
+        },
+      }, this.now(),
+    );
   }
 
   private async validateShiftInput(
@@ -11800,6 +12648,20 @@ export class LogisticsService {
       orderId: null, driverId: shift.driverId, amountMinor: null,
       note: `${shift.startsAt}..${shift.endsAt}`, at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "driver_shift.created", {
+        driverShift: {
+          id: shift.id,
+          driverId: shift.driverId,
+          vehicleId: shift.vehicleId,
+          startsAt: shift.startsAt,
+          endsAt: shift.endsAt,
+          status: shift.status,
+          createdAt: shift.createdAt,
+          updatedAt: shift.updatedAt,
+        },
+      }, at,
+    );
     return shift;
   }
 
@@ -11839,6 +12701,20 @@ export class LogisticsService {
       orderId: null, driverId: updated.driverId, amountMinor: null,
       note: updated.status, at: updated.updatedAt,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "driver_shift.updated", {
+        driverShift: {
+          id: updated.id,
+          driverId: updated.driverId,
+          vehicleId: updated.vehicleId,
+          startsAt: updated.startsAt,
+          endsAt: updated.endsAt,
+          status: updated.status,
+          createdAt: updated.createdAt,
+          updatedAt: updated.updatedAt,
+        },
+      }, updated.updatedAt,
+    );
     return updated;
   }
 
@@ -11855,6 +12731,20 @@ export class LogisticsService {
       orderId: null, driverId: existing.driverId, amountMinor: null,
       note: null, at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "driver_shift.deleted", {
+        driverShift: {
+          id: existing.id,
+          driverId: existing.driverId,
+          vehicleId: existing.vehicleId,
+          startsAt: existing.startsAt,
+          endsAt: existing.endsAt,
+          status: existing.status,
+          createdAt: existing.createdAt,
+          updatedAt: existing.updatedAt,
+        },
+      }, this.now(),
+    );
   }
 
   /** Availability view: who is on shift now / next shift per driver. */
@@ -11996,22 +12886,32 @@ export class LogisticsService {
     for (const [key, draft] of desired) {
       const live = liveByKey.get(key);
       if (!live) {
-        await this.repo.insertInboxAlert({
+        const alert: InboxAlert = {
           ...draft, id: this.idGen(), merchantId, status: "open",
           acknowledgedBy: null, acknowledgedAt: null, snoozedUntil: null,
           resolvedAt: null, createdAt: now, updatedAt: now,
-        });
+        };
+        await this.repo.insertInboxAlert(alert);
+        await this.enqueueWebhookEvent(
+          merchantId, "inbox_alert.created",
+          this.webhookInboxAlertData(alert), now,
+        );
         created += 1;
       } else if (
         live.status === "snoozed" &&
         live.snoozedUntil !== null &&
         Date.parse(live.snoozedUntil) <= nowMs
       ) {
-        await this.repo.updateInboxAlert({
+        const reopened: InboxAlert = {
           ...live, status: "open", snoozedUntil: null,
           severity: draft.severity, title: draft.title, body: draft.body,
           updatedAt: now,
-        });
+        };
+        await this.repo.updateInboxAlert(reopened);
+        await this.enqueueWebhookEvent(
+          merchantId, "inbox_alert.status_changed",
+          this.webhookInboxAlertData(reopened, live.status), now,
+        );
       } else if (live.severity !== draft.severity || live.title !== draft.title) {
         await this.repo.updateInboxAlert({
           ...live, severity: draft.severity, title: draft.title,
@@ -12021,9 +12921,14 @@ export class LogisticsService {
     }
     for (const alert of existing) {
       if (alert.status !== "resolved" && !desired.has(alert.dedupeKey)) {
-        await this.repo.updateInboxAlert({
+        const autoResolved: InboxAlert = {
           ...alert, status: "resolved", resolvedAt: now, updatedAt: now,
-        });
+        };
+        await this.repo.updateInboxAlert(autoResolved);
+        await this.enqueueWebhookEvent(
+          merchantId, "inbox_alert.status_changed",
+          this.webhookInboxAlertData(autoResolved, alert.status), now,
+        );
         resolved += 1;
       }
     }
@@ -12101,6 +13006,10 @@ export class LogisticsService {
       orderId: alert.orderId, driverId: alert.driverId, amountMinor: null,
       note: alert.kind, at,
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "inbox_alert.status_changed",
+      this.webhookInboxAlertData(updated, alert.status), at,
+    );
     return updated;
   }
 
@@ -12408,6 +13317,10 @@ export class LogisticsService {
       orderId: null, driverId: null, amountMinor: null,
       note: JSON.stringify(result), at: this.now(),
     });
+    await this.enqueueWebhookEvent(
+      merchantId, "config.imported", { configImport: { ...result } },
+      this.now(),
+    );
     return result;
   }
 
@@ -12487,11 +13400,19 @@ export class LogisticsService {
       subscription.status === "past_due" &&
       invoice.periodStart === subscription.currentPeriodStart
     ) {
-      await this.repo.updateSubscription({
+      const revived = {
         ...subscription,
-        status: "active",
+        status: "active" as const,
         updatedAt: at,
-      });
+      };
+      await this.repo.updateSubscription(revived);
+      await this.enqueueWebhookEvent(
+        invoice.merchantId, "subscription.status_changed",
+        this.webhookSubscriptionData(revived, {
+          previousStatus: "past_due",
+        }),
+        at,
+      );
     }
   }
 
@@ -12835,6 +13756,49 @@ export function invoiceSettledMinor(invoice: Invoice): number {
 
 export function invoiceBalanceMinor(invoice: Invoice): number {
   return Math.max(0, invoice.totalMinor - invoiceSettledMinor(invoice));
+}
+
+/**
+ * Keys that must never appear in a webhook payload (Wave 6 defense
+ * in depth). Payload builders already allowlist fields; this strips
+ * secret-shaped keys recursively so a future builder mistake cannot
+ * leak a token/code/secret/subject reference to a merchant endpoint.
+ * Matching is by exact key (case-insensitive) or a secret/token
+ * suffix, so legitimate fields like branch `code` or `reasonCode`
+ * survive.
+ */
+const WEBHOOK_FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+  "secret", "storedsecret", "token", "trackingtoken",
+  "confirmationcode", "confirmationcodehash", "password",
+  "currentpassword", "newpassword", "apikey", "keyhash",
+  "recoverycodes", "recoverycode", "totpcode", "otpauthurl",
+  "subjectref", "csrf", "csrftoken", "devtoken", "accesskey",
+  "qrpayload", "sellervatnumber", "buyervatnumber",
+  "buyercommercialregistrationnumber", "paymentreference",
+  "idempotencykey", "successurl", "cancelurl", "redirecturl",
+  "providersessionid", "providerrefundid", "suspensionreason",
+]);
+
+export function sanitizeWebhookData(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => sanitizeWebhookData(entry));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const lower = key.toLowerCase();
+      if (
+        WEBHOOK_FORBIDDEN_KEYS.has(lower) ||
+        lower.endsWith("secret") ||
+        lower.endsWith("token")
+      ) {
+        continue;
+      }
+      out[key] = sanitizeWebhookData(entry);
+    }
+    return out;
+  }
+  return value;
 }
 
 function redactNotificationPayload(

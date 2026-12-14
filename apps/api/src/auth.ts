@@ -154,6 +154,14 @@ function secretsEqual(a: string, b: string): boolean {
 
 export interface AuthStoreOptions {
   sessionTtlMs?: number;
+  /**
+   * Injectable clock (ms since epoch), Wave 6 chaos testing of
+   * expiry behaviour under clock skew. Defaults to Date.now.
+   * Production must leave this unset: a skewed host clock shifts
+   * every expiry by the skew amount (forward = sessions/tokens die
+   * early, fail-closed; backward = they live TTL + skew).
+   */
+  now?: () => number;
   /** AES-256-GCM key for TOTP secrets at rest (G-32). */
   mfaEncryptionKey?: EncryptionKey | null;
   /** User access-key lifetime (G-12); default 90 days. */
@@ -174,6 +182,11 @@ export class AuthStore {
   sessionTtlMs: number;
   accessKeyTtlMs: number;
   mfaEncryptionKey: EncryptionKey | null;
+  private nowFn: () => number;
+
+  private nowMs(): number {
+    return this.nowFn();
+  }
 
   constructor(db?: DatabaseSync, options: AuthStoreOptions = {}) {
     this.db = db ?? new DatabaseSync(":memory:");
@@ -186,6 +199,7 @@ export class AuthStore {
         ? options.accessKeyTtlMs
         : DEFAULT_ACCESS_KEY_TTL_MS;
     this.mfaEncryptionKey = options.mfaEncryptionKey ?? null;
+    this.nowFn = options.now ?? Date.now;
     this.db.exec(SCHEMA);
     // Migration for pre-Phase-B databases: CSRF hash per session.
     const cols = this.db
@@ -211,7 +225,7 @@ export class AuthStore {
         "ALTER TABLE auth_credentials ADD COLUMN expires_at INTEGER",
       );
     }
-    const migratedAt = Date.now();
+    const migratedAt = this.nowMs();
     this.db
       .prepare(
         `UPDATE auth_credentials
@@ -242,7 +256,7 @@ export class AuthStore {
       options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
         ? options.ttlMs
         : this.accessKeyTtlMs;
-    const now = Date.now();
+    const now = this.nowMs();
     this.db
       .prepare("DELETE FROM auth_credentials WHERE user_id = ?")
       .run(userId);
@@ -273,7 +287,7 @@ export class AuthStore {
           : new Date(Number(row.created_at)).toISOString(),
       expiresAt:
         expiresAtMs === null ? null : new Date(expiresAtMs).toISOString(),
-      expired: expiresAtMs !== null && expiresAtMs <= Date.now(),
+      expired: expiresAtMs !== null && expiresAtMs <= this.nowMs(),
     };
   }
 
@@ -311,7 +325,7 @@ export class AuthStore {
       return null;
     }
     // Expired keys never authenticate and are dropped on sight (G-12).
-    if (row.expires_at !== null && Number(row.expires_at) <= Date.now()) {
+    if (row.expires_at !== null && Number(row.expires_at) <= this.nowMs()) {
       this.db
         .prepare("DELETE FROM auth_credentials WHERE access_key_hash = ?")
         .run(hash);
@@ -335,7 +349,7 @@ export class AuthStore {
         `INSERT INTO auth_sessions (token_hash, user_id, expires_at)
          VALUES (?, ?, ?)`,
       )
-      .run(hashSecret(token), userId, Date.now() + this.sessionTtlMs);
+      .run(hashSecret(token), userId, this.nowMs() + this.sessionTtlMs);
     return token;
   }
 
@@ -358,7 +372,7 @@ export class AuthStore {
     if (!row || !matches) {
       return null;
     }
-    if (Number(row.expires_at) <= Date.now()) {
+    if (Number(row.expires_at) <= this.nowMs()) {
       this.db
         .prepare("DELETE FROM auth_sessions WHERE token_hash = ?")
         .run(hash);
@@ -368,7 +382,7 @@ export class AuthStore {
   }
 
   /** Deletes every expired session; returns how many were removed. */
-  cleanupExpiredSessions(now: number = Date.now()): number {
+  cleanupExpiredSessions(now: number = this.nowMs()): number {
     const result: any = this.db
       .prepare("DELETE FROM auth_sessions WHERE expires_at <= ?")
       .run(now);
@@ -395,7 +409,7 @@ export class AuthStore {
   }
 
   /** Wave 2 (S-014): account lockout after repeated failures. */
-  loginLockStatus(userId: string, now: number = Date.now()): { locked: boolean; lockedUntil: string | null; failures: number } {
+  loginLockStatus(userId: string, now: number = this.nowMs()): { locked: boolean; lockedUntil: string | null; failures: number } {
     const row:any=this.db.prepare("SELECT failures, locked_until FROM auth_login_lockout WHERE user_id=?").get(userId);
     if(!row) return {locked:false,lockedUntil:null,failures:0};
     const until=row.locked_until===null?null:Number(row.locked_until);
@@ -403,7 +417,7 @@ export class AuthStore {
   }
   clearLoginLockout(userId:string):void{this.db.prepare("DELETE FROM auth_login_lockout WHERE user_id=?").run(userId);}
   private recordLoginFailure(userId:string):void{
-    const now=Date.now(); const windowMs=15*60*1000;
+    const now=this.nowMs(); const windowMs=15*60*1000;
     const row:any=this.db.prepare("SELECT failures, window_started_at FROM auth_login_lockout WHERE user_id=?").get(userId);
     let failures=1; let started=now;
     if(row && now-Number(row.window_started_at)<=windowMs){failures=Number(row.failures)+1;started=Number(row.window_started_at);}
@@ -436,7 +450,7 @@ export class AuthStore {
            password_hash = excluded.password_hash,
            updated_at = excluded.updated_at`,
       )
-      .run(userId, encoded, Date.now());
+      .run(userId, encoded, this.nowMs());
   }
 
   hasPassword(userId: string): boolean {
@@ -521,13 +535,13 @@ export class AuthStore {
         `INSERT INTO auth_tokens (token_hash, user_id, purpose, expires_at)
          VALUES (?, ?, ?, ?)`,
       )
-      .run(hashSecret(token), userId, purpose, Date.now() + ttlMs);
+      .run(hashSecret(token), userId, purpose, this.nowMs() + ttlMs);
     this.db
       .prepare(
         `INSERT INTO auth_email_outbox (user_id, purpose, created_at)
          VALUES (?, ?, ?)`,
       )
-      .run(userId, purpose, Date.now());
+      .run(userId, purpose, this.nowMs());
     return token;
   }
 
@@ -554,13 +568,13 @@ export class AuthStore {
     if (!row || !matches || row.used_at !== null) {
       return null;
     }
-    if (Number(row.expires_at) <= Date.now()) {
+    if (Number(row.expires_at) <= this.nowMs()) {
       this.db.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").run(hash);
       return null;
     }
     this.db
       .prepare("UPDATE auth_tokens SET used_at = ? WHERE token_hash = ?")
-      .run(Date.now(), hash);
+      .run(this.nowMs(), hash);
     return row.user_id as string;
   }
 
@@ -579,7 +593,7 @@ export class AuthStore {
     nowMs?: number;
     userIds?: string[] | null;
   }): { passwordReset: number; emailVerification: number } {
-    const nowMs = input.nowMs ?? Date.now();
+    const nowMs = input.nowMs ?? this.nowMs();
     const userIds = input.userIds ?? null;
     if (userIds !== null && userIds.length === 0) {
       return { passwordReset: 0, emailVerification: 0 };
@@ -717,7 +731,7 @@ export class AuthStore {
       throw new Error("MFA is already enabled; disable it before re-enrolling");
     }
     const secret = generateTotpSecret();
-    const now = Date.now();
+    const now = this.nowMs();
     this.db
       .prepare(
         `INSERT INTO auth_mfa
@@ -759,7 +773,7 @@ export class AuthStore {
       return null;
     }
     const recoveryCodes = generateRecoveryCodes(10);
-    const now = Date.now();
+    const now = this.nowMs();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
@@ -828,7 +842,7 @@ export class AuthStore {
           .prepare(
             "UPDATE auth_mfa_recovery SET used_at = ? WHERE user_id = ? AND code_hash = ?",
           )
-          .run(Date.now(), userId, candidate.code_hash);
+          .run(this.nowMs(), userId, candidate.code_hash);
         return { method: "recovery" };
       }
     }

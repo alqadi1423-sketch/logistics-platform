@@ -22,6 +22,7 @@ let orderFilter = "all";
 let orderSearch = "";
 const selectedOrders = new Set();
 let inboxUnread = 0;
+let onboardingProgress = null; // manager only; null = not loaded
 
 const isManager = () => me && me.role === "merchant_manager";
 const inMerchant = () => !!(me && me.merchantId);
@@ -213,6 +214,14 @@ const NAV = [
   { id: "account", label: "حسابي", icon: "user", show: () => !!me },
 ];
 const VIEW_TITLES = Object.fromEntries(NAV.map((n) => [n.id, n.label]));
+/* Full-page wizards reached from banners/buttons, not the nav:
+   onboarding (new merchant) and end-of-day close (manager). */
+VIEW_TITLES.onboarding = "تهيئة المتجر";
+VIEW_TITLES["day-close"] = "إغلاق اليوم";
+const EXTRA_VIEWS = ["onboarding", "day-close"];
+const viewAllowed = (view) =>
+  NAV.some((n) => n.id === view && n.show()) ||
+  (EXTRA_VIEWS.includes(view) && isManager());
 
 function attentionCount() {
   return orders.filter((o) => o.status === "new").length;
@@ -287,7 +296,7 @@ function go(view) {
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
   me = null; orders = []; drivers = []; pendingReturns = []; handovers = [];
-  inboxUnread = 0;
+  inboxUnread = 0; onboardingProgress = null;
   selectedOrders.clear();
   boot();
 };
@@ -329,6 +338,12 @@ async function loadCore() {
     try {
       inboxUnread = (await api("GET", mp("/inbox"))).unread || 0;
     } catch { /* badge only; the inbox view surfaces the error */ }
+  }
+  if (isManager()) {
+    try {
+      onboardingProgress =
+        (await api("GET", mp("/onboarding"))).onboarding;
+    } catch { onboardingProgress = null; }
   }
 }
 async function reload(rerender = true) {
@@ -390,7 +405,9 @@ function visibleOrders() {
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 function orderRow(o) {
-  const canBulk = isManager() && o.status === "new";
+  /* Selection serves bulk assign (manager, new orders) and batch
+     label printing (manager/staff, any status). */
+  const canSelect = me.role !== "driver";
   const quickAssign = isManager() && o.status === "new" && drivers.length
     ? '<span class="assign-inline"><select id="qa-' + esc(o.id) +
       '" aria-label="اختر مندوبًا">' +
@@ -400,12 +417,10 @@ function orderRow(o) {
       '">إسناد</button></span>'
     : "";
   return '<tr class="clickable" data-order="' + esc(o.id) + '">' +
-    (isManager()
-      ? '<td>' + (canBulk
-          ? '<input type="checkbox" data-select="' + esc(o.id) + '"' +
-            (selectedOrders.has(o.id) ? " checked" : "") +
-            ' aria-label="تحديد الطلب" class="u37">'
-          : "") + "</td>"
+    (canSelect
+      ? '<td><input type="checkbox" data-select="' + esc(o.id) + '"' +
+        (selectedOrders.has(o.id) ? " checked" : "") +
+        ' aria-label="تحديد الطلب" class="u37"></td>'
       : "") +
     '<td><span class="cell-main">' + esc(o.customerName) + "</span>" +
     '<div class="cell-sub ltr">' + esc(o.customerPhone) + "</div>" +
@@ -424,17 +439,41 @@ function orderRow(o) {
       : '<span class="muted">مدفوع</span>') + "</td>" +
     "<td>" + quickAssign + "</td></tr>";
 }
+function onboardingBanner() {
+  if (!isManager() || !onboardingProgress ||
+      onboardingProgress.completedAt || onboardingProgress.dismissedAt) {
+    return "";
+  }
+  const settled = Object.values(onboardingProgress.steps)
+    .filter((s) => s !== "pending").length;
+  return '<div class="banner info">' + icon("flag") +
+    "<div><b>أكمل تهيئة متجرك</b> — فرع ومنطقة ومندوب وتسعير، " +
+    "كلها اختيارية. أنجزت " + num(settled) + " من " + num(4) +
+    " خطوات، وتقدّمك محفوظ.</div>" +
+    '<span class="spacer"></span>' +
+    '<button class="btn sm" id="onboardingGo">' +
+    (settled ? "متابعة التهيئة" : "بدء التهيئة") + "</button>" +
+    '<button class="btn ghost sm" id="onboardingDismiss">إخفاء</button></div>';
+}
 function renderOrders() {
   const root = $("viewRoot");
   const list = visibleOrders();
-  const bulkBar = isManager() && selectedOrders.size
-    ? '<div class="banner info">' + icon("users") +
-      "<div><b>" + num(selectedOrders.size) + " طلبًا محددًا.</b> أسندها كلها لمندوب واحد:</div>" +
+  const selectedList = orders.filter((o) => selectedOrders.has(o.id));
+  const canBulkAssign = isManager() && selectedList.length > 0 &&
+    selectedList.every((o) => o.status === "new") && drivers.length > 0;
+  const bulkBar = me.role !== "driver" && selectedOrders.size
+    ? '<div class="banner info">' + icon("box") +
+      "<div><b>" + num(selectedOrders.size) + " طلبًا محددًا.</b></div>" +
       '<span class="spacer"></span>' +
-      '<span class="assign-inline"><select id="bulkDriver" aria-label="مندوب الإسناد الجماعي">' +
-      drivers.map((d) => '<option value="' + esc(d.id) + '">' +
-        esc(d.name) + "</option>").join("") +
-      '</select><button class="btn sm" id="bulkAssignBtn">إسناد الكل</button>' +
+      '<span class="assign-inline">' +
+      '<button class="btn secondary sm" id="bulkLabelsBtn">' +
+      icon("printer") + "طباعة الملصقات</button>" +
+      (canBulkAssign
+        ? '<select id="bulkDriver" aria-label="مندوب الإسناد الجماعي">' +
+          drivers.map((d) => '<option value="' + esc(d.id) + '">' +
+            esc(d.name) + "</option>").join("") +
+          '</select><button class="btn sm" id="bulkAssignBtn">إسناد الكل</button>'
+        : "") +
       '<button class="btn ghost sm" id="bulkClearBtn">إلغاء التحديد</button></span></div>'
     : "";
   root.innerHTML =
@@ -443,7 +482,7 @@ function renderOrders() {
         "<div>هذه طلباتك المسندة. العمل الميداني الكامل في واجهة المندوب.</div>" +
         '<span class="spacer"></span><a class="btn sm" href="/driver">فتح مهامي</a></div>'
       : "") +
-    kpiHtml() + bulkBar +
+    onboardingBanner() + kpiHtml() + bulkBar +
     '<div class="toolbar"><div class="filter-tabs" role="tablist" aria-label="تصفية الطلبات">' +
     FILTERS.map((f) =>
       '<button role="tab" data-filter="' + f.id + '" aria-selected="' +
@@ -461,7 +500,10 @@ function renderOrders() {
     '<div class="card"><div class="table-wrap">' +
     (list.length
       ? '<table class="orders-table"><thead><tr>' +
-        (isManager() ? "<th></th>" : "") +
+        (me.role !== "driver"
+          ? '<th><input type="checkbox" id="selectAllOrders" class="u37" ' +
+            'aria-label="تحديد كل الطلبات الظاهرة"></th>'
+          : "") +
         "<th>العميل</th><th>وجهة التسليم</th><th>الحالة</th><th>المندوب</th>" +
         "<th>التحصيل</th><th></th></tr></thead><tbody>" +
         list.map(orderRow).join("") + "</tbody></table>"
@@ -555,6 +597,34 @@ function renderOrders() {
   };
   const bulkClear = $("bulkClearBtn");
   if (bulkClear) bulkClear.onclick = () => { selectedOrders.clear(); renderOrders(); };
+  const bulkLabels = $("bulkLabelsBtn");
+  if (bulkLabels) bulkLabels.onclick = () =>
+    openLabelsSheet([...selectedOrders]);
+  const selectAll = $("selectAllOrders");
+  if (selectAll) {
+    selectAll.checked = list.length > 0 &&
+      list.every((o) => selectedOrders.has(o.id));
+    selectAll.onchange = () => {
+      for (const o of list) {
+        if (selectAll.checked) selectedOrders.add(o.id);
+        else selectedOrders.delete(o.id);
+      }
+      renderOrders();
+    };
+  }
+  const obGo = $("onboardingGo");
+  if (obGo) obGo.onclick = () => go("onboarding");
+  const obDismiss = $("onboardingDismiss");
+  if (obDismiss) obDismiss.onclick = async () => {
+    await busy(obDismiss, async () => {
+      try {
+        onboardingProgress = (await api("POST", mp("/onboarding"),
+          { dismissed: true })).onboarding;
+        renderOrders();
+        toast("أُخفي التذكير. التهيئة متاحة من إعدادات المتجر.");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
   root.querySelectorAll("[data-order]").forEach((row) => {
     row.onclick = () => openOrderDrawer(row.getAttribute("data-order"));
   });
@@ -615,6 +685,10 @@ function renderDrawer({ order: o, events, proofs }) {
   if (isManager() && pending) {
     actions.push('<button class="btn block" id="drawerConfirmReturn">' +
       icon("check") + "تأكيد استلام المرتجع فعليًا</button>");
+  }
+  if (me.role !== "driver") {
+    actions.push('<button class="btn secondary block" id="drawerLabel">' +
+      icon("printer") + "طباعة ملصق الشحنة</button>");
   }
   if (o.status === "delivered" && proofs.some((p) => p.type === "photo")) {
     actions.push('<button class="btn secondary block" id="drawerProof">' +
@@ -742,6 +816,8 @@ function renderDrawer({ order: o, events, proofs }) {
     act(() => api("POST",
       mp("/returns/" + encodeURIComponent(pending.id) + "/confirm"), {}),
       "تأكد استلام المرتجع."));
+  const labelBtn = $("drawerLabel");
+  if (labelBtn) labelBtn.onclick = () => openLabelsSheet([o.id]);
   const proofBtn = $("drawerProof");
   if (proofBtn) proofBtn.onclick = async () => {
     await busy(proofBtn, async () => {
@@ -1013,9 +1089,15 @@ function renderDrivers() {
             (outstanding > 0 ? money(outstanding)
               : '<span class="muted">لا مستحق</span>') + "</td>" +
             "<td>" + locationCell(d) + "</td>" +
-            "<td>" + (isManager() && outstanding > 0
+            '<td><span class="row-actions">' +
+            (isManager()
+              ? '<button class="btn secondary sm" data-route-sheet="' +
+                esc(d.id) + '">' + icon("route") + "ورقة المسار</button>"
+              : "") +
+            (isManager() && outstanding > 0
               ? '<button class="btn secondary sm" data-handover="' +
-                esc(d.id) + '">استلام نقد</button>' : "") + "</td></tr>";
+                esc(d.id) + '">استلام نقد</button>' : "") +
+            "</span></td></tr>";
         }).join("") + "</tbody></table>"
       : emptyState({
           icon: "truck", title: "لا مناديب بعد",
@@ -1030,6 +1112,9 @@ function renderDrivers() {
   if ($("emptyAddDriver")) $("emptyAddDriver").onclick = add;
   root.querySelectorAll("[data-handover]").forEach((b) => {
     b.onclick = () => openHandover(b.getAttribute("data-handover"));
+  });
+  root.querySelectorAll("[data-route-sheet]").forEach((b) => {
+    b.onclick = () => openRouteSheet(b.getAttribute("data-route-sheet"));
   });
 }
 function openAddDriver() {
@@ -1142,7 +1227,12 @@ function renderCash() {
     String(b.at).localeCompare(String(a.at)));
   root.innerHTML =
     '<div class="page-head"><div><h2>النقد والتسويات</h2>' +
-    "<p>إغلاق اليوم: ما حصّله المناديب، ما سلّموه، وما تبقّى عليهم.</p></div></div>" +
+    "<p>إغلاق اليوم: ما حصّله المناديب، ما سلّموه، وما تبقّى عليهم.</p></div>" +
+    '<div class="spacer"></div>' +
+    (isManager()
+      ? '<button class="btn" id="dayCloseBtn">' + icon("clipboard") +
+        "معالج إغلاق اليوم</button>"
+      : "") + "</div>" +
     '<div class="kpi-row u47">' +
     '<div class="kpi"><span class="k-label">' + icon("cash") +
     'المستحق على المناديب الآن</span><span class="k-value u16">' +
@@ -1273,6 +1363,8 @@ function renderCash() {
     b.onclick = () => openHandoverReverse(
       handovers.find((h) => h.id === b.getAttribute("data-reverse-handover")));
   });
+  const dayCloseBtn = $("dayCloseBtn");
+  if (dayCloseBtn) dayCloseBtn.onclick = () => go("day-close");
   $("debtsShowAll").onchange = loadDebtsSection;
   loadDebtsSection();
   if (isManager()) {
@@ -1755,11 +1847,71 @@ function openCreateApiKey() {
 }
 function openCreateWebhook() {
   const events = [
-    ["whEvCreated", "order.created", "طلب جديد", true],
-    ["whEvStatus", "order.status_changed", "تغيّر حالة الطلب", true],
-    ["whEvDelivered", "order.delivered", "تم التسليم", false],
-    ["whEvFailed", "order.failed", "تعذّر التسليم", false],
-    ["whEvCod", "cod.handed_over", "تسليم النقد للمتجر", false],
+    ["whEv0", "order.created", "طلب جديد", true],
+    ["whEv1", "order.status_changed", "تغيّر حالة الطلب", true],
+    ["whEv2", "order.delivered", "تم التسليم", false],
+    ["whEv3", "order.failed", "تعذّر التسليم", false],
+    ["whEv4", "cod.handed_over", "تسليم النقد للمتجر", false],
+    ["whEv5", "cod.handover_acknowledged", "cod.handover_acknowledged", false],
+    ["whEv6", "cod.handover_disputed", "cod.handover_disputed", false],
+    ["whEv7", "cod.handover_dispute_resolved", "cod.handover_dispute_resolved", false],
+    ["whEv8", "cash_adjustment.recorded", "cash_adjustment.recorded", false],
+    ["whEv9", "debt.collected", "debt.collected", false],
+    ["whEv10", "debt.written_off", "debt.written_off", false],
+    ["whEv11", "return.reported", "return.reported", false],
+    ["whEv12", "return.confirmed", "return.confirmed", false],
+    ["whEv13", "zone.created", "zone.created", false],
+    ["whEv14", "zone.updated", "zone.updated", false],
+    ["whEv15", "zone.deleted", "zone.deleted", false],
+    ["whEv16", "branch.created", "branch.created", false],
+    ["whEv17", "branch.updated", "branch.updated", false],
+    ["whEv18", "branch.deleted", "branch.deleted", false],
+    ["whEv19", "pricing_policy.updated", "pricing_policy.updated", false],
+    ["whEv20", "driver_earning.recorded", "driver_earning.recorded", false],
+    ["whEv21", "financial_period.closed", "financial_period.closed", false],
+    ["whEv22", "financial_period.reopened", "financial_period.reopened", false],
+    ["whEv23", "data_request.created", "data_request.created", false],
+    ["whEv24", "data_request.status_changed", "data_request.status_changed", false],
+    ["whEv25", "merchant.suspended", "merchant.suspended", false],
+    ["whEv26", "merchant.reactivated", "merchant.reactivated", false],
+    ["whEv27", "subscription.trial_extended", "subscription.trial_extended", false],
+    ["whEv28", "subscription.plan_changed", "subscription.plan_changed", false],
+    ["whEv29", "subscription.cancelled", "subscription.cancelled", false],
+    ["whEv30", "subscription.reactivated", "subscription.reactivated", false],
+    ["whEv31", "subscription.status_changed", "subscription.status_changed", false],
+    ["whEv32", "invoice.generated", "invoice.generated", false],
+    ["whEv33", "invoice.issued", "invoice.issued", false],
+    ["whEv34", "invoice.payment_recorded", "invoice.payment_recorded", false],
+    ["whEv35", "invoice.paid", "invoice.paid", false],
+    ["whEv36", "invoice.voided", "invoice.voided", false],
+    ["whEv37", "invoice.overdue", "invoice.overdue", false],
+    ["whEv38", "invoice.credit_note_issued", "invoice.credit_note_issued", false],
+    ["whEv39", "checkout_session.created", "checkout_session.created", false],
+    ["whEv40", "checkout_session.cancelled", "checkout_session.cancelled", false],
+    ["whEv41", "checkout_session.completed", "checkout_session.completed", false],
+    ["whEv42", "checkout_session.expired", "checkout_session.expired", false],
+    ["whEv43", "payment.succeeded", "payment.succeeded", false],
+    ["whEv44", "payment.failed", "payment.failed", false],
+    ["whEv45", "refund.requested", "refund.requested", false],
+    ["whEv46", "refund.cancelled", "refund.cancelled", false],
+    ["whEv47", "refund.succeeded", "refund.succeeded", false],
+    ["whEv48", "refund.failed", "refund.failed", false],
+    ["whEv49", "customer_address.created", "customer_address.created", false],
+    ["whEv50", "customer_address.updated", "customer_address.updated", false],
+    ["whEv51", "customer_address.deleted", "customer_address.deleted", false],
+    ["whEv52", "recurring_template.created", "recurring_template.created", false],
+    ["whEv53", "recurring_template.updated", "recurring_template.updated", false],
+    ["whEv54", "recurring_template.deleted", "recurring_template.deleted", false],
+    ["whEv55", "recurring_orders.generated", "recurring_orders.generated", false],
+    ["whEv56", "vehicle.created", "vehicle.created", false],
+    ["whEv57", "vehicle.updated", "vehicle.updated", false],
+    ["whEv58", "vehicle.deleted", "vehicle.deleted", false],
+    ["whEv59", "driver_shift.created", "driver_shift.created", false],
+    ["whEv60", "driver_shift.updated", "driver_shift.updated", false],
+    ["whEv61", "driver_shift.deleted", "driver_shift.deleted", false],
+    ["whEv62", "inbox_alert.created", "inbox_alert.created", false],
+    ["whEv63", "inbox_alert.status_changed", "inbox_alert.status_changed", false],
+    ["whEv64", "config.imported", "config.imported", false],
   ];
   const wrap = openModal(
     "<h2>Webhook جديد</h2>" +
@@ -1807,6 +1959,12 @@ async function renderSettings() {
     root.innerHTML =
       '<div class="page-head"><div><h2>إعدادات المتجر</h2>' +
       "<p>بيانات متجرك وتنبيهاته.</p></div></div>" +
+      '<div class="banner info">' + icon("flag") +
+      "<div><b>تهيئة المتجر</b> — معالج الفرع والمنطقة والمندوب " +
+      "والتسعير، خطوات اختيارية وتقدّمها محفوظ على الخادم.</div>" +
+      '<span class="spacer"></span>' +
+      '<button class="btn secondary sm" id="settingsOnboardingBtn">' +
+      "فتح معالج التهيئة</button></div>" +
       '<form id="settingsForm" novalidate><div class="card card-pad">' +
       '<div class="form-grid">' +
       '<div class="field"><label for="setName">اسم المتجر</label>' +
@@ -1862,6 +2020,7 @@ async function renderSettings() {
         } catch (err) { toast(err.message, false); }
       });
     };
+    $("settingsOnboardingBtn").onclick = () => go("onboarding");
     $("addZoneBtn").onclick = () => openZoneDialog(null);
     loadZonesSection();
     loadPricingSection();
@@ -2916,6 +3075,874 @@ async function startMfaEnrollment() {
   };
 }
 
+/* ================= printable sheets (Wave 6) =================
+   Labels and the driver route sheet preview in a wide modal and
+   print through #printRoot + @media print in style.css, so only
+   the sheet reaches paper (no nav, no buttons). */
+function printSheetHtml(title, sheetHtml) {
+  const wrap = openModal(
+    "<h2>" + esc(title) + "</h2>" +
+    '<p class="muted u45">معاينة قبل الطباعة. زر الطباعة يطبع الورقة ' +
+    "وحدها دون واجهة المنصة.</p>" +
+    '<div class="print-preview">' + sheetHtml + "</div>" +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" id="printSheetBtn">' + icon("printer") +
+    "طباعة</button>" +
+    '<button class="btn secondary lg" id="printSheetClose">إغلاق</button></div>',
+    { wide: true });
+  wrap.querySelector("#printSheetClose").onclick = closeModal;
+  wrap.querySelector("#printSheetBtn").onclick = () => {
+    let host = document.getElementById("printRoot");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "printRoot";
+      document.body.appendChild(host);
+    }
+    host.innerHTML = sheetHtml;
+    const cleanup = () => { host.innerHTML = ""; };
+    window.addEventListener("afterprint", cleanup, { once: true });
+    window.print();
+  };
+}
+const MAX_LABELS_PER_SHEET = 100;
+/* Batch labels: one GET /orders/:id/label per selected order (the
+   label endpoint is manager/staff). Orders the API refuses (e.g.
+   legacy orders without an order number) are listed, not hidden,
+   and the rest still print. */
+async function openLabelsSheet(orderIds) {
+  const ids = [...new Set(orderIds)];
+  if (!ids.length) return toast("حدّد طلبًا واحدًا على الأقل.", false);
+  if (ids.length > MAX_LABELS_PER_SHEET) {
+    return toast("حدّد " + num(MAX_LABELS_PER_SHEET) +
+      " طلبًا كحد أقصى في ورقة الملصقات الواحدة.", false);
+  }
+  const wrap = openModal(
+    "<h2>ملصقات الشحنات</h2>" + skeletonRows(4), { wide: true });
+  const labels = [];
+  const failed = [];
+  for (const orderId of ids) {
+    try {
+      const { label } = await api("GET",
+        mp("/orders/" + encodeURIComponent(orderId) + "/label"));
+      labels.push(label);
+    } catch (err) {
+      const order = orders.find((o) => o.id === orderId);
+      failed.push({ order, message: err.message });
+    }
+  }
+  if (!document.body.contains(wrap)) return; // closed while loading
+  if (!labels.length) {
+    closeModal();
+    return toast("تعذّرت طباعة الملصقات: " +
+      (failed[0] ? failed[0].message : "لا طلبات محددة."), false);
+  }
+  const labelHtml = (label) => {
+    const order = orders.find((o) => o.id === label.orderId);
+    return '<div class="ship-label">' +
+      '<div class="label-top"><div>' +
+      '<div class="label-order">طلب #' + num(label.orderNumber) + "</div>" +
+      '<div class="label-sub">' +
+      esc(me.merchantName || "منصة التوصيل") +
+      (label.branchName ? " · فرع " + esc(label.branchName) : "") +
+      "</div></div>" +
+      '<div class="label-cod">' +
+      (label.codAmountMinor > 0
+        ? "تحصيل<br>" + money(label.codAmountMinor)
+        : "مدفوع مسبقًا") + "</div></div>" +
+      '<div class="label-name">' + esc(label.customerName) + "</div>" +
+      (order
+        ? '<div class="label-sub ltr">' + esc(order.customerPhone) + "</div>"
+        : "") +
+      '<div class="label-addr">' + esc(label.dropoffAddress) + "</div>" +
+      (order
+        ? '<div class="label-sub">' + esc(order.items.map((i) =>
+            i.description + " ×" + num(i.quantity)).join("، ")) +
+          (order.driverId
+            ? " · المندوب: " + esc(driverName(order.driverId)) : "") +
+          "</div>"
+        : "") +
+      /* barcodeSvg is generated server-side from the order number
+         alone (Code 128); no user text reaches it unescaped. */
+      '<div class="label-barcode">' + label.barcodeSvg + "</div></div>";
+  };
+  const sheetHtml = '<div class="print-sheet">' +
+    "<h2>ملصقات الشحنات — " + esc(me.merchantName || "") + "</h2>" +
+    '<div class="sheet-meta"><span>' + num(labels.length) +
+    " ملصقًا</span><span>طُبعت " + esc(when(new Date().toISOString())) +
+    "</span></div>" +
+    '<div class="label-grid">' + labels.map(labelHtml).join("") + "</div>" +
+    (failed.length
+      ? '<p class="sheet-note">لم تُطبع ملصقات ' + num(failed.length) +
+        " طلبًا: " + failed.map((f) =>
+          esc(f.order ? f.order.customerName : "طلب") +
+          " (" + esc(f.message) + ")").join("؛ ") + "</p>"
+      : "") +
+    "</div>";
+  closeModal();
+  printSheetHtml("ملصقات الشحنات (" + num(labels.length) + ")", sheetHtml);
+}
+/* Driver route sheet: sequenced stops from the route-suggestion
+   API (manager only, suggestion only — nothing is assigned or
+   reordered in the system). Orders without coordinates cannot be
+   sequenced; they print after the sequenced stops so the driver
+   still carries the full list. */
+async function openRouteSheet(driverId) {
+  const driver = drivers.find((d) => d.id === driverId);
+  if (!driver) return;
+  const wrap = openModal(
+    "<h2>ورقة مسار " + esc(driver.name) + "</h2>" + skeletonRows(4),
+    { wide: true });
+  let suggestion;
+  try {
+    suggestion = (await api("POST", mp("/operations/route-suggestion"),
+      { driverId, source: "driver" })).suggestion;
+  } catch (err) {
+    closeModal();
+    return toast(err.message, false);
+  }
+  if (!document.body.contains(wrap)) return;
+  const orderOf = (orderId) => orders.find((o) => o.id === orderId);
+  const distance = (meters) => meters == null ? "—"
+    : meters < 1000 ? num(Math.round(meters)) + " م"
+    : num(Math.round(meters / 100) / 10) + " كم";
+  const stopRow = (seq, order, legMeters) => {
+    if (!order) return "";
+    return "<tr><td class='seq'>" + esc(seq) + "</td>" +
+      "<td><b>" + esc(order.customerName) + "</b>" +
+      '<div class="label-sub ltr">' + esc(order.customerPhone) + "</div>" +
+      (order.orderNumber != null
+        ? '<div class="label-sub">طلب #' + num(order.orderNumber) + "</div>"
+        : "") + "</td>" +
+      "<td>" + esc(order.dropoffAddress) +
+      '<div class="label-sub">' + esc(order.items.map((i) =>
+        i.description + " ×" + num(i.quantity)).join("، ")) + "</div></td>" +
+      "<td>" + (order.codAmountMinor > 0
+        ? "<b>" + money(order.codAmountMinor) + "</b>" : "مدفوع") + "</td>" +
+      "<td>" + esc(distance(legMeters)) + "</td>" +
+      "<td class='sign'></td></tr>";
+  };
+  const sequenced = suggestion.stops
+    .map((stop) => ({ stop, order: orderOf(stop.orderId) }))
+    .filter((row) => row.order);
+  const unsequenced = (suggestion.withoutCoordinates || [])
+    .map((ref) => orderOf(ref.orderId)).filter(Boolean);
+  const allStops = [...sequenced.map((r) => r.order), ...unsequenced];
+  if (!allStops.length) {
+    closeModal();
+    return toast("لا طلبات نشطة مسندة إلى " + driver.name +
+      " لطباعة ورقة مسار.", false);
+  }
+  const totalCod = allStops.reduce((s, o) => s + (o.codAmountMinor || 0), 0);
+  const sheetHtml = '<div class="print-sheet">' +
+    "<h2>ورقة مسار المندوب — " + esc(driver.name) + "</h2>" +
+    '<div class="sheet-meta"><span>' + esc(me.merchantName || "") +
+    "</span><span>" + esc(dateOnly(new Date().toISOString())) +
+    "</span><span>" + num(allStops.length) + " محطة</span>" +
+    (driver.phone
+      ? '<span class="ltr">' + esc(driver.phone) + "</span>" : "") +
+    "</div>" +
+    '<table class="route-table"><thead><tr><th>#</th><th>العميل</th>' +
+    "<th>عنوان التسليم والأصناف</th><th>التحصيل</th><th>المسافة</th>" +
+    "<th>توقيع/ملاحظة</th></tr></thead><tbody>" +
+    sequenced.map((row) =>
+      stopRow(num(row.stop.sequence), row.order, row.stop.legDistanceMeters)
+    ).join("") +
+    unsequenced.map((order) => stopRow("—", order, null)).join("") +
+    "</tbody></table>" +
+    '<div class="sheet-totals"><span>إجمالي التحصيل المتوقع: <b>' +
+    money(totalCod) + "</b></span>" +
+    "<span>مسافة المسار المقترح: <b>" +
+    esc(distance(suggestion.totalDistanceMeters)) + "</b></span></div>" +
+    (unsequenced.length
+      ? '<p class="sheet-note">' + num(unsequenced.length) +
+        " محطة بلا إحداثيات تسليم، فلم تدخل ترتيب المسار وطُبعت " +
+        "في نهاية الورقة — رتّبها يدويًا.</p>"
+      : "") +
+    ((suggestion.deferredOverCapacity || []).length
+      ? '<p class="sheet-note">' +
+        num(suggestion.deferredOverCapacity.length) +
+        " محطة خارج سعة المندوب القصوى ولم تدخل الورقة.</p>"
+      : "") +
+    '<p class="sheet-note">الترتيب مقترح من النظام بناءً على ' +
+    "إحداثيات التسليم، ولا يغيّر إسناد الطلبات.</p>" +
+    '<div class="sheet-sign"><span>توقيع المندوب: ____________</span>' +
+    "<span>توقيع المتجر: ____________</span></div></div>";
+  closeModal();
+  printSheetHtml("ورقة مسار " + driver.name, sheetHtml);
+}
+
+/* ================= onboarding wizard (Wave 6) =================
+   New-merchant setup: branch, zone, driver, pricing — every step
+   optional and skippable. Progress persists server-side
+   (GET/POST /merchants/:id/onboarding) so the wizard resumes on
+   any device; the forms write through the existing APIs only. */
+const ONBOARDING_STEPS_UI = [
+  { id: "branch", label: "الفرع", icon: "building" },
+  { id: "zone", label: "منطقة التوصيل", icon: "nav" },
+  { id: "driver", label: "المندوب", icon: "truck" },
+  { id: "pricing", label: "التسعير", icon: "cash" },
+];
+let onboardingState = null; // {progress, branches, zones, policy, step}
+async function saveOnboarding(body) {
+  onboardingProgress = (await api("POST", mp("/onboarding"), body)).onboarding;
+  if (onboardingState) onboardingState.progress = onboardingProgress;
+  return onboardingProgress;
+}
+async function renderOnboarding() {
+  const root = $("viewRoot");
+  root.innerHTML = skeletonRows(6);
+  let progress, branches, zones, policy;
+  try {
+    [progress, branches, zones, policy] = await Promise.all([
+      api("GET", mp("/onboarding")).then((d) => d.onboarding),
+      api("GET", mp("/branches")).then((d) => d.branches),
+      api("GET", mp("/zones")).then((d) => d.zones),
+      api("GET", mp("/pricing-policy")).then((d) => d.policy),
+    ]);
+  } catch (err) {
+    viewError(err, renderOnboarding);
+    return;
+  }
+  onboardingProgress = progress;
+  const resume = progress.completedAt ? "done"
+    : progress.currentStep ||
+      (ONBOARDING_STEPS_UI.find((s) => progress.steps[s.id] === "pending") || {})
+        .id || "done";
+  onboardingState = { progress, branches, zones, policy, step: resume };
+  renderOnboardingStep();
+}
+function onboardingStepsHtml(current) {
+  const progress = onboardingState.progress;
+  return '<ol class="wizard-steps">' + ONBOARDING_STEPS_UI.map((s, i) => {
+    const status = progress.steps[s.id];
+    const cls = s.id === current ? "current"
+      : status === "done" ? "done"
+      : status === "skipped" ? "skipped" : "";
+    const dot = status === "done" ? icon("check") : num(i + 1);
+    return '<li class="wizard-step ' + cls + '"' +
+      (s.id === current ? ' aria-current="step"' : "") + ">" +
+      '<span class="step-dot">' + dot + "</span>" + esc(s.label) +
+      (status === "skipped" ? " (تُخطّيت)" : "") + "</li>";
+  }).join("") + "</ol>";
+}
+function renderOnboardingStep() {
+  const root = $("viewRoot");
+  const { progress, step } = onboardingState;
+  const head = '<div class="page-head"><div><h2>تهيئة المتجر</h2>' +
+    "<p>أربع خطوات اختيارية تجهّز متجرك لأول طلب. تخطَّ ما لا " +
+    "تحتاجه الآن، وتقدّمك محفوظ على الخادم لتكمل متى شئت.</p></div></div>" +
+    onboardingStepsHtml(step);
+  if (step === "done" || progress.completedAt) {
+    const doneCount = ONBOARDING_STEPS_UI
+      .filter((s) => progress.steps[s.id] === "done").length;
+    const skippedCount = ONBOARDING_STEPS_UI
+      .filter((s) => progress.steps[s.id] === "skipped").length;
+    root.innerHTML = head +
+      '<div class="card card-pad">' +
+      emptyState({
+        icon: "check",
+        title: "اكتملت التهيئة",
+        body: "أنجزت " + num(doneCount) + " خطوة" +
+          (skippedCount ? " وتخطّيت " + num(skippedCount) : "") +
+          ". يمكنك تعديل كل شيء لاحقًا من الإعدادات والمناديب، " +
+          "أو إعادة فتح المعالج من هنا.",
+        actionHtml: '<button class="btn lg" id="obFirstOrder">' +
+          icon("plus") + "إنشاء أول طلب</button> " +
+          '<button class="btn secondary lg" id="obGoOrders">الطلبات</button> ' +
+          '<button class="btn ghost lg" id="obRestart">إعادة التهيئة</button>',
+      }) + "</div>";
+    $("obFirstOrder").onclick = () => { go("orders"); openCreateOrder(); };
+    $("obGoOrders").onclick = () => go("orders");
+    $("obRestart").onclick = async (e) => {
+      await busy(e.currentTarget, async () => {
+        try {
+          await saveOnboarding({ reset: true });
+          await renderOnboarding();
+        } catch (err) { toast(err.message, false); }
+      });
+    };
+    return;
+  }
+  const bodies = {
+    branch: onboardingBranchHtml,
+    zone: onboardingZoneHtml,
+    driver: onboardingDriverHtml,
+    pricing: onboardingPricingHtml,
+  };
+  root.innerHTML = head +
+    '<div class="card card-pad">' + bodies[step]() +
+    '<div class="wizard-actions">' +
+    '<button class="btn secondary" id="obBack"' +
+    (ONBOARDING_STEPS_UI[0].id === step ? " disabled" : "") +
+    ">السابق</button>" +
+    '<span class="spacer"></span>' +
+    '<button class="btn ghost" id="obSkip">تخطّي هذه الخطوة</button>' +
+    '<button class="btn ghost" id="obLater">إكمال لاحقًا</button>' +
+    "</div></div>";
+  const idx = ONBOARDING_STEPS_UI.findIndex((s) => s.id === step);
+  $("obBack").onclick = () => {
+    onboardingState.step = ONBOARDING_STEPS_UI[Math.max(0, idx - 1)].id;
+    renderOnboardingStep();
+  };
+  $("obSkip").onclick = async (e) => {
+    await busy(e.currentTarget, async () => {
+      try {
+        await saveOnboarding({ steps: { [step]: "skipped" } });
+        await renderOnboarding();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+  $("obLater").onclick = () => go("orders");
+  const wire = {
+    branch: wireOnboardingBranch,
+    zone: wireOnboardingZone,
+    driver: wireOnboardingDriver,
+    pricing: wireOnboardingPricing,
+  };
+  wire[step]();
+}
+/* Mark a step done on the server and move to the next pending one
+   (renderOnboarding re-reads progress + existing data). */
+async function onboardingStepDone(step) {
+  await saveOnboarding({ steps: { [step]: "done" } });
+  await renderOnboarding();
+}
+function onboardingBranchHtml() {
+  const existing = onboardingState.branches;
+  return "<h3 class='u41'>١ · فرعك الرئيسي</h3>" +
+    "<p class='muted u43'>الفرع نقطة الاستلام التي تخرج منها " +
+    "الطلبات. إن كان لديك موقع واحد فقط فهذا يكفي، ويمكنك إضافة " +
+    "فروع لاحقًا.</p>" +
+    (existing.length
+      ? '<div class="wizard-existing">لديك ' + num(existing.length) +
+        " فرعًا: " + existing.map((b) => esc(b.name)).join("، ") +
+        '. <button class="btn sm" id="obBranchDone">تم، التالي</button></div>'
+      : "") +
+    '<form id="obBranchForm" novalidate><div class="form-grid">' +
+    '<div class="field"><label for="obBranchName">اسم الفرع *</label>' +
+    '<input id="obBranchName" maxlength="120" placeholder="مثال: الفرع الرئيسي"></div>' +
+    '<div class="field"><label for="obBranchCity">المدينة</label>' +
+    '<input id="obBranchCity" maxlength="80"></div>' +
+    '<div class="field"><label for="obBranchAddress">العنوان</label>' +
+    '<input id="obBranchAddress" maxlength="500" placeholder="الحي، الشارع"></div>' +
+    '<div class="field"><label for="obBranchPhone">جوال الفرع</label>' +
+    '<input id="obBranchPhone" maxlength="20" dir="ltr" inputmode="tel" placeholder="05xxxxxxxx"></div>' +
+    "</div>" +
+    '<button class="btn lg" type="submit" id="obBranchSubmit">' +
+    "حفظ الفرع والمتابعة</button></form>";
+}
+function wireOnboardingBranch() {
+  const doneBtn = $("obBranchDone");
+  if (doneBtn) doneBtn.onclick = () =>
+    busy(doneBtn, () => onboardingStepDone("branch"));
+  $("obBranchForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("obBranchName").value.trim()) {
+      return fieldError("obBranchName", "أدخل اسم الفرع.");
+    }
+    await busy($("obBranchSubmit"), async () => {
+      try {
+        await api("POST", mp("/branches"), {
+          name: $("obBranchName").value.trim(),
+          city: $("obBranchCity").value.trim() || null,
+          address: $("obBranchAddress").value.trim() || null,
+          phone: $("obBranchPhone").value.trim() || null,
+        });
+        toast("أُنشئ الفرع.");
+        await onboardingStepDone("branch");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function onboardingZoneHtml() {
+  const existing = onboardingState.zones;
+  return "<h3 class='u41'>٢ · منطقة التوصيل</h3>" +
+    "<p class='muted u43'>المناطق تربط الطلبات والمناديب بأحياء " +
+    "أو مدن، ويمكن تسعير كل منطقة على حدة لاحقًا من إعدادات " +
+    "المتجر.</p>" +
+    (existing.length
+      ? '<div class="wizard-existing">لديك ' + num(existing.length) +
+        " منطقة: " + existing.map((z) => esc(z.name)).join("، ") +
+        '. <button class="btn sm" id="obZoneDone">تم، التالي</button></div>'
+      : "") +
+    '<form id="obZoneForm" novalidate><div class="form-grid">' +
+    '<div class="field"><label for="obZoneName">اسم المنطقة *</label>' +
+    '<input id="obZoneName" maxlength="80" placeholder="مثال: شمال الرياض"></div>' +
+    '<div class="field"><label for="obZoneDesc">الوصف</label>' +
+    '<input id="obZoneDesc" maxlength="300" placeholder="الأحياء التي تغطيها"></div>' +
+    "</div>" +
+    '<button class="btn lg" type="submit" id="obZoneSubmit">' +
+    "حفظ المنطقة والمتابعة</button></form>";
+}
+function wireOnboardingZone() {
+  const doneBtn = $("obZoneDone");
+  if (doneBtn) doneBtn.onclick = () =>
+    busy(doneBtn, () => onboardingStepDone("zone"));
+  $("obZoneForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("obZoneName").value.trim()) {
+      return fieldError("obZoneName", "أدخل اسم المنطقة.");
+    }
+    await busy($("obZoneSubmit"), async () => {
+      try {
+        await api("POST", mp("/zones"), {
+          name: $("obZoneName").value.trim(),
+          description: $("obZoneDesc").value.trim() || null,
+        });
+        toast("أُنشئت المنطقة.");
+        await onboardingStepDone("zone");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function onboardingDriverHtml() {
+  return "<h3 class='u41'>٣ · أول مندوب</h3>" +
+    "<p class='muted u43'>المندوب يستلم مهامه على جواله ويحصّل " +
+    "النقد باسمك. سيحصل على مفتاح وصول يظهر مرة واحدة — سلّمه " +
+    "له بنفسك.</p>" +
+    (drivers.length
+      ? '<div class="wizard-existing">لديك ' + num(drivers.length) +
+        " مندوبًا: " + drivers.map((d) => esc(d.name)).join("، ") +
+        '. <button class="btn sm" id="obDriverDone">تم، التالي</button></div>'
+      : "") +
+    '<form id="obDriverForm" novalidate>' +
+    '<div class="field"><label for="obDriverName">الاسم *</label>' +
+    '<input id="obDriverName" maxlength="120"></div>' +
+    '<div class="form-grid">' +
+    '<div class="field"><label for="obDriverEmail">البريد الإلكتروني *</label>' +
+    '<input id="obDriverEmail" dir="ltr" inputmode="email"></div>' +
+    '<div class="field"><label for="obDriverPhone">الجوال *</label>' +
+    '<input id="obDriverPhone" maxlength="20" dir="ltr" inputmode="tel" placeholder="05xxxxxxxx"></div>' +
+    "</div>" +
+    '<div class="field"><label for="obDriverVehicle">المركبة</label>' +
+    '<input id="obDriverVehicle" maxlength="80" placeholder="مثال: دراجة نارية — لوحة أ ب ج 1234"></div>' +
+    '<button class="btn lg" type="submit" id="obDriverSubmit">' +
+    "إنشاء المندوب والمتابعة</button></form>";
+}
+function wireOnboardingDriver() {
+  const doneBtn = $("obDriverDone");
+  if (doneBtn) doneBtn.onclick = () =>
+    busy(doneBtn, () => onboardingStepDone("driver"));
+  $("obDriverForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("obDriverName").value.trim()) {
+      return fieldError("obDriverName", "أدخل اسم المندوب.");
+    }
+    if (!$("obDriverEmail").value.trim()) {
+      return fieldError("obDriverEmail", "أدخل البريد.");
+    }
+    if (!$("obDriverPhone").value.trim()) {
+      return fieldError("obDriverPhone", "أدخل الجوال.");
+    }
+    await busy($("obDriverSubmit"), async () => {
+      try {
+        const name = $("obDriverName").value.trim();
+        const data = await api("POST", mp("/drivers"), {
+          name,
+          email: $("obDriverEmail").value.trim(),
+          phone: $("obDriverPhone").value.trim(),
+          vehicle: $("obDriverVehicle").value.trim() || null,
+        });
+        await reload(false);
+        secretDialog({
+          title: "أُنشئ المندوب " + name,
+          body: "مفتاح وصوله لواجهة المهام على الجوال. سلّمه له " +
+            "الآن — لن يظهر مجددًا، ويمكنه تعيين كلمة مرور لاحقًا " +
+            "من حسابه.",
+          secret: data.accessKey,
+        });
+        await onboardingStepDone("driver");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function onboardingPricingHtml() {
+  const policy = onboardingState.policy;
+  const fee = policy.deliveryFee, pay = policy.driverPay;
+  return "<h3 class='u41'>٤ · رسوم التوصيل وأجر المندوب</h3>" +
+    "<p class='muted u43'>عند التفعيل تُحسب رسوم التوصيل على " +
+    "الطلبات الجديدة وتُسجل أجور المناديب عند كل نتيجة. التفاصيل " +
+    "الكاملة (رسوم الوزن والمناطق والمحاولات) في إعدادات المتجر، " +
+    "وتبقى كما هي عند الحفظ من هنا.</p>" +
+    (policy.enabled
+      ? '<div class="wizard-existing">التسعير مفعّل حاليًا: رسوم ' +
+        money(fee.baseFeeMinor) + " وأجر تسليم " +
+        money(pay.perDeliveryMinor) +
+        '. <button class="btn sm" id="obPricingDone">تم، إنهاء</button></div>'
+      : "") +
+    '<form id="obPricingForm" novalidate>' +
+    '<div class="toggle-row"><div><div class="t-title">تفعيل التسعير</div>' +
+    '<div class="t-sub">يمكنك تركه معطّلًا وتفعيله لاحقًا.</div></div>' +
+    '<span class="switch"><input type="checkbox" id="obPrEnabled"' +
+    (policy.enabled ? " checked" : "") +
+    ' aria-label="تفعيل التسعير"><span class="track"></span></span></div>' +
+    '<div class="form-grid">' +
+    '<div class="field"><label for="obPrBaseFee">رسوم التوصيل الأساسية (ريال)</label>' +
+    '<input id="obPrBaseFee" type="number" min="0" step="0.01" value="' +
+    minorToRiyals(fee.baseFeeMinor) + '"></div>' +
+    '<div class="field"><label for="obPrPerDelivery">أجر المندوب لكل تسليم (ريال)</label>' +
+    '<input id="obPrPerDelivery" type="number" min="0" step="0.01" value="' +
+    minorToRiyals(pay.perDeliveryMinor) + '"></div>' +
+    '<div class="field"><label for="obPrCommission">عمولة التحصيل (٪)</label>' +
+    '<input id="obPrCommission" type="number" min="0" max="100" step="0.01" value="' +
+    (Number(pay.codCommissionBps || 0) / 100) + '">' +
+    '<div class="hint">نسبة من النقد المحصّل عند التسليم.</div></div>' +
+    "</div>" +
+    '<button class="btn lg" type="submit" id="obPricingSubmit">' +
+    "حفظ التسعير وإنهاء التهيئة</button></form>";
+}
+function wireOnboardingPricing() {
+  const doneBtn = $("obPricingDone");
+  if (doneBtn) doneBtn.onclick = () =>
+    busy(doneBtn, () => onboardingStepDone("pricing"));
+  $("obPricingForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const policy = onboardingState.policy;
+    const baseFeeMinor = riyalsToMinor($("obPrBaseFee").value);
+    const perDeliveryMinor = riyalsToMinor($("obPrPerDelivery").value);
+    const commissionPct = parseFloat($("obPrCommission").value || "0");
+    if (!($("obPrBaseFee").value.trim() !== "" && baseFeeMinor >= 0)) {
+      return fieldError("obPrBaseFee", "أدخل رسومًا غير سالبة.");
+    }
+    if (!($("obPrPerDelivery").value.trim() !== "" && perDeliveryMinor >= 0)) {
+      return fieldError("obPrPerDelivery", "أدخل أجرًا غير سالب.");
+    }
+    if (!(commissionPct >= 0 && commissionPct <= 100)) {
+      return fieldError("obPrCommission", "العمولة بين ٠٪ و١٠٠٪.");
+    }
+    await busy($("obPricingSubmit"), async () => {
+      try {
+        /* Preserve every field the wizard does not edit (weight
+           fee, free-above rule, zone overrides, attempt/return
+           pay) exactly as the stored policy has them. */
+        await api("POST", mp("/pricing-policy"), {
+          enabled: $("obPrEnabled").checked,
+          currency: policy.currency || "SAR",
+          deliveryFee: { ...policy.deliveryFee, baseFeeMinor },
+          driverPay: {
+            ...policy.driverPay,
+            perDeliveryMinor,
+            codCommissionBps: Math.round(commissionPct * 100),
+          },
+        });
+        toast("حُفظ التسعير.");
+        await onboardingStepDone("pricing");
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
+/* ================= end-of-day close wizard (Wave 6) =================
+   One guided pass over the existing money APIs: daily
+   reconciliation -> driver handovers (incl. disputed) -> customer
+   debts -> review. The wizard records nothing itself; every
+   action writes through the same endpoints as the cash view, and
+   closing a financial period stays an explicit act there. */
+const CLOSE_STEPS_UI = [
+  { id: "reconcile", label: "مطابقة اليوم" },
+  { id: "handovers", label: "تسليمات المناديب" },
+  { id: "debts", label: "ديون العملاء" },
+  { id: "review", label: "مراجعة وإنهاء" },
+];
+const RECON_CHECK_AR = {
+  driver_cash_equation: "معادلة نقد المناديب: الافتتاحي + المحصّل − المسلّم + التسويات = الختامي",
+  collection_expected_identity: "المحصّل + الدين الناشئ من التحصيل الجزئي = المتوقع تحصيله",
+  customer_debt_equation: "معادلة ديون العملاء: الافتتاحي + الناشئ − المحصّل − المشطوب = الختامي",
+  adjustment_sign_consistency: "اتساق إشارات قيود تسوية النقد",
+  closing_cash_non_negative: "النقد الختامي بيد المناديب غير سالب",
+  closing_debt_non_negative: "ديون العملاء الختامية غير سالبة",
+};
+let closeState = null; // {step, date, reconciliation, debts}
+async function renderDayClose() {
+  if (!closeState) {
+    closeState = { step: "reconcile", date: todayStr(),
+      reconciliation: null, debts: null };
+  }
+  const root = $("viewRoot");
+  root.innerHTML = skeletonRows(6);
+  try {
+    const [recon, debtsRes] = await Promise.all([
+      api("GET", mp("/operations/reconciliation") +
+        "?date=" + encodeURIComponent(closeState.date))
+        .then((d) => d.reconciliation),
+      api("GET", mp("/customer-debts")).then((d) => d.debts),
+    ]);
+    closeState.reconciliation = recon;
+    closeState.debts = debtsRes;
+  } catch (err) {
+    viewError(err, renderDayClose);
+    return;
+  }
+  renderCloseStep();
+}
+function closeStepsHtml(current) {
+  const idx = CLOSE_STEPS_UI.findIndex((s) => s.id === current);
+  return '<ol class="wizard-steps">' + CLOSE_STEPS_UI.map((s, i) =>
+    '<li class="wizard-step ' +
+    (s.id === current ? "current" : i < idx ? "done" : "") + '"' +
+    (s.id === current ? ' aria-current="step"' : "") + ">" +
+    '<span class="step-dot">' +
+    (i < idx ? icon("check") : num(i + 1)) + "</span>" +
+    esc(s.label) + "</li>").join("") + "</ol>";
+}
+function renderCloseStep() {
+  const root = $("viewRoot");
+  const step = closeState.step;
+  const bodies = {
+    reconcile: closeReconcileHtml,
+    handovers: closeHandoversHtml,
+    debts: closeDebtsHtml,
+    review: closeReviewHtml,
+  };
+  const idx = CLOSE_STEPS_UI.findIndex((s) => s.id === step);
+  root.innerHTML =
+    '<div class="page-head"><div><h2>معالج إغلاق اليوم</h2>' +
+    "<p>مطابقة النقد، ثم تسليمات المناديب، ثم ديون العملاء — " +
+    "بترتيب واحد قبل أن تغلق يومك.</p></div>" +
+    '<div class="spacer"></div>' +
+    '<div class="field u35"><label for="closeDate">يوم الإغلاق</label>' +
+    '<input type="date" id="closeDate" value="' + esc(closeState.date) +
+    '"></div></div>' +
+    closeStepsHtml(step) +
+    '<div class="card card-pad">' + bodies[step]() +
+    '<div class="wizard-actions">' +
+    '<button class="btn secondary" id="closeBack"' +
+    (idx === 0 ? " disabled" : "") + ">السابق</button>" +
+    '<button class="btn ghost" id="closeExit">الخروج للنقد والتسويات</button>' +
+    '<span class="spacer"></span>' +
+    (idx < CLOSE_STEPS_UI.length - 1
+      ? '<button class="btn lg" id="closeNext">التالي: ' +
+        esc(CLOSE_STEPS_UI[idx + 1].label) + "</button>"
+      : '<button class="btn lg" id="closeFinish">' + icon("check") +
+        "إنهاء الإغلاق</button>") +
+    "</div></div>";
+  $("closeDate").onchange = () => {
+    if (!$("closeDate").value) return;
+    closeState.date = $("closeDate").value;
+    renderDayClose();
+  };
+  $("closeBack").onclick = () => {
+    closeState.step = CLOSE_STEPS_UI[Math.max(0, idx - 1)].id;
+    renderCloseStep();
+  };
+  $("closeExit").onclick = () => go("cash");
+  const next = $("closeNext");
+  if (next) next.onclick = () => {
+    closeState.step = CLOSE_STEPS_UI[idx + 1].id;
+    renderCloseStep();
+  };
+  const finish = $("closeFinish");
+  if (finish) finish.onclick = async () => {
+    const r = closeState.reconciliation;
+    const outstanding = drivers.reduce(
+      (s, d) => s + (d.summary ? d.summary.outstandingMinor : 0), 0);
+    const warnings = [];
+    if (r && !r.balanced) warnings.push("مطابقة اليوم غير متوازنة");
+    if (outstanding > 0) {
+      warnings.push("ما زال بيد المناديب " + money(outstanding));
+    }
+    if (pendingReturns.length) {
+      warnings.push(num(pendingReturns.length) +
+        " مرتجع بانتظار تأكيد الاستلام");
+    }
+    if (warnings.length && !await confirmDialog({
+      title: "إنهاء الإغلاق مع ملاحظات؟",
+      body: warnings.join("؛ ") +
+        ". الإنهاء هنا لا يقفل أي فترة ولا يغيّر أي سجل؛ " +
+        "يمكنك العودة ومعالجة الملاحظات متى شئت.",
+      confirmText: "إنهاء رغم الملاحظات",
+    })) return;
+    toast("أُغلق يوم " + closeState.date + " في المعالج. " +
+      "لقفل الفترة ماليًا استخدم «الفترات المالية» في النقد والتسويات.");
+    closeState = null;
+    go("cash");
+  };
+  const wire = {
+    reconcile: () => {},
+    handovers: wireCloseHandovers,
+    debts: wireCloseDebts,
+    review: () => {},
+  };
+  wire[step]();
+}
+function closeReconcileHtml() {
+  const r = closeState.reconciliation;
+  if (!r) return skeletonRows(4);
+  const stat = (label, value) =>
+    '<div class="kpi"><span class="k-label">' + esc(label) + "</span>" +
+    '<span class="k-value u50">' + esc(value) + "</span></div>";
+  return "<h3 class='u41'>١ · مطابقة نقد " + esc(r.date) + "</h3>" +
+    (r.balanced
+      ? '<div class="banner info">' + icon("check") +
+        "<div><b>اليوم متوازن.</b> كل معادلات النقد والديون " +
+        "متطابقة دون فرق.</div></div>"
+      : '<div class="banner err">' + icon("alert") +
+        "<div><b>اليوم غير متوازن.</b> راجع الفحوص غير الناجحة " +
+        "أدناه قبل استلام النقد؛ لا تُخفِ الفرق بقيد تسوية دون سبب.</div></div>") +
+    '<div class="stat-grid">' +
+    stat("نقد افتتاحي بيد المناديب", money(r.openingDriverCashMinor)) +
+    stat("حُصّل اليوم", money(r.collectionsMinor)) +
+    stat("سُلّم للمتجر اليوم", money(r.handoversMinor)) +
+    stat("قيود تسوية اليوم", money(r.adjustmentsMinor)) +
+    stat("نقد ختامي بيد المناديب", money(r.closingDriverCashMinor)) +
+    stat("ديون عملاء ختامية", money(r.closingCustomerDebtMinor)) +
+    "</div>" +
+    '<div class="check-list">' + r.checks.map((c) =>
+      '<div class="check-row-item ' + (c.ok ? "ok" : "bad") + '">' +
+      icon(c.ok ? "check" : "alert") +
+      "<div><b>" + esc(RECON_CHECK_AR[c.key] || c.key) + "</b>" +
+      (c.ok ? "" : '<div class="cell-sub">الفرق: ' +
+        money(c.differenceMinor) + "</div>") +
+      "</div></div>").join("") + "</div>" +
+    (r.drivers.length
+      ? "<table><thead><tr><th>المندوب</th><th>افتتاحي</th>" +
+        "<th>حصّل</th><th>سلّم</th><th>تسويات</th><th>ختامي</th>" +
+        "</tr></thead><tbody>" +
+        r.drivers.map((d) =>
+          "<tr><td>" + esc(d.driverName) + "</td>" +
+          '<td class="num">' + money(d.openingMinor) + "</td>" +
+          '<td class="num">' + money(d.collectedMinor) + "</td>" +
+          '<td class="num">' + money(d.handedOverMinor) + "</td>" +
+          '<td class="num">' + money(d.adjustmentsMinor) + "</td>" +
+          '<td class="money">' + money(d.closingMinor) + "</td></tr>"
+        ).join("") + "</tbody></table>"
+      : '<p class="muted">لا مناديب بعد.</p>');
+}
+function closeHandoversHtml() {
+  const disputed = handovers.filter((h) => h.ackStatus === "disputed");
+  const pendingAck = handovers.filter(
+    (h) => (h.ackStatus || "pending") === "pending");
+  return "<h3 class='u41'>٢ · تسليمات المناديب</h3>" +
+    "<p class='muted u43'>استلم النقد الفعلي من كل مندوب وسجّله؛ " +
+    "المبلغ مملوء بالمستحق كاملًا ويمكن تعديله للاستلام الجزئي. " +
+    "كل تسليم يحتاج إقرار المندوب أو اعتراضه بسبب.</p>" +
+    (disputed.length
+      ? '<div class="banner err">' + icon("alert") + "<div><b>" +
+        num(disputed.length) + " تسليم متنازع عليه.</b> حلّ النزاع " +
+        "مع المندوب وسجّل ملاحظة الحل.</div></div>" +
+        '<div class="list-rows">' + disputed.map((h) =>
+          '<div class="list-row"><div><b>' + esc(driverName(h.driverId)) +
+          "</b> — " + money(h.amountMinor) +
+          '<div class="cell-sub">السبب: ' +
+          esc(h.disputeReason || "—") + " · " + esc(when(h.at)) +
+          '</div></div><span class="spacer"></span>' +
+          '<button class="btn secondary sm" data-close-resolve="' +
+          esc(h.id) + '">حلّ النزاع</button></div>').join("") + "</div>"
+      : "") +
+    (pendingAck.length
+      ? '<p class="muted u43">' + num(pendingAck.length) +
+        " تسليمًا بانتظار إقرار المندوب.</p>"
+      : "") +
+    (drivers.length
+      ? "<table><thead><tr><th>المندوب</th><th>حصّل</th>" +
+        "<th>سلّم للمتجر</th><th>المستحق عليه الآن</th><th></th>" +
+        "</tr></thead><tbody>" +
+        drivers.map((d) => {
+          const s = d.summary || { totalCollectedMinor: 0,
+            totalHandedOverMinor: 0, outstandingMinor: 0 };
+          return "<tr><td><span class='cell-main'>" + esc(d.name) +
+            "</span></td>" +
+            '<td class="num">' + money(s.totalCollectedMinor) + "</td>" +
+            '<td class="num">' + money(s.totalHandedOverMinor) + "</td>" +
+            '<td class="money">' + (s.outstandingMinor > 0
+              ? money(s.outstandingMinor)
+              : '<span class="muted">مسوّى</span>') + "</td>" +
+            "<td>" + (s.outstandingMinor > 0
+              ? '<button class="btn sm" data-close-handover="' +
+                esc(d.id) + '">استلام النقد</button>' : "") +
+            "</td></tr>";
+        }).join("") + "</tbody></table>"
+      : emptyState({ icon: "users", title: "لا مناديب بعد",
+          body: "عند إضافة مناديب ستظهر تسليماتهم هنا." }));
+}
+function wireCloseHandovers() {
+  document.querySelectorAll("[data-close-handover]").forEach((b) => {
+    b.onclick = () => openHandover(b.getAttribute("data-close-handover"));
+  });
+  document.querySelectorAll("[data-close-resolve]").forEach((b) => {
+    b.onclick = () => resolveHandoverDispute(
+      handovers.find((h) => h.id === b.getAttribute("data-close-resolve")));
+  });
+}
+function closeDebtsHtml() {
+  const debts = (closeState.debts || [])
+    .filter((d) => d.outstandingMinor > 0);
+  const total = debts.reduce((s, d) => s + d.outstandingMinor, 0);
+  return "<h3 class='u41'>٣ · ديون العملاء (تحصيل جزئي)</h3>" +
+    "<p class='muted u43'>باقي ما لم يدفعه العملاء كاملًا عند " +
+    "الاستلام. سجّل أي تحصيل وصل اليوم، أو اشطب ما تعذّر تحصيله " +
+    "بسبب موثق — الشطب قيد نهائي.</p>" +
+    (debts.length
+      ? '<div class="banner warn">' + icon("cash") + "<div>إجمالي " +
+        "الديون المستحقة: <b>" + money(total) + "</b> على " +
+        num(debts.length) + " عميلًا.</div></div>" +
+        "<table><thead><tr><th>العميل</th><th>المندوب</th>" +
+        "<th>الدين الأصلي</th><th>المتبقي</th><th>منذ</th><th></th>" +
+        "</tr></thead><tbody>" +
+        debts.map((d, i) =>
+          "<tr><td><span class='cell-main'>" + esc(d.customerName) +
+          "</span><div class='cell-sub ltr'>" + esc(d.customerPhone) +
+          "</div></td><td>" + esc(driverName(d.driverId)) + "</td>" +
+          '<td class="num">' + money(d.originalDebtMinor) + "</td>" +
+          '<td class="money">' + money(d.outstandingMinor) + "</td>" +
+          "<td>" + esc(dateOnly(d.at)) + "</td>" +
+          '<td><span class="row-actions">' +
+          '<button class="btn sm" data-close-debt-collect="' + i +
+          '">تسجيل تحصيل</button>' +
+          '<button class="btn ghost sm" data-close-debt-writeoff="' + i +
+          '">شطب</button></span></td></tr>').join("") +
+        "</tbody></table>"
+      : emptyState({ icon: "check", title: "لا ديون مستحقة",
+          body: "كل التحصيلات الجزئية مسوّاة." }));
+}
+function wireCloseDebts() {
+  const debts = (closeState.debts || [])
+    .filter((d) => d.outstandingMinor > 0);
+  document.querySelectorAll("[data-close-debt-collect]").forEach((b) => {
+    b.onclick = () =>
+      openDebtCollect(debts[Number(b.getAttribute("data-close-debt-collect"))]);
+  });
+  document.querySelectorAll("[data-close-debt-writeoff]").forEach((b) => {
+    b.onclick = () =>
+      openDebtWriteOff(debts[Number(b.getAttribute("data-close-debt-writeoff"))]);
+  });
+}
+function closeReviewHtml() {
+  const r = closeState.reconciliation;
+  const outstanding = drivers.reduce(
+    (s, d) => s + (d.summary ? d.summary.outstandingMinor : 0), 0);
+  const debtsTotal = (closeState.debts || [])
+    .reduce((s, d) => s + (d.outstandingMinor || 0), 0);
+  const disputed = handovers.filter((h) => h.ackStatus === "disputed").length;
+  const item = (ok, title, body) =>
+    '<div class="check-row-item ' + (ok ? "ok" : "bad") + '">' +
+    icon(ok ? "check" : "alert") + "<div><b>" + esc(title) + "</b>" +
+    '<div class="cell-sub">' + esc(body) + "</div></div></div>";
+  return "<h3 class='u41'>٤ · مراجعة إغلاق " + esc(closeState.date) + "</h3>" +
+    '<div class="check-list">' +
+    item(!!r && r.balanced, "مطابقة اليوم",
+      r && r.balanced ? "متوازنة دون فرق."
+        : "غير متوازنة — راجع خطوة المطابقة.") +
+    item(outstanding === 0, "نقد بيد المناديب",
+      outstanding === 0 ? "لا مستحق على أي مندوب."
+        : "ما زال مستحقًا " + money(outstanding) + ".") +
+    item(disputed === 0, "نزاعات تسليم النقد",
+      disputed === 0 ? "لا نزاعات مفتوحة."
+        : num(disputed) + " نزاع بانتظار الحل.") +
+    item(debtsTotal === 0, "ديون العملاء",
+      debtsTotal === 0 ? "لا ديون مستحقة."
+        : "مستحق على العملاء " + money(debtsTotal) + ".") +
+    item(pendingReturns.length === 0, "مرتجعات بانتظار التأكيد",
+      pendingReturns.length === 0
+        ? "لا مرتجعات بانتظار تأكيد الاستلام."
+        : num(pendingReturns.length) +
+          " مرتجع — أكّد استلام البضاعة من النقد والتسويات.") +
+    "</div>" +
+    '<p class="muted">إنهاء المعالج لا يقفل الفترة ماليًا ولا ' +
+    "يغيّر أي سجل. لقفل فترة (شهر مثلًا) ومنع حركات نقد مؤرخة " +
+    "داخلها، استخدم «الفترات المالية» في النقد والتسويات.</p>";
+}
+
 /* ================= boot ================= */
 function renderView() {
   const views = {
@@ -2924,6 +3951,7 @@ function renderView() {
     reports: renderReports, billing: renderBilling,
     integrations: renderIntegrations, settings: renderSettings,
     account: renderAccount, platform: renderPlatform,
+    onboarding: renderOnboarding, "day-close": renderDayClose,
   };
   (views[currentView] || renderOrders)();
 }
@@ -2935,8 +3963,7 @@ async function boot() {
   $("appView").classList.toggle("hidden", !me);
   if (!me) { loadPlans(); return; }
   const hashView = location.hash.replace("#/", "");
-  const allowed = NAV.filter((n) => n.show()).map((n) => n.id);
-  currentView = allowed.includes(hashView) ? hashView
+  currentView = viewAllowed(hashView) ? hashView
     : inMerchant() ? "orders" : "platform";
   $("viewRoot").innerHTML = skeletonRows(6);
   renderNav();
@@ -2952,8 +3979,7 @@ async function boot() {
 window.addEventListener("hashchange", () => {
   if (!me) return;
   const hashView = location.hash.replace("#/", "");
-  if (hashView && hashView !== currentView &&
-      NAV.some((n) => n.id === hashView && n.show())) {
+  if (hashView && hashView !== currentView && viewAllowed(hashView)) {
     currentView = hashView;
     renderNav();
     renderView();

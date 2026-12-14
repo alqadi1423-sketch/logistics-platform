@@ -126,7 +126,7 @@ export interface Repository {
     status?: NotificationStatus,
   ): Promise<Notification[]>;
   /** Oldest pending notifications across merchants, for the dispatcher. */
-  listPendingNotifications(limit: number): Promise<Notification[]>;
+  listPendingNotifications(limit: number, dueBeforeIso?: string): Promise<Notification[]>;
 
   insertCodHandover(handover: CodHandover): Promise<void>;
   /** Ack/dispute fields only (G-04); amount/driver/at never change. */
@@ -210,7 +210,7 @@ export interface Repository {
     limit: number,
   ): Promise<WebhookDelivery[]>;
   /** Oldest pending deliveries across merchants, for the worker. */
-  listPendingWebhookDeliveries(limit: number): Promise<WebhookDelivery[]>;
+  listPendingWebhookDeliveries(limit: number, dueBeforeIso?: string): Promise<WebhookDelivery[]>;
   /** Drops still-pending deliveries of a deleted endpoint. */
   deletePendingWebhookDeliveries(endpointId: string): Promise<void>;
 
@@ -765,9 +765,18 @@ export class InMemoryRepository implements Repository {
       .map(clone);
   }
 
-  async listPendingNotifications(limit: number): Promise<Notification[]> {
+  async listPendingNotifications(
+    limit: number,
+    dueBeforeIso?: string,
+  ): Promise<Notification[]> {
     return [...this.notifications.values()]
-      .filter((notification) => notification.status === "pending")
+      .filter(
+        (notification) =>
+          notification.status === "pending" &&
+          (dueBeforeIso === undefined ||
+            !notification.nextAttemptAt ||
+            notification.nextAttemptAt <= dueBeforeIso),
+      )
       .slice(0, limit)
       .map(clone);
   }
@@ -1021,9 +1030,16 @@ export class InMemoryRepository implements Repository {
 
   async listPendingWebhookDeliveries(
     limit: number,
+    dueBeforeIso?: string,
   ): Promise<WebhookDelivery[]> {
     return [...this.webhookDeliveries.values()]
-      .filter((delivery) => delivery.status === "pending")
+      .filter(
+        (delivery) =>
+          delivery.status === "pending" &&
+          (dueBeforeIso === undefined ||
+            !delivery.nextAttemptAt ||
+            delivery.nextAttemptAt <= dueBeforeIso),
+      )
       .slice(0, limit)
       .map(clone);
   }

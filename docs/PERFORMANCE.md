@@ -1,0 +1,185 @@
+# Performance & chaos hardening (Wave 6 part C)
+
+Local-only work, no new dependencies (Node built-ins: `node:sqlite`,
+`node:zlib`). This document records what was added, how to measure
+it, the bugs chaos testing found, and the honest limits.
+
+## Benchmark
+
+```sh
+npm run benchmark                                  # 10,000 orders (default)
+node scripts/benchmark.mjs --orders 50000          # bigger
+node scripts/benchmark.mjs --orders 200 --quick --json   # smoke (used by tests)
+node scripts/benchmark.mjs --keep                  # keep the temp DB
+```
+
+`scripts/benchmark.mjs` seeds a throwaway WAL SQLite database in a
+temp directory (10 merchants, 50 drivers, orders + 2 events/order +
+audit + COD collections/handovers + pending notifications, half of
+them backing off), then measures hot operations with warmup and
+repeated samples, reporting p50/p95/p99. Seeding uses one
+transaction (bulk path); measured inserts/updates are the normal
+one-at-a-time autocommit path including WAL fsync. `npm test` runs
+only the tiny `--orders 200 --quick` smoke (report shape), never
+the full benchmark.
+
+Actual run on the development VM (2026-12-14, 10,000 orders,
+seeded in ~3.6s, DB ~21 MiB, total wall ~5s):
+
+| operation | n | p50 | p95 | p99 |
+|---|---|---|---|---|
+| getOrderByTrackingToken | 200 | 0.028ms | 0.053ms | 0.076ms |
+| getOrder (by id) | 200 | 0.026ms | 0.054ms | 0.130ms |
+| listOrdersByMerchant (1,000 rows) | 50 | 10.3ms | 12.4ms | 14.0ms |
+| listOrdersByMerchantStatus (delivered, ~300) | 50 | 1.29ms | 1.81ms | 2.86ms |
+| listOrdersByDriver (active, ~120) | 50 | 0.54ms | 0.66ms | 1.01ms |
+| listOrdersByMerchantCreatedBetween (1 day) | 50 | 0.68ms | 0.90ms | 1.20ms |
+| listOrderEvents (one order) | 100 | 0.033ms | 0.051ms | 0.071ms |
+| listAuditEntriesByMerchant (1,000 rows) | 50 | 2.60ms | 3.66ms | 33.3ms |
+| listCodHandoversByDriver | 100 | 0.51ms | 0.86ms | 0.93ms |
+| listCodCollectionsByDriver | 50 | 0.27ms | 0.34ms | 21.0ms |
+| listPendingNotifications due (limit 50) | 100 | 0.35ms | 0.65ms | 0.92ms |
+| insertOrder (autocommit, WAL) | 50 | 0.33ms | 0.54ms | 0.67ms |
+| updateOrder status (autocommit) | 50 | 0.42ms | 0.70ms | 1.74ms |
+
+Reading: point lookups are index seeks (~30µs). List cost is
+dominated by JSON payload parsing of returned rows, not by finding
+them — `listOrdersByMerchant` returning 1,000 orders costs ~10ms
+where the status-filtered variant returning ~300 costs ~1.3ms.
+Occasional p99/max spikes (15–33ms) are GC/scheduler noise on a
+shared VM, not query plans. These numbers are for regression
+spotting on one machine, not a capacity claim.
+
+## SQLite indexes (packages/domain/src/sqlite-repository.ts)
+
+Entities are JSON payloads with a few real key columns. The hot
+filters that lived only inside the payload (order driver/date/SLA/
+zone, outbox due time, audit actor/action/order, handover ack
+state, invoice due date, …) are now **generated VIRTUAL columns**
+(`json_extract(payload, '$.driverId')` etc.), added idempotently on
+open so existing databases migrate in place with no backfill; the
+payload stays canonical and SQLite maintains the columns on every
+write. On top of them, composite indexes ending in `seq` serve
+`WHERE merchant_id = ? … ORDER BY seq` in index order:
+
+- orders: `(merchant_id, seq)`, `(merchant_id, status, seq)`,
+  `(merchant_id, driver_id, seq)`,
+  `(merchant_id, driver_id, status, seq)`,
+  `(merchant_id, created_at, seq)`,
+  `(merchant_id, status, created_at, seq)`, `(status, sla_due_at, seq)`
+  (plus the pre-existing tracking-token / external-ref /
+  order-number / branch indexes)
+- order_events: `(merchant_id, seq)`, `(merchant_id, order_id, seq)`,
+  `(merchant_id, to_status, event_at, seq)`
+- notifications / webhook_deliveries: `(status, due_at, seq)` where
+  `due_at` coalesces "no backoff" to the epoch so the due filter is
+  one index range; `(merchant_id, status, seq)`,
+  `(merchant_id, order_id, seq)`, `(endpoint_id, status, seq)`
+- cod_handovers: `(merchant_id, seq)`, `(merchant_id, driver_id, seq)`,
+  `(merchant_id, ack_status, seq)`; cod_collections likewise plus
+  `(merchant_id, order_id, seq)`
+- audit_entries: `(merchant_id, seq)`, `(merchant_id, audit_at, seq)`,
+  `(merchant_id, action, seq)`, `(merchant_id, order_id, seq)`
+- invoices, order_returns, driver_earnings, checkout_sessions,
+  payment_events, users, drivers: merchant/status/date composites
+  of the same shape.
+
+Query-plan tests (`packages/domain/test/wave6-perf-chaos.test.ts`)
+assert every hot query above is `SEARCH … USING INDEX`, never a
+full table `SCAN`, and that the outbox due query uses the
+`(status, due_at)` range specifically. New indexed helpers on
+`SqliteRepository`: `listOrdersByMerchantStatus`,
+`listOrdersByDriver(merchantId, driverId, statuses?)`,
+`listOrdersByMerchantCreatedBetween` — all tenant-scoped.
+
+**Limitation:** most service-layer reports still call
+`listOrdersByMerchant` and filter in JS (correct, and ~10ms per
+1,000 orders, but it grows linearly with merchant size). Wiring
+the service to the indexed helpers is the next step; it was left
+out here to keep this wave's blast radius small. Index maintenance
+also adds write cost per insert (measured above: still sub-ms).
+
+## Response compression (apps/api/src/server.ts)
+
+gzip via `node:zlib` (level 6) for compressible text types
+(`application/json`, `text/html`, `text/css`, `text/javascript`,
+`text/csv`, `text/plain`, `image/svg+xml`) at or above 1 KiB, only
+when `Accept-Encoding` allows it (q-values honoured, explicit
+`gzip;q=0` beats `*`). Rules enforced and tested:
+
+- `Content-Encoding: gzip` only when actually gzipped;
+  `Vary: Accept-Encoding` on every compressible response;
+  `Content-Length` is always the on-the-wire length; a body that
+  does not shrink is sent plain.
+- Small bodies (most API replies, every secret-issuing response)
+  and binary bodies (proof photos `image/*`) are never compressed.
+- Static assets get a distinct `-gzip` ETag variant; revalidating
+  one variant against the other never yields a wrong 304.
+- HEAD returns the GET headers (including gzipped length), no body.
+- Applies to JSON, CSV exports, invoice/tracking/dashboard HTML,
+  static JS/CSS and `/metrics` through one shared `sendBody` path.
+
+**Limitation:** `gzipSync` is synchronous; a very large CSV export
+blocks the event loop for the compression duration (milliseconds at
+current sizes). Move to async/streaming gzip if exports grow.
+
+## Chaos findings — bugs found and fixed
+
+1. **Outbox head-of-line blocking (poison messages).**
+   `listPendingNotifications`/`listPendingWebhookDeliveries`
+   applied `LIMIT` before the dispatcher skipped not-yet-due
+   (backing-off) records, so ≥limit poison messages starved every
+   due message behind them. Fix: due filtering in SQL
+   (`due_at <= ?`) before `LIMIT`, with the service passing its
+   (injectable) clock; in-memory repository matches. Test: 60
+   backing-off poison messages ahead of a fresh order — the fresh
+   message sends; when poison comes due and keeps failing it
+   dead-letters to `failed` at maxAttempts.
+2. **Partial backup bundle counted as a valid backup.**
+   `createBackupBundle` built directly in the final
+   `logistics-bundle-*` directory, so a kill/disk-full mid-bundle
+   left a partial directory that retention pruning counted as a
+   backup (potentially pruning a valid older one) and that a
+   same-timestamp retry collided with. Fix: build in a hidden
+   `.…partial-…` staging directory, manifest via temp+rename,
+   rename to the final name only when complete; failure cleans up.
+   Same fix for single-file `backupDatabase` (partial sibling +
+   rename; never clobbers an existing backup).
+3. **Restore could leave a half-written database.**
+   Files were written in manifest order (database first) directly
+   under their real names. Fix: every file lands via temp+rename
+   and `database.db` is restored **last**, as the commit point; a
+   disk-full during restore leaves proof files but no
+   bootable-looking partial database. (Verification of the
+   SHA-256 manifest before writing anything already existed and
+   is re-tested: truncated or manifest-less bundles restore
+   nothing.)
+
+Chaos tests also cover, with no production change needed:
+
+- **Duplicate webhook storm:** 100 concurrent identical
+  `payment.succeeded` events → exactly one applied, 99 duplicates,
+  invoice paid once, one `payment_events` row.
+- **Disk-full (SQLite quota):** `PRAGMA max_page_count` capped at
+  current size → `SQLITE_FULL`, the multi-write transaction rolls
+  back completely (no order without its event), prior data intact,
+  `integrity_check` ok. Backup/restore disk-full is simulated via
+  injected fs operations throwing `ENOSPC` after partial writes.
+- **Clock skew:** `AuthStore` gained an injectable clock
+  (`now?: () => number`, default `Date.now`; production leaves it
+  unset). Forward jump past TTLs: sessions/access keys/one-time
+  tokens all expire fail-closed and are dropped on sight, so
+  winding the clock back does not resurrect them. Backward jump:
+  lifetimes extend by exactly the skew, then still expire. Host
+  NTP discipline remains an operational requirement — a backward
+  skew of X extends every credential by X.
+
+## Tests
+
+- `packages/domain/test/wave6-perf-chaos.test.ts` — query plans,
+  generated columns, indexed helpers, poison outbox, webhook
+  storm, SQLite quota, benchmark smoke.
+- `apps/api/test/wave6-chaos.test.ts` — gzip parsing/headers/
+  ETag variants/HEAD, large JSON, proof-photo exclusion, backup
+  interruption + ENOSPC injection + retention, corrupt bundle,
+  restore ENOSPC, clock skew.

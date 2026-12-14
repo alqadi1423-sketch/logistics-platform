@@ -74,15 +74,95 @@ curl "https://YOUR-DOMAIN/merchants/$MERCHANT_ID/reports/daily?date=2026-12-14" 
 الداخلية والمحلية حمايةً من SSRF، ونتحقق عند التسجيل وعند كل
 إرسال). سر التوقيع `whsec_...` يظهر مرة واحدة — احفظه في نظامك.
 
-الأحداث:
+الأحداث (موجة ٦: كتالوج كامل؛ القائمة المرجعية هي تعداد
+`WebhookEvent` في [openapi.yaml](openapi.yaml) وثابت
+`WEBHOOK_EVENTS` في حزمة SDK). كل حمولة `data` مبنية بقائمة حقول
+صريحة: معرّفات وحالات ومبالغ بالهللات وطوابع زمنية فقط — لا رموز
+تتبع/تأكيد، لا أسرار، لا أسباب/ملاحظات نصية حرة، لا بيانات عميل
+شخصية (اسم/جوال/عنوان)، لا مراجع دفع، لا روابط إعادة توجيه، لا
+هويات ضريبية/QR. ويُصفّى أي مفتاح بشكل سرّي مرة أخرى عند الإدراج
+في قائمة الإرسال دفاعًا إضافيًا.
 
-| الحدث | متى |
-|---|---|
-| `order.created` | إنشاء طلب جديد |
-| `order.status_changed` | أي تغيّر حالة بعد الإنشاء |
-| `order.delivered` | تم التسليم (مع `status_changed` أيضًا) |
-| `order.failed` | تعذر التسليم (مع `status_changed` أيضًا) |
-| `cod.handed_over` | سلّم مندوب نقدًا محصّلًا للمتجر |
+**الطلبات والنقد والمرتجعات**
+
+| الحدث | متى | `data` |
+|---|---|---|
+| `order.created` | إنشاء طلب جديد | `order{id, externalRef, status, previousStatus, driverId, codAmountMinor, createdAt, updatedAt}` |
+| `order.status_changed` | أي تغيّر حالة بعد الإنشاء | نفس `order` |
+| `order.delivered` | تم التسليم (مع `status_changed` أيضًا) | نفس `order` |
+| `order.failed` | تعذر التسليم (مع `status_changed` أيضًا) | نفس `order` |
+| `cod.handed_over` | سلّم مندوب نقدًا محصّلًا للمتجر | `handover{id, driverId, amountMinor, at}` |
+| `cod.handover_acknowledged` | أكّد المندوب التسليم النقدي | `handover{id, driverId, amountMinor, ackStatus, at, acknowledgedAt, disputedAt, disputeResolvedAt}` |
+| `cod.handover_disputed` | اعترض المندوب على التسليم (سبب الاعتراض لا يُرسل) | نفس `handover` |
+| `cod.handover_dispute_resolved` | حسم المدير الاعتراض | نفس `handover` |
+| `cash_adjustment.recorded` | تعديل نقدي (نقص/زيادة/عكس تسليم/تصحيح) | `cashAdjustment{id, driverId, kind, amountMinor (موقّع), magnitudeMinor, handoverId, collectionId, status, at}` |
+| `debt.collected` | تحصيل لاحق لدين عميل (جزئي COD) | `debtCollection{id, orderId, collectionId, collectedBy, driverId, amountMinor, outstandingMinor (المتبقي), at}` |
+| `debt.written_off` | شطب (جزء من) دين عميل | `debtWriteOff{id, orderId, collectionId, amountMinor, outstandingMinor, at}` |
+| `return.reported` | أُبلغ عن مرتجع (بأي مسار إرجاع) | `return{id, orderId, driverId, status, reasonCode, disposition, createdAt, receivedBackAt}` |
+| `return.confirmed` | أكّد المدير استلام المرتجع وتصريفه | نفس `return` مع `disposition` (`restock`/`damaged`/`dispose` أو `null`) |
+
+**المناطق والفروع والتسعير وأجر المندوب والفترات**
+
+| الحدث | متى | `data` |
+|---|---|---|
+| `zone.created` / `zone.updated` / `zone.deleted` | إنشاء/تعديل/حذف منطقة توصيل | `zone{id, name, description, active, createdAt, updatedAt}` |
+| `branch.created` / `branch.updated` / `branch.deleted` | إنشاء/تعديل/حذف فرع (المرتبط بطلبات يُعطَّل بـ `branch.updated` مع `active:false`) | `branch{id, name, code, city, active, createdAt, updatedAt}` (بلا عنوان/جوال/إحداثيات) |
+| `pricing_policy.updated` | حفظ سياسة التسعير/أجر المندوب | `pricingPolicy{id, enabled, currency, deliveryFee, driverPay, version, previousVersion, createdAt, updatedAt}` |
+| `driver_earning.recorded` | استحقاق أجر مندوب عن نتيجة (تسليم/محاولة فاشلة/مرتجع) | `driverEarning{id, driverId, orderId, kind, amountMinor, baseMinor, commissionMinor, collectedMinor, currency, policyVersion, at}` |
+| `financial_period.closed` / `financial_period.reopened` | إغلاق/إعادة فتح فترة مالية | `financialPeriod{id, periodStart, periodEnd, status, closedAt, reopenedAt}` |
+
+**طلبات البيانات والاشتراك والفوترة والدفع**
+
+| الحدث | متى | `data` |
+|---|---|---|
+| `data_request.created` | إنشاء طلب حقوق بيانات | `dataRequest{id, type, status, previousStatus, requestedAt, decidedAt, completedAt, anonymizedOrders}` (بلا `subjectRef` أبدًا) |
+| `data_request.status_changed` | تغيّر حالة طلب البيانات | نفس `dataRequest` |
+| `merchant.suspended` / `merchant.reactivated` | إيقاف/إعادة تفعيل المتجر من إدارة المنصة | `merchant{id, status, suspendedAt}` |
+| `subscription.trial_extended` | تمديد التجربة | `subscription{...}` + `extendedDays` |
+| `subscription.plan_changed` | تغيير الباقة | `subscription{...}` + `previousPlanId, planSlug` |
+| `subscription.cancelled` | إلغاء الاشتراك (فوري أو بنهاية الفترة: انظر `cancelAtPeriodEnd`) | `subscription{...}` |
+| `subscription.reactivated` | إعادة تفعيل الاشتراك/إلغاء الإلغاء المجدول | `subscription{...}` |
+| `subscription.status_changed` | انتقال تلقائي: انتهاء فترة ← `past_due`، إلغاء بنهاية الفترة ← `cancelled`، سداد ← عودة `active` | `subscription{...}` + `previousStatus` |
+| `invoice.generated` | إنشاء فاتورة جديدة فعلًا (لا عند إعادة طلب نفس الفترة) | `invoice{...}` |
+| `invoice.issued` | إصدار مسودة | `invoice{...}` |
+| `invoice.payment_recorded` | تسجيل دفعة (يدوية أو عبر مزوّد دفع) | `invoice{...}` + `payment{amountMinor, method, at}` |
+| `invoice.paid` | سُددت الفاتورة بالكامل (مع `payment_recorded` أو إشعار دائن) | `invoice{...}` |
+| `invoice.voided` | إلغاء فاتورة | `invoice{...}` + `previousStatus` |
+| `invoice.overdue` | أول انتقال إلى متأخرة في مسح التحصيل | `invoice{...}` + `previousStatus` |
+| `invoice.credit_note_issued` | إصدار وتطبيق إشعار دائن | `invoice{...}` + `creditNote{id, number, amountMinor, status, createdAt, appliedAt}` |
+| `checkout_session.created` / `checkout_session.cancelled` / `checkout_session.completed` / `checkout_session.expired` | دورة جلسة دفع فاتورة | `checkoutSession{id, invoiceId, provider, status, amountMinor, currency, createdAt, expiresAt, completedAt}` (بلا روابط نجاح/إلغاء) |
+| `payment.succeeded` / `payment.failed` | حدث دفع موثّق من المزوّد طُبّق فعلًا (المكرر/المرفوض لا يولّد حدثًا) | `payment{checkoutSessionId, invoiceId, provider, amountMinor, currency, at}` |
+| `refund.requested` / `refund.cancelled` / `refund.succeeded` / `refund.failed` | دورة استرداد | `refund{id, invoiceId, amountMinor, currency, status, provider, requestedAt, resolvedAt}` (النجاح يضيف `invoice{id, number, status, balanceMinor}`) |
+
+حيث `subscription{...}` =
+`{id, planId, status, trialEndsAt, currentPeriodStart,
+currentPeriodEnd, cancelAtPeriodEnd, cancelledAt, createdAt,
+updatedAt}` و`invoice{...}` = `{id, number, subscriptionId, planId,
+status, periodStart, periodEnd, subtotalMinor, vatRateBps, vatMinor,
+totalMinor, currency, amountPaidMinor, amountCreditedMinor,
+amountRefundedMinor, balanceMinor, issuedAt, dueAt, paidAt,
+createdAt, updatedAt}`.
+
+**كيانات موجة ٥**
+
+| الحدث | متى | `data` |
+|---|---|---|
+| `customer_address.created` / `customer_address.updated` / `customer_address.deleted` | دفتر عناوين العملاء | `customerAddress{id, label, city, zoneId, active, createdAt, updatedAt}` (بلا اسم/جوال/عنوان العميل) |
+| `recurring_template.created` / `recurring_template.updated` / `recurring_template.deleted` | قوالب الطلبات المتكررة | `recurringTemplate{id, name, active, cadence, intervalCount, nextRunAt, endsAt, generationCount, createdAt, updatedAt}` (بلا حمولة الطلب) |
+| `recurring_orders.generated` | توليد طلبات متكررة مستحقة (كل طلب يولّد `order.created` أيضًا) | `{generated[{templateId, orderId, occurrence}], skippedExisting, templatesDue}` |
+| `vehicle.created` / `vehicle.updated` / `vehicle.deleted` | سجل المركبات | `vehicle{id, plate, label, type, capacityKg, capacityOrders, maintenanceDueAt, insuranceDueAt, active, assignedDriverId, createdAt, updatedAt}` |
+| `driver_shift.created` / `driver_shift.updated` / `driver_shift.deleted` | ورديات المناديب | `driverShift{id, driverId, vehicleId, startsAt, endsAt, status, createdAt, updatedAt}` |
+| `inbox_alert.created` | تنبيه صندوق وارد جديد من المسح | `inboxAlert{id, kind, severity, status, previousStatus, orderId, driverId, snoozedUntil, resolvedAt, createdAt, updatedAt}` (بلا عنوان/نص التنبيه) |
+| `inbox_alert.status_changed` | تأكيد/تأجيل/حل يدوي، أو حل تلقائي، أو إعادة فتح بعد التأجيل | نفس `inboxAlert` |
+| `config.imported` | استيراد حزمة إعدادات (مناطق/فروع/تسعير) — حدث واحد مجمّع بدل أحداث لكل صف | `configImport{zonesCreated, zonesUpdated, branchesCreated, branchesUpdated, pricingImported}` |
+
+**ليست أحداث Webhook عمدًا:** تغييرات MFA/المصادقة (حالة أمان
+مستخدم؛ ومدير المنصة بلا متجر)، إدارة مفاتيح API ونقاط Webhook
+نفسها (إعدادات أمان)، الفلاتر المحفوظة (خاصة بصاحبها)، أعلام
+الميزات وكتالوج الباقات (على مستوى المنصة)، وموقع المندوب
+(عالي التكرار وخصوصية). تقدّم معالج الإعداد (onboarding) أيضًا
+حالة واجهة للمدير فقط ولا يولّد حدثًا؛ خطواته تولّد أحداث
+الكيانات نفسها (فرع/منطقة/تسعير).
 
 شكل الإرسال: `POST` بجسم JSON:
 
@@ -107,7 +187,8 @@ curl "https://YOUR-DOMAIN/merchants/$MERCHANT_ID/reports/daily?date=2026-12-14" 
 }
 ```
 
-الحمولة لا تحتوي رمز تتبع العميل ولا رمز تأكيد التسليم أبدًا.
+الحمولة لا تحتوي رمز تتبع العميل ولا رمز تأكيد التسليم أبدًا،
+ولا أي سر أو بيانات عميل شخصية في أي حدث من الكتالوج أعلاه.
 
 ### التحقق من التوقيع
 
@@ -155,6 +236,35 @@ function verify(secret, timestamp, rawBody, signatureHeader) {
 - قد يصل الحدث نفسه أكثر من مرة (إعادة محاولة بعد مهلة مثلًا)؛
   اجعل المعالجة آمنة عند التكرار باستخدام `x-webhook-id` أو
   `externalRef` + الحالة.
+
+## حزمة SDK لجافاسكربت
+
+عميل جاهز بلا أي اعتماديات في `sdk/client.mjs`، مولّد من
+[openapi.yaml](openapi.yaml) (لا يُحرَّر يدويًا):
+
+```bash
+npm run sdk:generate   # إعادة التوليد بعد أي تغيير في OpenAPI
+npm run sdk:check      # يفشل إن كان العميل المحفوظ قديمًا
+```
+
+```js
+import { LogisticsClient, WEBHOOK_EVENTS } from "./sdk/client.mjs";
+
+const client = new LogisticsClient({
+  baseUrl: "https://YOUR-DOMAIN",
+  apiKey: "lk_...", // أو token: رمز جلسة من POST /login
+});
+const { order } = await client.postMerchantsByMerchantIdOrders({
+  merchantId,
+  body: { externalRef: "STORE-1001", /* ... */ },
+  headers: { "Idempotency-Key": "store-1001-create" },
+});
+```
+
+طريقة لكل عملية OpenAPI باسم `<method><PathSegments>` مع
+`By<Param>` لمعلمات المسار، وأنواع JSDoc، وخطأ
+`LogisticsApiError` بحالة HTTP ورمز الخطأ عند أي رد غير ناجح.
+التفاصيل في `sdk/README.md`.
 
 ## ملاحظات أمان وتشغيل
 

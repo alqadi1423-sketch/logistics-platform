@@ -7,9 +7,12 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -57,15 +60,33 @@ export function backupDatabase(
   if (sourcePath === ":memory:") {
     throw new Error("Cannot back up an in-memory database");
   }
+  if (existsSync(destinationPath)) {
+    // VACUUM INTO refuses to overwrite; keep that contract explicit
+    // so the atomic rename below can never clobber a prior backup.
+    throw new Error(`Backup destination already exists: ${destinationPath}`);
+  }
   mkdirSync(dirname(destinationPath), { recursive: true });
+  // Wave 6 chaos fix: write to a hidden partial sibling and rename
+  // into place only on success. A kill / disk-full mid-VACUUM used
+  // to leave a truncated file at the final `logistics-*.db` name,
+  // which retention pruning counted as a valid backup (and could
+  // prune a real one) and legacy restore would happily copy.
+  const partialPath = join(
+    dirname(destinationPath),
+    `.partial-${randomBytes(6).toString("hex")}.db`,
+  );
   const db = new DatabaseSync(sourcePath, { readOnly: true });
   try {
     // VACUUM INTO takes a string literal; escape single quotes.
-    const literal = `'${destinationPath.replace(/'/g, "''")}'`;
+    const literal = `'${partialPath.replace(/'/g, "''")}'`;
     db.exec(`VACUUM INTO ${literal}`);
+  } catch (error) {
+    rmSync(partialPath, { force: true });
+    throw error;
   } finally {
     db.close();
   }
+  renameSync(partialPath, destinationPath);
   return destinationPath;
 }
 
@@ -95,6 +116,14 @@ export interface CreateBundleOptions {
   offsiteCommand?: string | null;
   /** Injectable for tests. */
   execFileImpl?: typeof execFileSync;
+  /**
+   * Injectable file operations for chaos tests (disk-full /
+   * interrupted copy simulation). Defaults to node:fs sync calls.
+   */
+  fsImpl?: {
+    copyFileSync: typeof copyFileSync;
+    writeFileSync: typeof writeFileSync;
+  };
 }
 
 export interface BackupBundleResult {
@@ -144,53 +173,78 @@ export function createBackupBundle(
   if (existsSync(bundleDir)) {
     throw new Error(`Backup bundle already exists: ${bundleDir}`);
   }
-  mkdirSync(bundleDir, { recursive: true });
   const key = options.encryptionKey
     ? parseEncryptionKey(options.encryptionKey)
     : null;
+  const copyFile = options.fsImpl?.copyFileSync ?? copyFileSync;
+  const writeFile = options.fsImpl?.writeFileSync ?? writeFileSync;
 
-  // Stage plaintext, then encrypt in place if a key is configured.
-  const staged: Array<{ rel: string; abs: string }> = [];
-  const dbRel = "database.db";
-  backupDatabase(options.sourceDbPath, join(bundleDir, dbRel));
-  staged.push({ rel: dbRel, abs: join(bundleDir, dbRel) });
-
-  if (options.proofsDir && existsSync(options.proofsDir)) {
-    for (const file of listFilesRecursive(options.proofsDir)) {
-      const rel = join("proofs", relative(options.proofsDir, file));
-      const abs = join(bundleDir, rel);
-      mkdirSync(dirname(abs), { recursive: true });
-      copyFileSync(file, abs);
-      staged.push({ rel: rel.split(sep).join("/"), abs });
-    }
-  }
-
-  const files: BackupManifestFile[] = staged.map(({ rel, abs }) => {
-    const data = readFileSync(abs);
-    return { path: rel, size: data.length, sha256: sha256(data) };
-  });
-
-  if (key) {
-    for (const { abs } of staged) {
-      const data = readFileSync(abs);
-      writeFileSync(`${abs}.enc`, encryptBuffer(data, key));
-      // Remove plaintext: overwrite-then-unlink via write of zeros
-      // is best-effort on modern filesystems; unlink is the point.
-      writeFileSync(abs, Buffer.alloc(0));
-      unlinkSync(abs);
-    }
-  }
-
-  const manifest: BackupManifest = {
-    version: 1,
-    createdAt: now.toISOString(),
-    encrypted: key !== null,
-    files,
-  };
-  writeFileSync(
-    join(bundleDir, "manifest.json"),
-    JSON.stringify(manifest, null, 2) + "\n",
+  // Wave 6 chaos fix: build in a hidden staging directory and
+  // rename to the final bundle name only after the manifest is
+  // complete. A kill / disk-full mid-bundle previously left a
+  // partial `logistics-bundle-*` directory that retention pruning
+  // counted as a backup (potentially pruning a valid older one)
+  // and that a same-stamp retry then collided with. The staging
+  // name matches no backup pattern, and failure cleans it up.
+  mkdirSync(options.destinationDir, { recursive: true });
+  const stagingDir = join(
+    options.destinationDir,
+    `.logistics-bundle-${stamp}.partial-${randomBytes(6).toString("hex")}`,
   );
+  mkdirSync(stagingDir, { recursive: true });
+  let manifest: BackupManifest;
+  try {
+    // Stage plaintext, then encrypt in place if a key is configured.
+    const staged: Array<{ rel: string; abs: string }> = [];
+    const dbRel = "database.db";
+    backupDatabase(options.sourceDbPath, join(stagingDir, dbRel));
+    staged.push({ rel: dbRel, abs: join(stagingDir, dbRel) });
+
+    if (options.proofsDir && existsSync(options.proofsDir)) {
+      for (const file of listFilesRecursive(options.proofsDir)) {
+        const rel = join("proofs", relative(options.proofsDir, file));
+        const abs = join(stagingDir, rel);
+        mkdirSync(dirname(abs), { recursive: true });
+        copyFile(file, abs);
+        staged.push({ rel: rel.split(sep).join("/"), abs });
+      }
+    }
+
+    const files: BackupManifestFile[] = staged.map(({ rel, abs }) => {
+      const data = readFileSync(abs);
+      return { path: rel, size: data.length, sha256: sha256(data) };
+    });
+
+    if (key) {
+      for (const { abs } of staged) {
+        const data = readFileSync(abs);
+        writeFile(`${abs}.enc`, encryptBuffer(data, key));
+        // Remove plaintext: overwrite-then-unlink via write of zeros
+        // is best-effort on modern filesystems; unlink is the point.
+        writeFile(abs, Buffer.alloc(0));
+        unlinkSync(abs);
+      }
+    }
+
+    manifest = {
+      version: 1,
+      createdAt: now.toISOString(),
+      encrypted: key !== null,
+      files,
+    };
+    // Manifest via temp + rename: a torn manifest.json is never
+    // visible under its real name.
+    const manifestTmp = join(stagingDir, ".manifest.json.tmp");
+    writeFile(manifestTmp, JSON.stringify(manifest, null, 2) + "\n");
+    renameSync(manifestTmp, join(stagingDir, "manifest.json"));
+    if (existsSync(bundleDir)) {
+      throw new Error(`Backup bundle already exists: ${bundleDir}`);
+    }
+    renameSync(stagingDir, bundleDir);
+  } catch (error) {
+    rmSync(stagingDir, { recursive: true, force: true });
+    throw error;
+  }
 
   let offsiteRan = false;
   if (options.offsiteCommand) {
@@ -267,6 +321,8 @@ export interface RestoreOptions {
   encryptionKey?: EncryptionKey | null;
   /** Allow replacing an existing database.db in the target. */
   force?: boolean;
+  /** Injectable for chaos tests (disk-full during restore). */
+  fsImpl?: { writeFileSync: typeof writeFileSync };
 }
 
 /**
@@ -289,7 +345,16 @@ export function restoreBackupBundle(options: RestoreOptions): {
     );
   }
   mkdirSync(options.targetDir, { recursive: true });
-  for (const file of manifest.files) {
+  const writeFile = options.fsImpl?.writeFileSync ?? writeFileSync;
+  // Wave 6 chaos fix: every file lands via temp + rename (a torn
+  // write never appears under its real name) and database.db is
+  // restored LAST, as the commit point — a disk-full / kill during
+  // restore leaves proof files but no half-written database that
+  // the app could boot against.
+  const ordered = [...manifest.files].sort((a, b) =>
+    a.path === "database.db" ? 1 : b.path === "database.db" ? -1 : 0,
+  );
+  for (const file of ordered) {
     const data = readBundleFile(options.bundleDir, file, manifest, key);
     const rel = file.path.split("/").join(sep);
     const abs = resolve(options.targetDir, rel);
@@ -297,7 +362,17 @@ export function restoreBackupBundle(options: RestoreOptions): {
       throw new Error(`Manifest path escapes target: ${file.path}`);
     }
     mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, data);
+    const tmp = join(
+      dirname(abs),
+      `.partial-${randomBytes(6).toString("hex")}`,
+    );
+    try {
+      writeFile(tmp, data);
+      renameSync(tmp, abs);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
   }
   return {
     databasePath,
