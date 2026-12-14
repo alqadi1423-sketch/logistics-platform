@@ -44,6 +44,19 @@
     <p class="muted">ينجح مرة واحدة فقط. سيظهر مفتاح الوصول — احفظه فورًا، لن يظهر مجددًا.</p>
   </section>
 
+  <section id="signupSection">
+    <h2>متجر جديد؟ سجّل بنفسك وابدأ الفترة التجريبية</h2>
+    <div id="plansOut" class="muted">جارٍ تحميل الباقات…</div>
+    <div class="grid">
+      <div><label for="suMerchant">اسم المتجر أو شركة التوصيل</label><input id="suMerchant" maxlength="160"></div>
+      <div><label for="suName">اسمك (مدير المتجر)</label><input id="suName" maxlength="120"></div>
+      <div><label for="suEmail">البريد</label><input id="suEmail" dir="ltr" autocomplete="email"></div>
+      <div><label for="suPassword">كلمة المرور (10 أحرف على الأقل)</label><input id="suPassword" type="password" dir="ltr" autocomplete="new-password"></div>
+    </div>
+    <button id="signupBtn">إنشاء الحساب وبدء التجربة</button>
+    <p class="muted">بعد التسجيل أكّد بريدك من رابط التأكيد (يصل بالبريد عند توفر مزود البريد) ثم سجّل الدخول. إنشاء الطلبات يتطلب تأكيد البريد.</p>
+  </section>
+
   <section id="accountSection" class="hidden">
     <h2>حسابي</h2>
     <p id="verifyState" class="muted"></p>
@@ -131,6 +144,25 @@
       <button id="reportBtn">عرض التقرير</button>
     </div>
     <div id="reportOut" class="mt-12"></div>
+  </section>
+
+  <section id="billingSection" class="hidden">
+    <h2>الاشتراك والفواتير</h2>
+    <div id="subscriptionOut" class="muted">—</div>
+    <div id="invoicesOut" class="mt-12"></div>
+  </section>
+
+  <section id="settingsSection" class="hidden">
+    <h2>إعدادات المتجر</h2>
+    <div class="grid">
+      <div><label for="setName">اسم المتجر</label><input id="setName" maxlength="160"></div>
+      <div><label for="setPhone">جوال المتجر</label><input id="setPhone" maxlength="20" dir="ltr"></div>
+      <div><label for="setCity">المدينة</label><input id="setCity" maxlength="80"></div>
+      <div><label for="setLogo">رابط الشعار (https، اختياري)</label><input id="setLogo" dir="ltr" placeholder="https://…"></div>
+    </div>
+    <label class="toggle-row"><span>تنبيهات حالة الطلب للعميل</span><input type="checkbox" id="setNotifyCustomer"></label>
+    <label class="toggle-row"><span>تنبيهات نتائج الطلبات للمتجر</span><input type="checkbox" id="setNotifyMerchant"></label>
+    <button id="saveSettingsBtn">حفظ الإعدادات</button>
   </section>
 
   <section>

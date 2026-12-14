@@ -9,11 +9,172 @@ export type Role =
   | "merchant_staff"
   | "driver";
 
+export type MerchantStatus = "active" | "suspended";
+/** How the merchant arrived: admin/pilot onboarding or self-service. */
+export type MerchantOrigin = "admin" | "self_service";
+
+/** Merchant business profile (Phase F settings). */
+export interface MerchantProfile {
+  phone: string | null;
+  city: string | null;
+  /** Logo image URL placeholder; upload/storage is a later decision. */
+  logoUrl: string | null;
+}
+
+/** Merchant notification toggles (Phase F); all default to true. */
+export interface MerchantNotificationPreferences {
+  /** Status updates sent to the end customer. */
+  customerOrderUpdates: boolean;
+  /** Outcome alerts (delivered/failed/returned/cancelled) to merchant. */
+  merchantOutcomeAlerts: boolean;
+}
+
 /** A tenant. Every operational record belongs to exactly one merchant. */
 export interface Merchant {
   id: string;
   name: string;
   createdAt: string;
+  /** Phase F. Absent on pre-Phase-F records = "active". */
+  status?: MerchantStatus;
+  suspendedAt?: string | null;
+  suspensionReason?: string | null;
+  /** Absent on pre-Phase-F records = "admin" (pilot onboarding). */
+  origin?: MerchantOrigin;
+  profile?: MerchantProfile;
+  notificationPreferences?: MerchantNotificationPreferences;
+}
+
+export function merchantStatus(merchant: Merchant): MerchantStatus {
+  return merchant.status === "suspended" ? "suspended" : "active";
+}
+
+export function merchantProfile(merchant: Merchant): MerchantProfile {
+  return {
+    phone: merchant.profile?.phone ?? null,
+    city: merchant.profile?.city ?? null,
+    logoUrl: merchant.profile?.logoUrl ?? null,
+  };
+}
+
+export function merchantNotificationPreferences(
+  merchant: Merchant,
+): MerchantNotificationPreferences {
+  return {
+    customerOrderUpdates:
+      merchant.notificationPreferences?.customerOrderUpdates !== false,
+    merchantOutcomeAlerts:
+      merchant.notificationPreferences?.merchantOutcomeAlerts !== false,
+  };
+}
+
+// ---- Commercial: plans, subscriptions, invoices (Phase F) -----------
+
+/** Plan limits; null = unlimited. */
+export interface PlanLimits {
+  maxDrivers: number | null;
+  maxOrdersPerMonth: number | null;
+  maxStaffSeats: number | null;
+}
+
+/**
+ * A subscription plan. Seeded defaults are editable data with
+ * monthlyPriceMinor = 0 and pricePlaceholder = true: real pricing is
+ * an owner decision that has NOT been made yet (docs/BILLING.md).
+ */
+export interface Plan {
+  id: string;
+  slug: string;
+  name: string;
+  /** Monthly price, integer minor units (halalas). */
+  monthlyPriceMinor: number;
+  currency: string;
+  /** True while the price is a 0 placeholder awaiting owner pricing. */
+  pricePlaceholder: boolean;
+  limits: PlanLimits;
+  /** Plan given to self-service signups for their trial. */
+  isDefault: boolean;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SubscriptionStatus =
+  | "trial"
+  | "active"
+  | "past_due"
+  | "cancelled";
+
+/**
+ * One subscription per merchant. Merchants created by a platform
+ * admin (pilot onboarding) may have NO subscription: they are
+ * unrestricted until an admin assigns a plan. Self-service signups
+ * always start on a trial subscription.
+ *
+ * Billing periods are calendar months (UTC). Plan changes take
+ * effect immediately with NO proration and no credit/refund for the
+ * current period; the next invoice uses the new plan's price
+ * (documented rule, docs/BILLING.md).
+ */
+export interface Subscription {
+  id: string;
+  merchantId: string;
+  planId: string;
+  status: SubscriptionStatus;
+  trialEndsAt: string | null;
+  currentPeriodStart: string;
+  currentPeriodEnd: string;
+  cancelledAt: string | null;
+  /**
+   * Cancellation requested: access continues until currentPeriodEnd,
+   * then refresh moves the subscription to "cancelled" (no invoice).
+   */
+  cancelAtPeriodEnd?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type InvoiceStatus = "draft" | "issued" | "paid" | "void";
+
+export interface InvoiceLine {
+  description: string;
+  quantity: number;
+  unitAmountMinor: number;
+  amountMinor: number;
+}
+
+/**
+ * A subscription invoice. Amounts are integer minor units.
+ * vatRateBps defaults to 0: the VAT rate/treatment (and ZATCA
+ * e-invoicing) is an owner/legal decision not yet made. Payment is
+ * recorded manually by a platform admin until a gateway is chosen
+ * (docs/BILLING.md).
+ */
+export interface Invoice {
+  id: string;
+  /** Human-facing sequential number, e.g. INV-202612-0001. */
+  number: string;
+  merchantId: string;
+  subscriptionId: string;
+  planId: string;
+  periodStart: string;
+  periodEnd: string;
+  lines: InvoiceLine[];
+  subtotalMinor: number;
+  /** VAT rate in basis points (1500 = 15%); 0 = placeholder. */
+  vatRateBps: number;
+  vatMinor: number;
+  totalMinor: number;
+  currency: string;
+  status: InvoiceStatus;
+  issuedAt: string | null;
+  dueAt: string | null;
+  paidAt: string | null;
+  /** e.g. "manual_transfer"; null until paid. Gateway later. */
+  paymentMethod: string | null;
+  paymentReference: string | null;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface User {
@@ -201,12 +362,29 @@ export interface OrderReturn {
 export type AuditAction =
   | "cod_collected"
   | "cod_handed_over"
-  | "return_confirmed";
+  | "return_confirmed"
+  // Phase F platform-admin actions.
+  | "merchant_suspended"
+  | "merchant_reactivated"
+  | "trial_extended"
+  | "plan_changed"
+  | "subscription_cancelled"
+  | "subscription_reactivated"
+  | "plan_created"
+  | "plan_updated"
+  | "invoice_generated"
+  | "invoice_issued"
+  | "invoice_paid"
+  | "invoice_voided";
 
-/** Append-only audit entry for money movements and return confirmations. */
+/**
+ * Append-only audit entry for money movements, return confirmations,
+ * and platform-admin commercial actions. merchantId is null only for
+ * platform-level actions (plan catalogue edits).
+ */
 export interface AuditEntry {
   id: string;
-  merchantId: string;
+  merchantId: string | null;
   actorId: string;
   action: AuditAction;
   orderId: string | null;

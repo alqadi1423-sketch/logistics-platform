@@ -37,6 +37,20 @@ export interface AppConfig {
    * folder next to the database file (inside the data volume).
    */
   proofsDir: string | null;
+  /** Self-service signup (Phase F). Disable to run invite-only. */
+  signupEnabled: boolean;
+  /** Trial length for self-service signups, days (1-90). */
+  trialDays: number;
+  /**
+   * VAT rate for invoices in basis points (1500 = 15%). Default 0:
+   * VAT treatment is an owner/legal decision (docs/BILLING.md).
+   */
+  vatRateBps: number;
+  /**
+   * Require verified email before order creation for self-service
+   * merchants (default true; admin-onboarded merchants exempt).
+   */
+  requireEmailVerificationForOrders: boolean;
 }
 
 export class ConfigError extends Error {
@@ -164,6 +178,16 @@ export function loadConfig(
 
   const proofsDir = env.PROOFS_DIR?.trim() ? env.PROOFS_DIR.trim() : null;
 
+  const signupEnabled = parseBool(env, "SIGNUP_ENABLED", true, problems);
+  const trialDays = parseIntInRange(env, "TRIAL_DAYS", 14, 1, 90, problems);
+  const vatRateBps = parseIntInRange(env, "VAT_RATE_BPS", 0, 0, 10_000, problems);
+  const requireEmailVerificationForOrders = parseBool(
+    env,
+    "REQUIRE_EMAIL_VERIFICATION_FOR_ORDERS",
+    true,
+    problems,
+  );
+
   if (problems.length > 0) {
     throw new ConfigError(problems);
   }
@@ -181,5 +205,9 @@ export function loadConfig(
     notificationIntervalSeconds,
     publicBaseUrl,
     proofsDir,
+    signupEnabled,
+    trialDays,
+    vatRateBps,
+    requireEmailVerificationForOrders,
   };
 }

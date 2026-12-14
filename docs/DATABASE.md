@@ -45,6 +45,7 @@ npm run backup -- /path/to/backup.db
 | `notifications(merchant_id, status, payload)` | + فهرس جزئي `WHERE status='pending'` للموزع |
 | `order_returns`, `driver_locations` | أعمدة كاملة؛ الموقع `lat/lng double` أو PostGIS عند الحاجة |
 | `auth_credentials`, `auth_passwords`, `auth_sessions`, `auth_tokens`, `auth_email_outbox` | نفس الأسماء؛ `password_hash text` (scrypt كما هو)، انتهاءات `timestamptz` |
+| `plans(slug UNIQUE, payload)`, `subscriptions(merchant_id UNIQUE, status, payload)`, `invoices(merchant_id, status, number UNIQUE, payload)` (المرحلة و) | أعمدة كاملة؛ حدود الباقة أعمدة `int` قابلة لـ NULL (غير محدود)، مبالغ الفواتير `bigint` هللات، `audit_entries.merchant_id` قابل لـ NULL لإجراءات المنصة |
 
 مبادئ الترحيل: عزل المتاجر يبقى في طبقة الخدمة أولًا، وتُضاف سياسات
 RLS على `merchant_id` كطبقة ثانية؛ المال يبقى أعدادًا صحيحة بالهللات؛

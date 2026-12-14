@@ -5,7 +5,10 @@ import type {
   CodHandover,
   Driver,
   DriverLocation,
+  Invoice,
   Merchant,
+  Plan,
+  Subscription,
   Notification,
   NotificationStatus,
   Order,
@@ -134,7 +137,9 @@ CREATE INDEX IF NOT EXISTS idx_order_returns_merchant
 CREATE TABLE IF NOT EXISTS audit_entries (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
-  merchant_id TEXT NOT NULL,
+  -- Nullable since Phase F: platform-level admin actions (plan
+  -- catalogue edits) belong to no merchant.
+  merchant_id TEXT,
   payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_entries_merchant
@@ -146,6 +151,31 @@ CREATE TABLE IF NOT EXISTS driver_locations (
 );
 CREATE INDEX IF NOT EXISTS idx_driver_locations_merchant
   ON driver_locations (merchant_id);
+CREATE TABLE IF NOT EXISTS plans (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  slug TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_status
+  ON subscriptions (status);
+CREATE TABLE IF NOT EXISTS invoices (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  number TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_merchant
+  ON invoices (merchant_id, status);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -183,6 +213,29 @@ export class SqliteRepository implements Repository {
     }
     this.db.exec("PRAGMA busy_timeout = 5000;");
     this.db.exec(SCHEMA);
+    // Idempotent migration for pre-Phase-F databases: audit_entries
+    // merchant_id was NOT NULL; platform-level admin audit entries
+    // need it nullable. Recreate the table preserving rows/order.
+    const auditColumns = this.db
+      .prepare("PRAGMA table_info(audit_entries)")
+      .all() as any[];
+    const auditMerchant = auditColumns.find((c) => c.name === "merchant_id");
+    if (auditMerchant && Number(auditMerchant.notnull) === 1) {
+      this.db.exec(`
+        CREATE TABLE audit_entries_new (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          merchant_id TEXT,
+          payload TEXT NOT NULL
+        );
+        INSERT INTO audit_entries_new (seq, id, merchant_id, payload)
+          SELECT seq, id, merchant_id, payload FROM audit_entries;
+        DROP TABLE audit_entries;
+        ALTER TABLE audit_entries_new RENAME TO audit_entries;
+        CREATE INDEX IF NOT EXISTS idx_audit_entries_merchant
+          ON audit_entries (merchant_id);
+      `);
+    }
     // Idempotent migration for databases created before Phase B:
     // users.email is the login lookup column (payload stays canonical).
     const userColumns = this.db
@@ -225,9 +278,142 @@ export class SqliteRepository implements Repository {
       .run(merchant.id, payloadOf(merchant));
   }
 
+  async updateMerchant(merchant: Merchant): Promise<void> {
+    await this.insertMerchant(merchant);
+  }
+
   async getMerchant(id: string): Promise<Merchant | null> {
     return parse<Merchant>(
       this.db.prepare("SELECT payload FROM merchants WHERE id = ?").get(id),
+    );
+  }
+
+  async listMerchants(): Promise<Merchant[]> {
+    return parseAll<Merchant>(
+      this.db.prepare("SELECT payload FROM merchants ORDER BY seq").all(),
+    );
+  }
+
+  async insertPlan(plan: Plan): Promise<void> {
+    this.upsertPlan(plan);
+  }
+
+  async updatePlan(plan: Plan): Promise<void> {
+    this.upsertPlan(plan);
+  }
+
+  upsertPlan(plan: Plan): void {
+    this.db
+      .prepare(
+        `INSERT INTO plans (id, slug, payload) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           slug = excluded.slug,
+           payload = excluded.payload`,
+      )
+      .run(plan.id, plan.slug, payloadOf(plan));
+  }
+
+  async getPlan(id: string): Promise<Plan | null> {
+    return parse<Plan>(
+      this.db.prepare("SELECT payload FROM plans WHERE id = ?").get(id),
+    );
+  }
+
+  async listPlans(): Promise<Plan[]> {
+    return parseAll<Plan>(
+      this.db.prepare("SELECT payload FROM plans ORDER BY seq").all(),
+    );
+  }
+
+  async insertSubscription(subscription: Subscription): Promise<void> {
+    this.upsertSubscription(subscription);
+  }
+
+  async updateSubscription(subscription: Subscription): Promise<void> {
+    this.upsertSubscription(subscription);
+  }
+
+  upsertSubscription(subscription: Subscription): void {
+    this.db
+      .prepare(
+        `INSERT INTO subscriptions (id, merchant_id, status, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(
+        subscription.id,
+        subscription.merchantId,
+        subscription.status,
+        payloadOf(subscription),
+      );
+  }
+
+  async getSubscriptionByMerchant(
+    merchantId: string,
+  ): Promise<Subscription | null> {
+    return parse<Subscription>(
+      this.db
+        .prepare("SELECT payload FROM subscriptions WHERE merchant_id = ?")
+        .get(merchantId),
+    );
+  }
+
+  async listSubscriptions(): Promise<Subscription[]> {
+    return parseAll<Subscription>(
+      this.db.prepare("SELECT payload FROM subscriptions ORDER BY seq").all(),
+    );
+  }
+
+  async insertInvoice(invoice: Invoice): Promise<void> {
+    this.upsertInvoice(invoice);
+  }
+
+  async updateInvoice(invoice: Invoice): Promise<void> {
+    this.upsertInvoice(invoice);
+  }
+
+  upsertInvoice(invoice: Invoice): void {
+    this.db
+      .prepare(
+        `INSERT INTO invoices (id, merchant_id, status, number, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           number = excluded.number,
+           payload = excluded.payload`,
+      )
+      .run(
+        invoice.id,
+        invoice.merchantId,
+        invoice.status,
+        invoice.number,
+        payloadOf(invoice),
+      );
+  }
+
+  async getInvoice(id: string): Promise<Invoice | null> {
+    return parse<Invoice>(
+      this.db.prepare("SELECT payload FROM invoices WHERE id = ?").get(id),
+    );
+  }
+
+  async listInvoicesByMerchant(merchantId: string): Promise<Invoice[]> {
+    return parseAll<Invoice>(
+      this.db
+        .prepare(
+          "SELECT payload FROM invoices WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+
+  async listInvoices(): Promise<Invoice[]> {
+    return parseAll<Invoice>(
+      this.db.prepare("SELECT payload FROM invoices ORDER BY seq").all(),
     );
   }
 
@@ -633,6 +819,14 @@ export class SqliteRepository implements Repository {
            WHERE merchant_id = ? ORDER BY seq`,
         )
         .all(merchantId),
+    );
+  }
+
+  async listAuditEntries(): Promise<AuditEntry[]> {
+    return parseAll<AuditEntry>(
+      this.db
+        .prepare("SELECT payload FROM audit_entries ORDER BY seq")
+        .all(),
     );
   }
 

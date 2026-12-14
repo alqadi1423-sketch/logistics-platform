@@ -11,17 +11,29 @@ import type {
   CodHandover,
   Driver,
   DriverLocation,
+  Invoice,
   Merchant,
+  MerchantNotificationPreferences,
+  MerchantProfile,
   Notification,
   Order,
   OrderReturn,
   OrderItem,
   OrderStatusEvent,
+  Plan,
+  PlanLimits,
   ProofOfDelivery,
   Role,
+  Subscription,
   User,
 } from "./entities.ts";
 import {
+  merchantNotificationPreferences,
+  merchantProfile,
+  merchantStatus,
+} from "./entities.ts";
+import {
+  DomainError,
   ForbiddenError,
   NotFoundError,
   TenantIsolationError,
@@ -56,6 +68,15 @@ export const LIMITS = {
   photoRef: 512,
   confirmationCode: 32,
   trackingToken: 256,
+  planName: 80,
+  planSlug: 40,
+  city: 80,
+  logoUrl: 500,
+  suspensionReason: 500,
+  paymentMethod: 40,
+  paymentReference: 120,
+  invoiceNote: 500,
+  monthlyPriceMinor: 100_000_000,
 } as const;
 
 const ROLES: readonly Role[] = [
@@ -82,6 +103,19 @@ export interface ServiceOptions {
   trackingTokenGen?: () => string;
   /** Generates the customer confirmation code for an order. */
   confirmationCodeGen?: () => string;
+  /** Self-service trial length in days (Phase F; default 14). */
+  trialDays?: number;
+  /**
+   * VAT rate for invoices in basis points (1500 = 15%). Default 0:
+   * VAT treatment is an owner/legal decision not yet made.
+   */
+  vatRateBps?: number;
+  /**
+   * Require a verified manager/staff email before order creation for
+   * self-service merchants (Phase F; default true). Admin-onboarded
+   * pilot merchants are never gated by this.
+   */
+  requireVerifiedEmailForOrders?: boolean;
 }
 
 export type DeliveryProofInput =
@@ -289,6 +323,114 @@ export const ORDER_IMPORT_COLUMNS = {
   ],
 } as const;
 
+// ---- Commercial (Phase F) -------------------------------------------
+
+export interface PlanInput {
+  slug: string;
+  name: string;
+  monthlyPriceMinor?: number;
+  limits?: Partial<PlanLimits>;
+  isDefault?: boolean;
+  active?: boolean;
+}
+
+export interface UsageSummary {
+  /** Counting window for ordersThisPeriod (subscription period). */
+  periodStart: string;
+  periodEnd: string;
+  /** Orders created in the window, any status (anti-abuse). */
+  ordersThisPeriod: number;
+  activeDrivers: number;
+  /** merchant_manager + merchant_staff users. */
+  staffSeats: number;
+}
+
+export interface MerchantSubscriptionView {
+  merchantId: string;
+  /** Null for admin-onboarded merchants with no plan assigned yet. */
+  subscription: Subscription | null;
+  plan: Plan | null;
+  usage: UsageSummary;
+}
+
+export interface AdminMerchantView {
+  merchant: Merchant;
+  subscription: Subscription | null;
+  plan: Plan | null;
+  usage: UsageSummary;
+  usersCount: number;
+  driversCount: number;
+  ordersTotal: number;
+}
+
+export interface PlatformTotals {
+  merchantsTotal: number;
+  merchantsActive: number;
+  merchantsSuspended: number;
+  subscriptionsByStatus: Record<string, number>;
+  usersTotal: number;
+  driversTotal: number;
+  ordersTotal: number;
+  invoicesByStatus: Record<string, number>;
+  /** Sum of paid invoice totals, minor units. */
+  paidInvoicesMinor: number;
+  /**
+   * Sum of monthly prices of active subscriptions. Meaningless
+   * while prices are 0 placeholders; kept for when pricing lands.
+   */
+  monthlyRecurringMinor: number;
+}
+
+export interface SignupResult {
+  merchant: Merchant;
+  manager: User;
+  subscription: Subscription;
+}
+
+/**
+ * Seeded plan catalogue: editable data, NOT pricing. Every price is
+ * 0 with pricePlaceholder=true until the owner decides pricing
+ * (docs/BILLING.md). Limits are starting points, also editable.
+ */
+export const DEFAULT_PLANS: readonly Omit<
+  Plan,
+  "createdAt" | "updatedAt"
+>[] = [
+  {
+    id: "plan-starter",
+    slug: "starter",
+    name: "الأساسية",
+    monthlyPriceMinor: 0,
+    currency: "SAR",
+    pricePlaceholder: true,
+    limits: { maxDrivers: 5, maxOrdersPerMonth: 500, maxStaffSeats: 3 },
+    isDefault: true,
+    active: true,
+  },
+  {
+    id: "plan-growth",
+    slug: "growth",
+    name: "النمو",
+    monthlyPriceMinor: 0,
+    currency: "SAR",
+    pricePlaceholder: true,
+    limits: { maxDrivers: 20, maxOrdersPerMonth: 3000, maxStaffSeats: 10 },
+    isDefault: false,
+    active: true,
+  },
+  {
+    id: "plan-pro",
+    slug: "pro",
+    name: "الاحترافية",
+    monthlyPriceMinor: 0,
+    currency: "SAR",
+    pricePlaceholder: true,
+    limits: { maxDrivers: null, maxOrdersPerMonth: null, maxStaffSeats: null },
+    isDefault: false,
+    active: true,
+  },
+];
+
 /**
  * Phase 1 core: merchants (tenants), users/roles, drivers, and the
  * order lifecycle.
@@ -311,6 +453,9 @@ export class LogisticsService {
   now: () => string;
   trackingTokenGen: () => string;
   confirmationCodeGen: () => string;
+  trialDays: number;
+  vatRateBps: number;
+  requireVerifiedEmailForOrders: boolean;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
@@ -322,6 +467,22 @@ export class LogisticsService {
     this.confirmationCodeGen =
       options.confirmationCodeGen ??
       (() => String(randomInt(0, 1_000_000)).padStart(6, "0"));
+    this.trialDays =
+      options.trialDays !== undefined &&
+      Number.isInteger(options.trialDays) &&
+      options.trialDays >= 1 &&
+      options.trialDays <= 90
+        ? options.trialDays
+        : 14;
+    this.vatRateBps =
+      options.vatRateBps !== undefined &&
+      Number.isInteger(options.vatRateBps) &&
+      options.vatRateBps >= 0 &&
+      options.vatRateBps <= 10_000
+        ? options.vatRateBps
+        : 0;
+    this.requireVerifiedEmailForOrders =
+      options.requireVerifiedEmailForOrders !== false;
     // Serialize mutating operations within this process so concurrent
     // calls cannot interleave check-then-write sequences (bootstrap
     // twice, double delivery, parallel handovers exceeding cash).
@@ -344,6 +505,22 @@ export class LogisticsService {
       "confirmReturnReceipt",
       "markEmailVerified",
       "importOrders",
+      // Phase F commercial mutations.
+      "signupMerchant",
+      "createPlan",
+      "updatePlan",
+      "suspendMerchant",
+      "reactivateMerchant",
+      "extendTrial",
+      "changePlan",
+      "cancelSubscription",
+      "reactivateSubscription",
+      "sweepSubscriptions",
+      "generateInvoice",
+      "issueInvoice",
+      "recordInvoicePayment",
+      "voidInvoice",
+      "updateMerchantSettings",
     ] as const;
     for (const name of mutating) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -399,6 +576,15 @@ export class LogisticsService {
       id: this.idGen(),
       name: requireText(input.name, "name", LIMITS.merchantName),
       createdAt: this.now(),
+      status: "active",
+      suspendedAt: null,
+      suspensionReason: null,
+      origin: "admin",
+      profile: { phone: null, city: null, logoUrl: null },
+      notificationPreferences: {
+        customerOrderUpdates: true,
+        merchantOutcomeAlerts: true,
+      },
     };
     await this.repo.insertMerchant(merchant);
     return merchant;
@@ -411,7 +597,7 @@ export class LogisticsService {
     merchantId: string,
     input: { name: string; email: string; role: Role },
   ): Promise<User> {
-    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    const actor = await this.requireMerchantManagerOrAdmin(actorId, merchantId);
     if (!ROLES.includes(input.role)) {
       throw new ValidationError(`Unknown role: ${String(input.role)}`);
     }
@@ -421,6 +607,11 @@ export class LogisticsService {
       );
     }
     await this.requireEmailAvailable(input.email);
+    // Plan staff-seat limit (Phase F); platform admin is exempt so a
+    // first manager can always be created for a merchant.
+    if (actor.role !== "platform_admin") {
+      await this.enforcePlanLimit(merchantId, "staffSeats", 1);
+    }
     const user: User = {
       id: this.idGen(),
       merchantId,
@@ -445,8 +636,11 @@ export class LogisticsService {
       vehicle?: string | null;
     },
   ): Promise<Driver> {
-    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    const actor = await this.requireMerchantManagerOrAdmin(actorId, merchantId);
     await this.requireEmailAvailable(input.email);
+    if (actor.role !== "platform_admin") {
+      await this.enforcePlanLimit(merchantId, "drivers", 1);
+    }
     const user: User = {
       id: this.idGen(),
       merchantId,
@@ -514,6 +708,7 @@ export class LogisticsService {
         `Role ${actor.role} cannot create orders`,
       );
     }
+    await this.enforceOrderCreationAllowed(actor, merchantId, 1);
     return this.createOrderInternal(actor, merchantId, input);
   }
 
@@ -1187,6 +1382,10 @@ export class LogisticsService {
     const driver = await this.repo.getDriverByUserId(actor.id);
     if (!driver) {
       throw new NotFoundError("Driver profile not found");
+    }
+    const merchant = await this.requireMerchant(actor.merchantId);
+    if (merchantStatus(merchant) === "suspended") {
+      throw suspendedError();
     }
     const today = this.now().slice(0, 10);
     const priority: Partial<Record<OrderStatus, number>> = {
@@ -1922,6 +2121,8 @@ export class LogisticsService {
     if (errors.length > 0) {
       throw new OrderImportError(errors);
     }
+    // Whole import must fit the plan's remaining monthly orders.
+    await this.enforceOrderCreationAllowed(actor, merchantId, inputs.length);
     const orderIds: string[] = [];
     for (const input of inputs) {
       const order = await this.createOrderInternal(actor, merchantId, input);
@@ -1990,7 +2191,7 @@ export class LogisticsService {
   }
 
   private async recordAudit(input: {
-    merchantId: string;
+    merchantId: string | null;
     actorId: string;
     action: AuditAction;
     orderId: string | null;
@@ -2018,6 +2219,1288 @@ export class LogisticsService {
     return driver;
   }
 
+  // ---- commercial: plans & subscriptions (Phase F) -------------------
+
+  /** Seeds the default plan catalogue once (editable data). */
+  private async ensureDefaultPlans(): Promise<Plan[]> {
+    const existing = await this.repo.listPlans();
+    if (existing.length > 0) {
+      return existing;
+    }
+    const at = this.now();
+    const plans: Plan[] = DEFAULT_PLANS.map((plan) => ({
+      ...plan,
+      limits: { ...plan.limits },
+      createdAt: at,
+      updatedAt: at,
+    }));
+    for (const plan of plans) {
+      await this.repo.insertPlan(plan);
+    }
+    return plans;
+  }
+
+  /** Public plan catalogue for the signup page (active plans only). */
+  async listPlans(): Promise<Plan[]> {
+    const plans = await this.ensureDefaultPlans();
+    return plans.filter((plan) => plan.active);
+  }
+
+  async adminListPlans(actorId: string): Promise<Plan[]> {
+    await this.requirePlatformAdmin(actorId);
+    return this.ensureDefaultPlans();
+  }
+
+  async createPlan(actorId: string, input: PlanInput): Promise<Plan> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.ensureDefaultPlans();
+    const slug = requirePlanSlug(input.slug);
+    const plans = await this.repo.listPlans();
+    if (plans.some((plan) => plan.slug === slug)) {
+      throw new ValidationError(`Plan slug already exists: ${slug}`);
+    }
+    const price = requireMonthlyPrice(input.monthlyPriceMinor ?? 0);
+    const at = this.now();
+    const plan: Plan = {
+      id: this.idGen(),
+      slug,
+      name: requireText(input.name, "name", LIMITS.planName),
+      monthlyPriceMinor: price,
+      currency: "SAR",
+      // A 0 price is a placeholder until the owner sets real pricing.
+      pricePlaceholder: price === 0,
+      limits: requirePlanLimits(input.limits ?? {}),
+      isDefault: input.isDefault === true,
+      active: input.active !== false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    if (plan.isDefault) {
+      await this.clearDefaultPlan(plan.id);
+    }
+    await this.repo.insertPlan(plan);
+    await this.recordAudit({
+      merchantId: null,
+      actorId: actor.id,
+      action: "plan_created",
+      orderId: null,
+      driverId: null,
+      amountMinor: price,
+      note: `plan ${slug}`,
+      at,
+    });
+    return plan;
+  }
+
+  async updatePlan(
+    actorId: string,
+    planId: string,
+    input: Partial<PlanInput>,
+  ): Promise<Plan> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.ensureDefaultPlans();
+    const plan = await this.repo.getPlan(planId);
+    if (!plan) {
+      throw new NotFoundError(`Plan ${planId} not found`);
+    }
+    const updated: Plan = { ...plan, limits: { ...plan.limits } };
+    if (input.name !== undefined) {
+      updated.name = requireText(input.name, "name", LIMITS.planName);
+    }
+    if (input.monthlyPriceMinor !== undefined) {
+      updated.monthlyPriceMinor = requireMonthlyPrice(input.monthlyPriceMinor);
+      updated.pricePlaceholder = updated.monthlyPriceMinor === 0;
+    }
+    if (input.limits !== undefined) {
+      updated.limits = requirePlanLimits({
+        ...plan.limits,
+        ...input.limits,
+      });
+    }
+    if (input.active !== undefined) {
+      if (typeof input.active !== "boolean") {
+        throw new ValidationError("active must be a boolean");
+      }
+      updated.active = input.active;
+    }
+    if (input.isDefault !== undefined) {
+      if (typeof input.isDefault !== "boolean") {
+        throw new ValidationError("isDefault must be a boolean");
+      }
+      updated.isDefault = input.isDefault;
+    }
+    updated.updatedAt = this.now();
+    if (updated.isDefault) {
+      await this.clearDefaultPlan(updated.id);
+    }
+    await this.repo.updatePlan(updated);
+    await this.recordAudit({
+      merchantId: null,
+      actorId: actor.id,
+      action: "plan_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: updated.monthlyPriceMinor,
+      note: `plan ${updated.slug}`,
+      at: updated.updatedAt,
+    });
+    return updated;
+  }
+
+  private async clearDefaultPlan(exceptPlanId: string): Promise<void> {
+    for (const plan of await this.repo.listPlans()) {
+      if (plan.isDefault && plan.id !== exceptPlanId) {
+        await this.repo.updatePlan({
+          ...plan,
+          isDefault: false,
+          updatedAt: this.now(),
+        });
+      }
+    }
+  }
+
+  private async defaultPlan(): Promise<Plan> {
+    const plans = await this.ensureDefaultPlans();
+    const plan =
+      plans.find((candidate) => candidate.isDefault && candidate.active) ??
+      plans.find((candidate) => candidate.active) ??
+      plans[0];
+    if (!plan) {
+      throw new ValidationError("No subscription plan is configured");
+    }
+    return plan;
+  }
+
+  /**
+   * Self-service signup (Phase F): merchant + manager + trial
+   * subscription on the default plan. Password hashing/session live
+   * in the API layer. Duplicate email throws ValidationError; the
+   * API layer turns that into a generic response so signup does not
+   * reveal whether an email is registered.
+   */
+  async signupMerchant(input: {
+    merchantName: string;
+    managerName: string;
+    email: string;
+  }): Promise<SignupResult> {
+    const merchantName = requireText(
+      input.merchantName,
+      "merchantName",
+      LIMITS.merchantName,
+    );
+    const managerName = requireText(
+      input.managerName,
+      "managerName",
+      LIMITS.name,
+    );
+    const email = requireEmail(input.email);
+    await this.requireEmailAvailable(email);
+    const plan = await this.defaultPlan();
+    const at = this.now();
+    const merchant: Merchant = {
+      id: this.idGen(),
+      name: merchantName,
+      createdAt: at,
+      status: "active",
+      suspendedAt: null,
+      suspensionReason: null,
+      origin: "self_service",
+      profile: { phone: null, city: null, logoUrl: null },
+      notificationPreferences: {
+        customerOrderUpdates: true,
+        merchantOutcomeAlerts: true,
+      },
+    };
+    await this.repo.insertMerchant(merchant);
+    const manager: User = {
+      id: this.idGen(),
+      merchantId: merchant.id,
+      name: managerName,
+      email,
+      role: "merchant_manager",
+      emailVerified: false,
+      createdAt: at,
+    };
+    await this.repo.insertUser(manager);
+    const trialEndsAt = addDays(at, this.trialDays);
+    const subscription: Subscription = {
+      id: this.idGen(),
+      merchantId: merchant.id,
+      planId: plan.id,
+      status: "trial",
+      trialEndsAt,
+      currentPeriodStart: at,
+      currentPeriodEnd: trialEndsAt,
+      cancelledAt: null,
+      cancelAtPeriodEnd: false,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.repo.insertSubscription(subscription);
+    return { merchant, manager, subscription };
+  }
+
+  /**
+   * Effective subscription state at `now` without persisting: an
+   * expired trial / unpaid period reads as past_due with the period
+   * rolled forward; a cancel-at-period-end subscription past its
+   * period reads as cancelled. Mutating paths persist the same
+   * transition (and generate the invoice) via refreshSubscription.
+   */
+  private effectiveSubscription(
+    subscription: Subscription,
+    now: string,
+  ): Subscription {
+    const effective = { ...subscription };
+    let guard = 0;
+    while (
+      effective.status !== "cancelled" &&
+      Date.parse(now) >= Date.parse(effective.currentPeriodEnd) &&
+      guard++ < 120
+    ) {
+      if (effective.cancelAtPeriodEnd && effective.status !== "past_due") {
+        effective.status = "cancelled";
+        effective.cancelledAt = effective.currentPeriodEnd;
+        break;
+      }
+      const start = effective.currentPeriodEnd;
+      effective.status = "past_due";
+      effective.currentPeriodStart = start;
+      effective.currentPeriodEnd = addMonths(start, 1);
+      // Once past_due, further elapsed periods keep rolling so the
+      // current period is always the one containing `now` — but the
+      // merchant owes for every rolled period (sweep invoices them).
+      if (Date.parse(now) < Date.parse(effective.currentPeriodEnd)) {
+        break;
+      }
+      effective.status = "active";
+    }
+    return effective;
+  }
+
+  /**
+   * Persists lazy transitions for one merchant and generates the
+   * invoice for each newly-started unpaid period. Called from
+   * serialized mutating paths and the admin sweep only.
+   */
+  private async refreshSubscription(
+    merchantId: string,
+  ): Promise<Subscription | null> {
+    const stored = await this.repo.getSubscriptionByMerchant(merchantId);
+    if (!stored) {
+      return null;
+    }
+    const now = this.now();
+    let subscription = { ...stored };
+    let changed = false;
+    let guard = 0;
+    while (
+      (subscription.status === "trial" ||
+        subscription.status === "active" ||
+        subscription.status === "past_due") &&
+      Date.parse(now) >= Date.parse(subscription.currentPeriodEnd) &&
+      guard++ < 120
+    ) {
+      if (
+        subscription.cancelAtPeriodEnd &&
+        subscription.status !== "past_due"
+      ) {
+        subscription = {
+          ...subscription,
+          status: "cancelled",
+          cancelledAt: subscription.currentPeriodEnd,
+          updatedAt: now,
+        };
+        changed = true;
+        break;
+      }
+      const start = subscription.currentPeriodEnd;
+      subscription = {
+        ...subscription,
+        status: "past_due",
+        currentPeriodStart: start,
+        currentPeriodEnd: addMonths(start, 1),
+        updatedAt: now,
+      };
+      changed = true;
+      await this.repo.updateSubscription(subscription);
+      await this.createInvoiceInternal(subscription, {
+        periodStart: subscription.currentPeriodStart,
+        periodEnd: subscription.currentPeriodEnd,
+        status: "issued",
+      });
+    }
+    if (changed) {
+      await this.repo.updateSubscription(subscription);
+    }
+    return subscription;
+  }
+
+  /** Admin sweep: refresh every subscription (trial/period expiry). */
+  async sweepSubscriptions(
+    actorId: string,
+  ): Promise<{ checked: number; changed: number }> {
+    await this.requirePlatformAdmin(actorId);
+    const subscriptions = await this.repo.listSubscriptions();
+    let changed = 0;
+    for (const subscription of subscriptions) {
+      const before = JSON.stringify(subscription);
+      const after = await this.refreshSubscription(subscription.merchantId);
+      if (after && JSON.stringify(after) !== before) {
+        changed += 1;
+      }
+    }
+    return { checked: subscriptions.length, changed };
+  }
+
+  private async usageInternal(
+    merchantId: string,
+    subscription: Subscription | null,
+  ): Promise<UsageSummary> {
+    const now = this.now();
+    let periodStart: string;
+    let periodEnd: string;
+    if (subscription) {
+      periodStart = subscription.currentPeriodStart;
+      periodEnd = subscription.currentPeriodEnd;
+    } else {
+      const date = new Date(now);
+      periodStart = new Date(
+        Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
+      ).toISOString();
+      periodEnd = addMonths(periodStart, 1);
+    }
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const users = await this.repo.listUsersByMerchant(merchantId);
+    return {
+      periodStart,
+      periodEnd,
+      ordersThisPeriod: orders.filter(
+        (order) =>
+          Date.parse(order.createdAt) >= Date.parse(periodStart) &&
+          Date.parse(order.createdAt) < Date.parse(periodEnd),
+      ).length,
+      activeDrivers: drivers.filter((driver) => driver.active).length,
+      staffSeats: users.filter(
+        (user) =>
+          user.role === "merchant_manager" || user.role === "merchant_staff",
+      ).length,
+    };
+  }
+
+  private async subscriptionViewInternal(
+    merchantId: string,
+  ): Promise<MerchantSubscriptionView> {
+    const stored = await this.repo.getSubscriptionByMerchant(merchantId);
+    const subscription = stored
+      ? this.effectiveSubscription(stored, this.now())
+      : null;
+    const plan = subscription
+      ? await this.repo.getPlan(subscription.planId)
+      : null;
+    return {
+      merchantId,
+      subscription,
+      plan,
+      usage: await this.usageInternal(merchantId, subscription),
+    };
+  }
+
+  /** Merchant's own subscription/usage (manager) or platform admin. */
+  async getMerchantSubscription(
+    actorId: string,
+    merchantId: string,
+  ): Promise<MerchantSubscriptionView> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    return this.subscriptionViewInternal(merchantId);
+  }
+
+  /**
+   * Plan-limit enforcement. Merchants without a subscription
+   * (admin-onboarded pilot) are unrestricted. A past_due/cancelled
+   * subscription blocks growth actions with SUBSCRIPTION_INACTIVE;
+   * exceeding a limit blocks with PLAN_LIMIT_EXCEEDED. Both carry
+   * Arabic messages and machine-readable details.
+   */
+  private async enforcePlanLimit(
+    merchantId: string,
+    resource: "orders" | "drivers" | "staffSeats",
+    additional: number,
+  ): Promise<void> {
+    const subscription = await this.refreshSubscription(merchantId);
+    if (!subscription) {
+      return;
+    }
+    if (
+      subscription.status === "past_due" ||
+      subscription.status === "cancelled"
+    ) {
+      throw new DomainError(
+        "SUBSCRIPTION_INACTIVE",
+        `Subscription is ${subscription.status}; renew to continue`,
+        {
+          messageAr:
+            subscription.status === "cancelled"
+              ? "اشتراكك ملغي؛ جدّد الاشتراك للمتابعة."
+              : "انتهت فترتك التجريبية أو فترة اشتراكك؛ سدّد الفاتورة للمتابعة.",
+          details: { status: subscription.status },
+        },
+      );
+    }
+    const plan = await this.repo.getPlan(subscription.planId);
+    if (!plan) {
+      return;
+    }
+    const limit =
+      resource === "orders"
+        ? plan.limits.maxOrdersPerMonth
+        : resource === "drivers"
+          ? plan.limits.maxDrivers
+          : plan.limits.maxStaffSeats;
+    if (limit === null) {
+      return;
+    }
+    const usage = await this.usageInternal(merchantId, subscription);
+    const current =
+      resource === "orders"
+        ? usage.ordersThisPeriod
+        : resource === "drivers"
+          ? usage.activeDrivers
+          : usage.staffSeats;
+    if (current + additional > limit) {
+      const resourceAr =
+        resource === "orders"
+          ? "طلبات هذا الشهر"
+          : resource === "drivers"
+            ? "المناديب النشطين"
+            : "مقاعد الموظفين";
+      throw new DomainError(
+        "PLAN_LIMIT_EXCEEDED",
+        `Plan limit exceeded for ${resource}: ${current}/${limit}`,
+        {
+          messageAr: `وصلت إلى حد باقتك في ${resourceAr} (${current} من ${limit}). رقِّ الباقة للمتابعة.`,
+          details: { resource, limit, usage: current },
+        },
+      );
+    }
+  }
+
+  /** Email-verification gate + order plan limit for order creation. */
+  private async enforceOrderCreationAllowed(
+    actor: User,
+    merchantId: string,
+    additional: number,
+  ): Promise<void> {
+    if (this.requireVerifiedEmailForOrders && !actor.emailVerified) {
+      const merchant = await this.requireMerchant(merchantId);
+      if (merchant.origin === "self_service") {
+        throw new DomainError(
+          "EMAIL_NOT_VERIFIED",
+          "Verify your email before creating orders",
+          {
+            messageAr:
+              "أكّد بريدك الإلكتروني أولًا قبل إنشاء الطلبات.",
+            details: { email: actor.email },
+          },
+        );
+      }
+    }
+    await this.enforcePlanLimit(merchantId, "orders", additional);
+  }
+
+  // ---- platform admin console (Phase F) ------------------------------
+
+  private async requirePlatformAdmin(actorId: string): Promise<User> {
+    const actor = await this.requireActor(actorId);
+    if (actor.role !== "platform_admin") {
+      throw new ForbiddenError("Only a platform admin can do this");
+    }
+    return actor;
+  }
+
+  private async adminMerchantViewInternal(
+    merchant: Merchant,
+  ): Promise<AdminMerchantView> {
+    const view = await this.subscriptionViewInternal(merchant.id);
+    const users = await this.repo.listUsersByMerchant(merchant.id);
+    const drivers = await this.repo.listDriversByMerchant(merchant.id);
+    const orders = await this.repo.listOrdersByMerchant(merchant.id);
+    return {
+      merchant,
+      subscription: view.subscription,
+      plan: view.plan,
+      usage: view.usage,
+      usersCount: users.length,
+      driversCount: drivers.length,
+      ordersTotal: orders.length,
+    };
+  }
+
+  async adminListMerchants(actorId: string): Promise<AdminMerchantView[]> {
+    await this.requirePlatformAdmin(actorId);
+    const merchants = await this.repo.listMerchants();
+    const views: AdminMerchantView[] = [];
+    for (const merchant of merchants) {
+      views.push(await this.adminMerchantViewInternal(merchant));
+    }
+    return views;
+  }
+
+  async adminGetMerchant(
+    actorId: string,
+    merchantId: string,
+  ): Promise<AdminMerchantView> {
+    await this.requirePlatformAdmin(actorId);
+    const merchant = await this.requireMerchant(merchantId);
+    return this.adminMerchantViewInternal(merchant);
+  }
+
+  async suspendMerchant(
+    actorId: string,
+    merchantId: string,
+    input: { reason?: string | null } = {},
+  ): Promise<Merchant> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const merchant = await this.requireMerchant(merchantId);
+    if (merchantStatus(merchant) === "suspended") {
+      throw new ValidationError("Merchant is already suspended");
+    }
+    const at = this.now();
+    const updated: Merchant = {
+      ...merchant,
+      status: "suspended",
+      suspendedAt: at,
+      suspensionReason: optionalText(
+        input.reason,
+        "reason",
+        LIMITS.suspensionReason,
+      ),
+    };
+    await this.repo.updateMerchant(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "merchant_suspended",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: updated.suspensionReason,
+      at,
+    });
+    return updated;
+  }
+
+  async reactivateMerchant(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Merchant> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const merchant = await this.requireMerchant(merchantId);
+    if (merchantStatus(merchant) !== "suspended") {
+      throw new ValidationError("Merchant is not suspended");
+    }
+    const at = this.now();
+    const updated: Merchant = {
+      ...merchant,
+      status: "active",
+      suspendedAt: null,
+      suspensionReason: null,
+    };
+    await this.repo.updateMerchant(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "merchant_reactivated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: null,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Extends (or starts/revives) a trial by whole days. Active paid
+   * subscriptions cannot be extended this way; cancelled ones must
+   * be reactivated first.
+   */
+  async extendTrial(
+    actorId: string,
+    merchantId: string,
+    input: { days: number },
+  ): Promise<Subscription> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.requireMerchant(merchantId);
+    if (
+      !Number.isInteger(input.days) ||
+      input.days < 1 ||
+      input.days > 90
+    ) {
+      throw new ValidationError("days must be an integer between 1 and 90");
+    }
+    const at = this.now();
+    let subscription = await this.refreshSubscription(merchantId);
+    if (!subscription) {
+      const plan = await this.defaultPlan();
+      const trialEndsAt = addDays(at, input.days);
+      subscription = {
+        id: this.idGen(),
+        merchantId,
+        planId: plan.id,
+        status: "trial",
+        trialEndsAt,
+        currentPeriodStart: at,
+        currentPeriodEnd: trialEndsAt,
+        cancelledAt: null,
+        cancelAtPeriodEnd: false,
+        createdAt: at,
+        updatedAt: at,
+      };
+      await this.repo.insertSubscription(subscription);
+    } else if (subscription.status === "trial") {
+      const trialEndsAt = addDays(
+        subscription.trialEndsAt ?? subscription.currentPeriodEnd,
+        input.days,
+      );
+      subscription = {
+        ...subscription,
+        trialEndsAt,
+        currentPeriodEnd: trialEndsAt,
+        cancelAtPeriodEnd: false,
+        updatedAt: at,
+      };
+      await this.repo.updateSubscription(subscription);
+    } else if (
+      subscription.status === "past_due" &&
+      subscription.trialEndsAt !== null
+    ) {
+      // Revive an expired trial: fresh trial window from now.
+      const trialEndsAt = addDays(at, input.days);
+      subscription = {
+        ...subscription,
+        status: "trial",
+        trialEndsAt,
+        currentPeriodStart: at,
+        currentPeriodEnd: trialEndsAt,
+        cancelAtPeriodEnd: false,
+        updatedAt: at,
+      };
+      await this.repo.updateSubscription(subscription);
+    } else {
+      throw new ValidationError(
+        `Cannot extend trial for a ${subscription.status} subscription`,
+      );
+    }
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "trial_extended",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `+${input.days} days`,
+      at,
+    });
+    return subscription;
+  }
+
+  /**
+   * Assigns/changes a merchant's plan. Proration-free rule: the
+   * change is immediate, period dates do not move, and there is no
+   * credit or extra charge for the current period; the next invoice
+   * uses the new plan's price. A merchant with no subscription gets
+   * an active one starting now; a cancelled one is reactivated.
+   */
+  async changePlan(
+    actorId: string,
+    merchantId: string,
+    input: { planId: string },
+  ): Promise<Subscription> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.requireMerchant(merchantId);
+    await this.ensureDefaultPlans();
+    const plan = await this.repo.getPlan(input.planId);
+    if (!plan) {
+      throw new NotFoundError(`Plan ${input.planId} not found`);
+    }
+    if (!plan.active) {
+      throw new ValidationError(`Plan ${plan.slug} is not active`);
+    }
+    const at = this.now();
+    let subscription = await this.refreshSubscription(merchantId);
+    const previousPlanId = subscription?.planId ?? null;
+    if (!subscription) {
+      subscription = {
+        id: this.idGen(),
+        merchantId,
+        planId: plan.id,
+        status: "active",
+        trialEndsAt: null,
+        currentPeriodStart: at,
+        currentPeriodEnd: addMonths(at, 1),
+        cancelledAt: null,
+        cancelAtPeriodEnd: false,
+        createdAt: at,
+        updatedAt: at,
+      };
+      await this.repo.insertSubscription(subscription);
+    } else if (subscription.status === "cancelled") {
+      subscription = {
+        ...subscription,
+        planId: plan.id,
+        status: "active",
+        currentPeriodStart: at,
+        currentPeriodEnd: addMonths(at, 1),
+        cancelledAt: null,
+        cancelAtPeriodEnd: false,
+        updatedAt: at,
+      };
+      await this.repo.updateSubscription(subscription);
+    } else {
+      subscription = {
+        ...subscription,
+        planId: plan.id,
+        updatedAt: at,
+      };
+      await this.repo.updateSubscription(subscription);
+    }
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "plan_changed",
+      orderId: null,
+      driverId: null,
+      amountMinor: plan.monthlyPriceMinor,
+      note: `${previousPlanId ?? "none"} -> ${plan.slug} (no proration)`,
+      at,
+    });
+    return subscription;
+  }
+
+  /**
+   * Cancels at period end for trial/active (access continues until
+   * then, no further invoice); past_due cancels immediately.
+   */
+  async cancelSubscription(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Subscription> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.requireMerchant(merchantId);
+    let subscription = await this.refreshSubscription(merchantId);
+    if (!subscription) {
+      throw new NotFoundError("Merchant has no subscription");
+    }
+    if (subscription.status === "cancelled") {
+      throw new ValidationError("Subscription is already cancelled");
+    }
+    const at = this.now();
+    subscription =
+      subscription.status === "past_due"
+        ? {
+            ...subscription,
+            status: "cancelled",
+            cancelledAt: at,
+            cancelAtPeriodEnd: false,
+            updatedAt: at,
+          }
+        : { ...subscription, cancelAtPeriodEnd: true, updatedAt: at };
+    await this.repo.updateSubscription(subscription);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "subscription_cancelled",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: subscription.cancelAtPeriodEnd
+        ? `at period end ${subscription.currentPeriodEnd}`
+        : "immediate",
+      at,
+    });
+    return subscription;
+  }
+
+  async reactivateSubscription(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Subscription> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.requireMerchant(merchantId);
+    let subscription = await this.refreshSubscription(merchantId);
+    if (!subscription) {
+      throw new NotFoundError("Merchant has no subscription");
+    }
+    const at = this.now();
+    if (subscription.cancelAtPeriodEnd && subscription.status !== "cancelled") {
+      subscription = {
+        ...subscription,
+        cancelAtPeriodEnd: false,
+        updatedAt: at,
+      };
+    } else if (subscription.status === "cancelled") {
+      subscription = {
+        ...subscription,
+        status: "active",
+        currentPeriodStart: at,
+        currentPeriodEnd: addMonths(at, 1),
+        cancelledAt: null,
+        cancelAtPeriodEnd: false,
+        updatedAt: at,
+      };
+    } else {
+      throw new ValidationError(
+        `Subscription is ${subscription.status}; nothing to reactivate`,
+      );
+    }
+    await this.repo.updateSubscription(subscription);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "subscription_reactivated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: null,
+      at,
+    });
+    return subscription;
+  }
+
+  async platformTotals(actorId: string): Promise<PlatformTotals> {
+    await this.requirePlatformAdmin(actorId);
+    const merchants = await this.repo.listMerchants();
+    const subscriptions = await this.repo.listSubscriptions();
+    const invoices = await this.repo.listInvoices();
+    const plans = await this.ensureDefaultPlans();
+    const priceByPlan = new Map(
+      plans.map((plan) => [plan.id, plan.monthlyPriceMinor]),
+    );
+    let usersTotal = 0;
+    let driversTotal = 0;
+    let ordersTotal = 0;
+    for (const merchant of merchants) {
+      usersTotal += (await this.repo.listUsersByMerchant(merchant.id)).length;
+      driversTotal += (
+        await this.repo.listDriversByMerchant(merchant.id)
+      ).length;
+      ordersTotal += (await this.repo.listOrdersByMerchant(merchant.id)).length;
+    }
+    const subscriptionsByStatus: Record<string, number> = {};
+    let monthlyRecurringMinor = 0;
+    for (const stored of subscriptions) {
+      const effective = this.effectiveSubscription(stored, this.now());
+      subscriptionsByStatus[effective.status] =
+        (subscriptionsByStatus[effective.status] ?? 0) + 1;
+      if (effective.status === "active") {
+        monthlyRecurringMinor += priceByPlan.get(effective.planId) ?? 0;
+      }
+    }
+    const invoicesByStatus: Record<string, number> = {};
+    let paidInvoicesMinor = 0;
+    for (const invoice of invoices) {
+      invoicesByStatus[invoice.status] =
+        (invoicesByStatus[invoice.status] ?? 0) + 1;
+      if (invoice.status === "paid") {
+        paidInvoicesMinor += invoice.totalMinor;
+      }
+    }
+    return {
+      merchantsTotal: merchants.length,
+      merchantsActive: merchants.filter(
+        (merchant) => merchantStatus(merchant) === "active",
+      ).length,
+      merchantsSuspended: merchants.filter(
+        (merchant) => merchantStatus(merchant) === "suspended",
+      ).length,
+      subscriptionsByStatus,
+      usersTotal,
+      driversTotal,
+      ordersTotal,
+      invoicesByStatus,
+      paidInvoicesMinor,
+      monthlyRecurringMinor,
+    };
+  }
+
+  /** Recent audit entries for the admin console (newest last). */
+  async adminListAudit(
+    actorId: string,
+    merchantId?: string,
+  ): Promise<AuditEntry[]> {
+    await this.requirePlatformAdmin(actorId);
+    if (merchantId !== undefined) {
+      await this.requireMerchant(merchantId);
+      return this.repo.listAuditEntriesByMerchant(merchantId);
+    }
+    return this.repo.listAuditEntries();
+  }
+
+  // ---- invoices (Phase F) --------------------------------------------
+
+  private async createInvoiceInternal(
+    subscription: Subscription,
+    input: {
+      periodStart: string;
+      periodEnd: string;
+      status: "draft" | "issued";
+    },
+  ): Promise<Invoice> {
+    const existing = (
+      await this.repo.listInvoicesByMerchant(subscription.merchantId)
+    ).find(
+      (invoice) =>
+        invoice.periodStart === input.periodStart &&
+        invoice.periodEnd === input.periodEnd &&
+        invoice.status !== "void",
+    );
+    if (existing) {
+      return existing;
+    }
+    const plan = await this.repo.getPlan(subscription.planId);
+    if (!plan) {
+      throw new NotFoundError(`Plan ${subscription.planId} not found`);
+    }
+    const at = this.now();
+    const subtotalMinor = plan.monthlyPriceMinor;
+    const vatMinor = Math.round((subtotalMinor * this.vatRateBps) / 10_000);
+    const all = await this.repo.listInvoices();
+    const prefix = `INV-${at.slice(0, 4)}${at.slice(5, 7)}-`;
+    let sequence =
+      all.filter((invoice) => invoice.number.startsWith(prefix)).length + 1;
+    let number = `${prefix}${String(sequence).padStart(4, "0")}`;
+    while (all.some((invoice) => invoice.number === number)) {
+      sequence += 1;
+      number = `${prefix}${String(sequence).padStart(4, "0")}`;
+    }
+    const invoice: Invoice = {
+      id: this.idGen(),
+      number,
+      merchantId: subscription.merchantId,
+      subscriptionId: subscription.id,
+      planId: plan.id,
+      periodStart: input.periodStart,
+      periodEnd: input.periodEnd,
+      lines: [
+        {
+          description:
+            `اشتراك باقة ${plan.name} — ` +
+            `${input.periodStart.slice(0, 10)} إلى ${input.periodEnd.slice(0, 10)}`,
+          quantity: 1,
+          unitAmountMinor: subtotalMinor,
+          amountMinor: subtotalMinor,
+        },
+      ],
+      subtotalMinor,
+      vatRateBps: this.vatRateBps,
+      vatMinor,
+      totalMinor: subtotalMinor + vatMinor,
+      currency: plan.currency,
+      status: input.status,
+      issuedAt: input.status === "issued" ? at : null,
+      dueAt: input.status === "issued" ? addDays(input.periodStart, 7) : null,
+      paidAt: null,
+      paymentMethod: null,
+      paymentReference: null,
+      note: plan.pricePlaceholder
+        ? "سعر الباقة مؤقت (صفر) بانتظار قرار التسعير."
+        : null,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.repo.insertInvoice(invoice);
+    return invoice;
+  }
+
+  /**
+   * Admin: generate the invoice for the merchant's current period
+   * (or an explicit period). Idempotent per period: a second call
+   * returns the existing non-void invoice.
+   */
+  async generateInvoice(
+    actorId: string,
+    merchantId: string,
+    input: {
+      periodStart?: string;
+      periodEnd?: string;
+      draft?: boolean;
+    } = {},
+  ): Promise<Invoice> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    await this.requireMerchant(merchantId);
+    const subscription = await this.refreshSubscription(merchantId);
+    if (!subscription) {
+      throw new NotFoundError("Merchant has no subscription to invoice");
+    }
+    const periodStart = input.periodStart ?? subscription.currentPeriodStart;
+    const periodEnd = input.periodEnd ?? subscription.currentPeriodEnd;
+    if (
+      Number.isNaN(Date.parse(periodStart)) ||
+      Number.isNaN(Date.parse(periodEnd)) ||
+      Date.parse(periodEnd) <= Date.parse(periodStart)
+    ) {
+      throw new ValidationError("Invoice period end must be after start");
+    }
+    const invoice = await this.createInvoiceInternal(subscription, {
+      periodStart,
+      periodEnd,
+      status: input.draft ? "draft" : "issued",
+    });
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "invoice_generated",
+      orderId: null,
+      driverId: null,
+      amountMinor: invoice.totalMinor,
+      note: invoice.number,
+      at: this.now(),
+    });
+    return invoice;
+  }
+
+  async issueInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const invoice = await this.requireInvoice(invoiceId);
+    if (invoice.status !== "draft") {
+      throw new ValidationError(
+        `Only a draft invoice can be issued (status: ${invoice.status})`,
+      );
+    }
+    const at = this.now();
+    const updated: Invoice = {
+      ...invoice,
+      status: "issued",
+      issuedAt: at,
+      dueAt: addDays(invoice.periodStart, 7),
+      updatedAt: at,
+    };
+    await this.repo.updateInvoice(updated);
+    await this.recordAudit({
+      merchantId: invoice.merchantId,
+      actorId: actor.id,
+      action: "invoice_issued",
+      orderId: null,
+      driverId: null,
+      amountMinor: invoice.totalMinor,
+      note: invoice.number,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Records a manual payment (bank transfer etc.) until a payment
+   * gateway is chosen. Paying the current period's invoice moves a
+   * past_due subscription back to active.
+   */
+  async recordInvoicePayment(
+    actorId: string,
+    invoiceId: string,
+    input: { method?: string; reference?: string | null; note?: string | null } = {},
+  ): Promise<Invoice> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const invoice = await this.requireInvoice(invoiceId);
+    if (invoice.status === "paid") {
+      throw new ValidationError("Invoice is already paid");
+    }
+    if (invoice.status === "void") {
+      throw new ValidationError("A void invoice cannot be paid");
+    }
+    if (invoice.status === "draft") {
+      throw new ValidationError("Issue the invoice before recording payment");
+    }
+    const at = this.now();
+    const updated: Invoice = {
+      ...invoice,
+      status: "paid",
+      paidAt: at,
+      paymentMethod:
+        optionalText(input.method, "method", LIMITS.paymentMethod) ??
+        "manual_transfer",
+      paymentReference: optionalText(
+        input.reference,
+        "reference",
+        LIMITS.paymentReference,
+      ),
+      note:
+        optionalText(input.note, "note", LIMITS.invoiceNote) ?? invoice.note,
+      updatedAt: at,
+    };
+    await this.repo.updateInvoice(updated);
+    const subscription = await this.repo.getSubscriptionByMerchant(
+      invoice.merchantId,
+    );
+    if (
+      subscription &&
+      subscription.status === "past_due" &&
+      invoice.periodStart === subscription.currentPeriodStart
+    ) {
+      await this.repo.updateSubscription({
+        ...subscription,
+        status: "active",
+        updatedAt: at,
+      });
+    }
+    await this.recordAudit({
+      merchantId: invoice.merchantId,
+      actorId: actor.id,
+      action: "invoice_paid",
+      orderId: null,
+      driverId: null,
+      amountMinor: invoice.totalMinor,
+      note: `${invoice.number} via ${updated.paymentMethod}`,
+      at,
+    });
+    return updated;
+  }
+
+  async voidInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const invoice = await this.requireInvoice(invoiceId);
+    if (invoice.status === "paid") {
+      throw new ValidationError("A paid invoice cannot be voided");
+    }
+    if (invoice.status === "void") {
+      throw new ValidationError("Invoice is already void");
+    }
+    const at = this.now();
+    const updated: Invoice = { ...invoice, status: "void", updatedAt: at };
+    await this.repo.updateInvoice(updated);
+    await this.recordAudit({
+      merchantId: invoice.merchantId,
+      actorId: actor.id,
+      action: "invoice_voided",
+      orderId: null,
+      driverId: null,
+      amountMinor: invoice.totalMinor,
+      note: invoice.number,
+      at,
+    });
+    return updated;
+  }
+
+  private async requireInvoice(invoiceId: string): Promise<Invoice> {
+    const invoice = await this.repo.getInvoice(invoiceId);
+    if (!invoice) {
+      throw new NotFoundError(`Invoice ${invoiceId} not found`);
+    }
+    return invoice;
+  }
+
+  /** Merchant's own invoices (manager) or platform admin. */
+  async listMerchantInvoices(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Invoice[]> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    return this.repo.listInvoicesByMerchant(merchantId);
+  }
+
+  async getMerchantInvoice(
+    actorId: string,
+    merchantId: string,
+    invoiceId: string,
+  ): Promise<Invoice> {
+    await this.requireManagerOrPlatformAdmin(actorId, merchantId);
+    const invoice = await this.requireInvoice(invoiceId);
+    if (invoice.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Invoice belongs to a different merchant",
+      );
+    }
+    return invoice;
+  }
+
+  async adminListInvoices(actorId: string): Promise<Invoice[]> {
+    await this.requirePlatformAdmin(actorId);
+    return this.repo.listInvoices();
+  }
+
+  // ---- merchant settings (Phase F) -----------------------------------
+
+  async getMerchantSettings(
+    actorId: string,
+    merchantId: string,
+  ): Promise<{
+    merchant: Merchant;
+    profile: MerchantProfile;
+    notificationPreferences: MerchantNotificationPreferences;
+  }> {
+    const actor = await this.requireActor(actorId);
+    const merchant = await this.requireMerchant(merchantId);
+    if (actor.role !== "platform_admin") {
+      await this.requireMerchantMember(actorId, merchantId);
+      if (actor.role === "driver") {
+        throw new ForbiddenError("Drivers cannot read merchant settings");
+      }
+    }
+    return {
+      merchant,
+      profile: merchantProfile(merchant),
+      notificationPreferences: merchantNotificationPreferences(merchant),
+    };
+  }
+
+  /** Manager-only settings update; unknown preference keys rejected. */
+  async updateMerchantSettings(
+    actorId: string,
+    merchantId: string,
+    input: {
+      name?: string;
+      phone?: string | null;
+      city?: string | null;
+      logoUrl?: string | null;
+      notificationPreferences?: Partial<MerchantNotificationPreferences>;
+    },
+  ): Promise<Merchant> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    const profile = merchantProfile(merchant);
+    if (input.phone !== undefined) {
+      profile.phone =
+        input.phone === null ? null : requirePhone(input.phone);
+    }
+    if (input.city !== undefined) {
+      profile.city = optionalText(input.city, "city", LIMITS.city);
+    }
+    if (input.logoUrl !== undefined) {
+      profile.logoUrl = requireLogoUrl(input.logoUrl);
+    }
+    const prefs = merchantNotificationPreferences(merchant);
+    if (input.notificationPreferences !== undefined) {
+      const given = input.notificationPreferences;
+      if (given === null || typeof given !== "object" || Array.isArray(given)) {
+        throw new ValidationError("notificationPreferences must be an object");
+      }
+      for (const key of Object.keys(given)) {
+        if (key !== "customerOrderUpdates" && key !== "merchantOutcomeAlerts") {
+          throw new ValidationError(
+            `Unknown notification preference: ${key}`,
+          );
+        }
+        const value = (given as Record<string, unknown>)[key];
+        if (typeof value !== "boolean") {
+          throw new ValidationError(`${key} must be a boolean`);
+        }
+        prefs[key as keyof MerchantNotificationPreferences] = value;
+      }
+    }
+    const updated: Merchant = {
+      ...merchant,
+      name:
+        input.name === undefined
+          ? merchant.name
+          : requireText(input.name, "name", LIMITS.merchantName),
+      profile,
+      notificationPreferences: prefs,
+    };
+    await this.repo.updateMerchant(updated);
+    return updated;
+  }
+
   // ---- guards ----------------------------------------------------------
 
   private async requireActor(actorId: string): Promise<User> {
@@ -2041,12 +3524,18 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
   ): Promise<User> {
-    await this.requireMerchant(merchantId);
+    const merchant = await this.requireMerchant(merchantId);
     const actor = await this.requireActor(actorId);
     if (actor.merchantId !== merchantId) {
       throw new TenantIsolationError(
         "Actor does not belong to this merchant",
       );
+    }
+    // Suspended merchant (Phase F): members are locked out of every
+    // merchant operation; data is preserved and the platform admin
+    // keeps full access through the admin methods.
+    if (merchantStatus(merchant) === "suspended") {
+      throw suspendedError();
     }
     return actor;
   }
@@ -2068,6 +3557,10 @@ export class LogisticsService {
       throw new TenantIsolationError(
         "Actor does not belong to this merchant",
       );
+    }
+    const merchant = await this.requireMerchant(merchantId);
+    if (merchantStatus(merchant) === "suspended") {
+      throw suspendedError();
     }
     if (actor.role !== "merchant_manager") {
       throw new ForbiddenError(
@@ -2158,16 +3651,24 @@ export class LogisticsService {
       note,
       at,
     });
-    await this.enqueueNotification(order, "customer", `order_${to}`, {
-      orderId: order.id,
-      status: to,
-      ...extraCustomerPayload,
-    }, at);
+    // Merchant notification toggles (Phase F settings).
+    const merchant = await this.repo.getMerchant(order.merchantId);
+    const prefs = merchant
+      ? merchantNotificationPreferences(merchant)
+      : { customerOrderUpdates: true, merchantOutcomeAlerts: true };
+    if (prefs.customerOrderUpdates) {
+      await this.enqueueNotification(order, "customer", `order_${to}`, {
+        orderId: order.id,
+        status: to,
+        ...extraCustomerPayload,
+      }, at);
+    }
     if (
-      to === "delivered" ||
-      to === "failed" ||
-      to === "returned" ||
-      to === "cancelled"
+      prefs.merchantOutcomeAlerts &&
+      (to === "delivered" ||
+        to === "failed" ||
+        to === "returned" ||
+        to === "cancelled")
     ) {
       await this.enqueueNotification(order, "merchant", `order_${to}`, {
         orderId: order.id,
@@ -2317,6 +3818,99 @@ function isRealCalendarDate(date: string): boolean {
     !Number.isNaN(parsed.getTime()) &&
     parsed.toISOString().slice(0, 10) === date
   );
+}
+
+
+function suspendedError(): DomainError {
+  return new DomainError(
+    "MERCHANT_SUSPENDED",
+    "Merchant account is suspended; contact platform support",
+    {
+      messageAr: "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+      details: { status: "suspended" },
+    },
+  );
+}
+
+function addDays(iso: string, days: number): string {
+  return new Date(Date.parse(iso) + days * 24 * 60 * 60 * 1000).toISOString();
+}
+
+/** Calendar-month addition in UTC, clamping the day (Jan 31 -> Feb 28). */
+function addMonths(iso: string, months: number): string {
+  const date = new Date(iso);
+  const day = date.getUTCDate();
+  const target = new Date(
+    Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth() + months,
+      1,
+      date.getUTCHours(),
+      date.getUTCMinutes(),
+      date.getUTCSeconds(),
+      date.getUTCMilliseconds(),
+    ),
+  );
+  const lastDay = new Date(
+    Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0),
+  ).getUTCDate();
+  target.setUTCDate(Math.min(day, lastDay));
+  return target.toISOString();
+}
+
+function requirePlanSlug(value: string): string {
+  const slug = requireText(value, "slug", LIMITS.planSlug).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
+    throw new ValidationError(
+      "slug must be lowercase letters, digits, and hyphens",
+    );
+  }
+  return slug;
+}
+
+function requireMonthlyPrice(value: number): number {
+  if (
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > LIMITS.monthlyPriceMinor
+  ) {
+    throw new ValidationError(
+      `monthlyPriceMinor must be an integer 0-${LIMITS.monthlyPriceMinor} (minor units)`,
+    );
+  }
+  return value;
+}
+
+function requirePlanLimits(input: Partial<PlanLimits>): PlanLimits {
+  const limit = (value: number | null | undefined, field: string) => {
+    if (value === undefined || value === null) return null;
+    if (!Number.isInteger(value) || value < 0 || value > 1_000_000) {
+      throw new ValidationError(
+        `${field} must be null (unlimited) or an integer 0-1000000`,
+      );
+    }
+    return value;
+  };
+  return {
+    maxDrivers: limit(input.maxDrivers, "maxDrivers"),
+    maxOrdersPerMonth: limit(input.maxOrdersPerMonth, "maxOrdersPerMonth"),
+    maxStaffSeats: limit(input.maxStaffSeats, "maxStaffSeats"),
+  };
+}
+
+function requireLogoUrl(value: string | null): string | null {
+  if (value === null) return null;
+  const url = requireText(value, "logoUrl", LIMITS.logoUrl);
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new ValidationError("logoUrl must be a valid https URL");
+  }
+  if (parsed.protocol !== "https:") {
+    throw new ValidationError("logoUrl must be a valid https URL");
+  }
+  return url;
 }
 
 function hashesEqual(a: string, b: string): boolean {

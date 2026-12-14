@@ -1,10 +1,23 @@
 export class DomainError extends Error {
   code: string;
+  /** Arabic user-facing message (Phase F commercial errors). */
+  messageAr?: string;
+  /** Machine-readable context, e.g. plan limit vs current usage. */
+  details?: Record<string, string | number | null>;
 
-  constructor(code: string, message: string) {
+  constructor(
+    code: string,
+    message: string,
+    options: {
+      messageAr?: string;
+      details?: Record<string, string | number | null>;
+    } = {},
+  ) {
     super(message);
     this.name = "DomainError";
     this.code = code;
+    this.messageAr = options.messageAr;
+    this.details = options.details;
   }
 }
 

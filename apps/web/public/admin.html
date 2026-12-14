@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>منصة التوصيل — إدارة المنصة</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>إدارة المنصة</h1>
+  <div>
+    <span id="who" class="hidden"></span>
+    <a href="/" class="hidden" id="dashLink">لوحة التحكم</a>
+    <button id="logoutBtn" class="secondary small hidden">تسجيل الخروج</button>
+  </div>
+</header>
+<main>
+  <div id="msg" class="msg"></div>
+
+  <section id="loginSection" class="hidden">
+    <h2>دخول مشرف المنصة</h2>
+    <p class="muted">هذه الصفحة لمشرف المنصة فقط. سجّل الدخول من <a href="/">لوحة التحكم</a> ثم عد إلى هنا.</p>
+  </section>
+
+  <section id="totalsSection" class="hidden">
+    <h2>إجماليات المنصة <button id="refreshBtn" class="secondary small">تحديث</button></h2>
+    <div id="totalsOut" class="muted">—</div>
+    <button id="sweepBtn" class="secondary">فحص انتهاء التجارب والفترات (Sweep)</button>
+    <p class="muted">الفحص يحوّل التجارب/الفترات المنتهية إلى «متأخر السداد» ويصدر فاتورة الفترة الجديدة. يحدث أيضًا تلقائيًا عند محاولة إنشاء طلب/مندوب.</p>
+  </section>
+
+  <section id="merchantsSection" class="hidden">
+    <h2>المتاجر والاشتراكات</h2>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>المتجر</th><th>الحالة</th><th>الباقة/الاشتراك</th><th>الاستخدام</th><th>إجراءات</th></tr></thead>
+      <tbody id="merchantsBody"></tbody>
+    </table>
+    </div>
+    <p id="merchantsEmpty" class="muted hidden">لا متاجر بعد.</p>
+  </section>
+
+  <section id="invoicesSection" class="hidden">
+    <h2>الفواتير</h2>
+    <div class="table-wrap">
+    <table>
+      <thead><tr><th>الفاتورة</th><th>المتجر</th><th>الفترة</th><th>الإجمالي</th><th>الحالة</th><th>إجراءات</th></tr></thead>
+      <tbody id="invoicesBody"></tbody>
+    </table>
+    </div>
+    <p id="invoicesEmpty" class="muted hidden">لا فواتير بعد.</p>
+    <p class="muted">الدفع يُسجَّل يدويًا (تحويل) حتى اعتماد بوابة دفع. أسعار الباقات صفر مؤقتًا بانتظار قرار التسعير.</p>
+  </section>
+
+  <section id="plansSection" class="hidden">
+    <h2>الباقات</h2>
+    <div id="plansOut" class="muted">—</div>
+    <p class="muted">تعديل الأسعار والحدود من الـ API (<code dir="ltr">POST /admin/plans/:id</code>) حتى تُبنى واجهة تحرير كاملة.</p>
+  </section>
+</main>
+<script src="/admin.js" defer></script>
+</body>
+</html>

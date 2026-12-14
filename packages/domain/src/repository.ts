@@ -4,7 +4,10 @@ import type {
   CodHandover,
   Driver,
   DriverLocation,
+  Invoice,
   Merchant,
+  Plan,
+  Subscription,
   Notification,
   NotificationStatus,
   Order,
@@ -23,7 +26,28 @@ import type {
  */
 export interface Repository {
   insertMerchant(merchant: Merchant): Promise<void>;
+  updateMerchant(merchant: Merchant): Promise<void>;
   getMerchant(id: string): Promise<Merchant | null>;
+  listMerchants(): Promise<Merchant[]>;
+
+  // Commercial (Phase F): plans, subscriptions, invoices.
+  insertPlan(plan: Plan): Promise<void>;
+  updatePlan(plan: Plan): Promise<void>;
+  getPlan(id: string): Promise<Plan | null>;
+  listPlans(): Promise<Plan[]>;
+
+  insertSubscription(subscription: Subscription): Promise<void>;
+  updateSubscription(subscription: Subscription): Promise<void>;
+  getSubscriptionByMerchant(
+    merchantId: string,
+  ): Promise<Subscription | null>;
+  listSubscriptions(): Promise<Subscription[]>;
+
+  insertInvoice(invoice: Invoice): Promise<void>;
+  updateInvoice(invoice: Invoice): Promise<void>;
+  getInvoice(id: string): Promise<Invoice | null>;
+  listInvoicesByMerchant(merchantId: string): Promise<Invoice[]>;
+  listInvoices(): Promise<Invoice[]>;
 
   insertUser(user: User): Promise<void>;
   getUser(id: string): Promise<User | null>;
@@ -80,6 +104,8 @@ export interface Repository {
 
   insertAuditEntry(entry: AuditEntry): Promise<void>;
   listAuditEntriesByMerchant(merchantId: string): Promise<AuditEntry[]>;
+  /** All audit entries, for the platform-admin console. */
+  listAuditEntries(): Promise<AuditEntry[]>;
 
   /** All status events of a merchant, for reporting. */
   listOrderEventsByMerchant(merchantId: string): Promise<OrderStatusEvent[]>;
@@ -105,6 +131,9 @@ export class InMemoryRepository implements Repository {
   auditEntries: AuditEntry[];
   notifications: Map<string, Notification>;
   driverLocations: Map<string, DriverLocation>;
+  plans: Map<string, Plan>;
+  subscriptions: Map<string, Subscription>;
+  invoices: Map<string, Invoice>;
 
   constructor() {
     this.merchants = new Map();
@@ -119,15 +148,87 @@ export class InMemoryRepository implements Repository {
     this.auditEntries = [];
     this.notifications = new Map();
     this.driverLocations = new Map();
+    this.plans = new Map();
+    this.subscriptions = new Map();
+    this.invoices = new Map();
   }
 
   async insertMerchant(merchant: Merchant): Promise<void> {
     this.merchants.set(merchant.id, clone(merchant));
   }
 
+  async updateMerchant(merchant: Merchant): Promise<void> {
+    this.merchants.set(merchant.id, clone(merchant));
+  }
+
   async getMerchant(id: string): Promise<Merchant | null> {
     const merchant = this.merchants.get(id);
     return merchant ? clone(merchant) : null;
+  }
+
+  async listMerchants(): Promise<Merchant[]> {
+    return [...this.merchants.values()].map(clone);
+  }
+
+  async insertPlan(plan: Plan): Promise<void> {
+    this.plans.set(plan.id, clone(plan));
+  }
+
+  async updatePlan(plan: Plan): Promise<void> {
+    this.plans.set(plan.id, clone(plan));
+  }
+
+  async getPlan(id: string): Promise<Plan | null> {
+    const plan = this.plans.get(id);
+    return plan ? clone(plan) : null;
+  }
+
+  async listPlans(): Promise<Plan[]> {
+    return [...this.plans.values()].map(clone);
+  }
+
+  async insertSubscription(subscription: Subscription): Promise<void> {
+    this.subscriptions.set(subscription.id, clone(subscription));
+  }
+
+  async updateSubscription(subscription: Subscription): Promise<void> {
+    this.subscriptions.set(subscription.id, clone(subscription));
+  }
+
+  async getSubscriptionByMerchant(
+    merchantId: string,
+  ): Promise<Subscription | null> {
+    const subscription = [...this.subscriptions.values()].find(
+      (candidate) => candidate.merchantId === merchantId,
+    );
+    return subscription ? clone(subscription) : null;
+  }
+
+  async listSubscriptions(): Promise<Subscription[]> {
+    return [...this.subscriptions.values()].map(clone);
+  }
+
+  async insertInvoice(invoice: Invoice): Promise<void> {
+    this.invoices.set(invoice.id, clone(invoice));
+  }
+
+  async updateInvoice(invoice: Invoice): Promise<void> {
+    this.invoices.set(invoice.id, clone(invoice));
+  }
+
+  async getInvoice(id: string): Promise<Invoice | null> {
+    const invoice = this.invoices.get(id);
+    return invoice ? clone(invoice) : null;
+  }
+
+  async listInvoicesByMerchant(merchantId: string): Promise<Invoice[]> {
+    return [...this.invoices.values()]
+      .filter((invoice) => invoice.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async listInvoices(): Promise<Invoice[]> {
+    return [...this.invoices.values()].map(clone);
   }
 
   async insertUser(user: User): Promise<void> {
@@ -348,6 +449,10 @@ export class InMemoryRepository implements Repository {
     return this.auditEntries
       .filter((entry) => entry.merchantId === merchantId)
       .map(clone);
+  }
+
+  async listAuditEntries(): Promise<AuditEntry[]> {
+    return this.auditEntries.map(clone);
   }
 
   async listOrderEventsByMerchant(

@@ -24,7 +24,7 @@ async function api(method, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error((data.error && data.error.message) || ("خطأ " + res.status));
+  if (!res.ok) throw new Error((data.error && (data.error.messageAr || data.error.message)) || ("خطأ " + res.status));
   return data;
 }
 const merchantPath = (suffix) => "/merchants/" + encodeURIComponent(me.merchantId) + suffix;
@@ -33,12 +33,13 @@ async function refreshMe() {
   try { me = (await api("GET", "/me")).user; }
   catch { me = null; }
   render();
-  if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); }
+  if (me && me.merchantId) { await refreshDrivers(); await refreshOrders(); await refreshReturns(); await refreshBilling(); await refreshSettings(); }
 }
 
 function render() {
   const loggedIn = !!me;
   $("authSection").classList.toggle("hidden", loggedIn);
+  $("signupSection").classList.toggle("hidden", loggedIn);
   $("logoutBtn").classList.toggle("hidden", !loggedIn);
   $("who").classList.toggle("hidden", !loggedIn);
   if (loggedIn) {
@@ -58,6 +59,8 @@ function render() {
   $("createOrderSection").classList.toggle("hidden", !(inMerchant && me.role !== "driver"));
   $("reportSection").classList.toggle("hidden", !(inMerchant && me.role !== "driver"));
   $("createDriverBox").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
+  $("billingSection").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
+  $("settingsSection").classList.toggle("hidden", !(inMerchant && me.role === "merchant_manager"));
 }
 
 async function refreshDrivers() {
@@ -178,6 +181,86 @@ async function refreshReturns() {
   });
 }
 
+const SUB_STATUS_AR = { trial:"فترة تجريبية", active:"نشط", past_due:"متأخر السداد", cancelled:"ملغي" };
+const INVOICE_STATUS_AR = { draft:"مسودة", issued:"صادرة", paid:"مدفوعة", void:"ملغاة" };
+function limitText(used, limit) { return used + " / " + (limit === null || limit === undefined ? "غير محدود" : limit); }
+async function refreshBilling() {
+  if (!me || me.role !== "merchant_manager") return;
+  try {
+    const view = (await api("GET", merchantPath("/subscription"))).subscription;
+    if (!view.subscription) {
+      $("subscriptionOut").textContent = "لا اشتراك بعد (حساب مُهيأ من إدارة المنصة). تواصل مع المنصة لاختيار باقة.";
+    } else {
+      const sub = view.subscription, plan = view.plan, u = view.usage;
+      $("subscriptionOut").innerHTML =
+        "الباقة: <b>" + esc(plan ? plan.name : "—") + "</b> — الحالة: <span class='badge'>" +
+        esc(SUB_STATUS_AR[sub.status] || sub.status) + "</span>" +
+        (sub.status === "trial" && sub.trialEndsAt ? " — تنتهي التجربة: <span dir='ltr'>" + esc(sub.trialEndsAt.slice(0,10)) + "</span>" : "") +
+        "<br>الاستخدام: طلبات الشهر " + limitText(u.ordersThisPeriod, plan && plan.limits.maxOrdersPerMonth) +
+        "، مناديب نشطون " + limitText(u.activeDrivers, plan && plan.limits.maxDrivers) +
+        "، مقاعد موظفين " + limitText(u.staffSeats, plan && plan.limits.maxStaffSeats) +
+        (plan && plan.pricePlaceholder ? "<br><span class='muted'>سعر الباقة لم يُعتمد بعد (قيمة مؤقتة صفر)؛ لن تُطالب بمبلغ قبل إعلان التسعير.</span>" : "");
+    }
+    const invoices = (await api("GET", merchantPath("/invoices"))).invoices;
+    $("invoicesOut").innerHTML = invoices.length
+      ? "<table><thead><tr><th>الفاتورة</th><th>الفترة</th><th>الإجمالي</th><th>الحالة</th><th></th></tr></thead><tbody>" +
+        invoices.map((inv) => "<tr><td dir='ltr'>" + esc(inv.number) + "</td><td dir='ltr'>" +
+          esc(inv.periodStart.slice(0,10)) + " ← " + esc(inv.periodEnd.slice(0,10)) + "</td><td>" +
+          money(inv.totalMinor) + "</td><td><span class='badge'>" + esc(INVOICE_STATUS_AR[inv.status] || inv.status) +
+          "</span></td><td><a target='_blank' rel='noopener' href='" + merchantPath("/invoices/" + encodeURIComponent(inv.id) + ".html") + "'>عرض/طباعة</a></td></tr>").join("") +
+        "</tbody></table>"
+      : "<p class='muted'>لا فواتير بعد.</p>";
+  } catch (e) { $("subscriptionOut").textContent = e.message; }
+}
+async function refreshSettings() {
+  if (!me || me.role !== "merchant_manager") return;
+  try {
+    const data = await api("GET", merchantPath("/settings"));
+    $("setName").value = data.merchant.name || "";
+    $("setPhone").value = data.profile.phone || "";
+    $("setCity").value = data.profile.city || "";
+    $("setLogo").value = data.profile.logoUrl || "";
+    $("setNotifyCustomer").checked = !!data.notificationPreferences.customerOrderUpdates;
+    $("setNotifyMerchant").checked = !!data.notificationPreferences.merchantOutcomeAlerts;
+  } catch {}
+}
+async function loadPlans() {
+  try {
+    const plans = (await api("GET", "/plans")).plans;
+    $("plansOut").innerHTML = plans.map((plan) =>
+      "<b>" + esc(plan.name) + "</b>: " +
+      (plan.pricePlaceholder ? "السعر لم يُعتمد بعد" : money(plan.monthlyPriceMinor) + " شهريًا") +
+      " — مناديب " + (plan.limits.maxDrivers ?? "غير محدود") +
+      "، طلبات/شهر " + (plan.limits.maxOrdersPerMonth ?? "غير محدود") +
+      "، موظفون " + (plan.limits.maxStaffSeats ?? "غير محدود")
+    ).join("<br>");
+  } catch { $("plansOut").textContent = ""; }
+}
+$("signupBtn").onclick = async () => {
+  try {
+    const data = await api("POST", "/signup", {
+      merchantName: $("suMerchant").value, managerName: $("suName").value,
+      email: $("suEmail").value.trim(), password: $("suPassword").value,
+    });
+    showMsg(data.messageAr || "تم استلام طلب التسجيل.", true);
+    $("loginEmail").value = $("suEmail").value.trim();
+  } catch (e) { showMsg(e.message, false); }
+};
+$("saveSettingsBtn").onclick = async () => {
+  try {
+    await api("POST", merchantPath("/settings"), {
+      name: $("setName").value,
+      phone: $("setPhone").value.trim() || null,
+      city: $("setCity").value.trim() || null,
+      logoUrl: $("setLogo").value.trim() || null,
+      notificationPreferences: {
+        customerOrderUpdates: $("setNotifyCustomer").checked,
+        merchantOutcomeAlerts: $("setNotifyMerchant").checked,
+      },
+    });
+    showMsg("حُفظت إعدادات المتجر.", true);
+  } catch (e) { showMsg(e.message, false); }
+};
 $("loginBtn").onclick = async () => {
   try {
     const data = await api("POST", "/login", { accessKey: $("accessKey").value.trim() });
@@ -292,4 +375,5 @@ $("trackBtn").onclick = async () => {
   } catch (e) { showMsg(e.message, false); }
 };
 $("reportDate").value = new Date().toISOString().slice(0, 10);
+loadPlans();
 refreshMe();

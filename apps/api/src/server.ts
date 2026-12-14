@@ -155,15 +155,27 @@ const ERROR_STATUS: Record<string, number> = {
   NOT_FOUND: 404,
   FORBIDDEN: 403,
   TENANT_ISOLATION: 403,
+  // Phase F commercial errors (Arabic message + details included).
+  PLAN_LIMIT_EXCEEDED: 403,
+  SUBSCRIPTION_INACTIVE: 402,
+  EMAIL_NOT_VERIFIED: 403,
+  MERCHANT_SUSPENDED: 403,
 };
 
 class HttpError extends Error {
   status: number;
   code: string;
-  constructor(status: number, code: string, message: string) {
+  messageAr?: string;
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    messageAr?: string,
+  ) {
     super(message);
     this.status = status;
     this.code = code;
+    this.messageAr = messageAr;
   }
 }
 
@@ -176,8 +188,76 @@ function sendJson(res: any, status: number, body: unknown): void {
   res.end(payload);
 }
 
-function sendError(res: any, status: number, code: string, message: string): void {
-  sendJson(res, status, { error: { code, message } });
+function sendError(
+  res: any,
+  status: number,
+  code: string,
+  message: string,
+  extra: Record<string, unknown> = {},
+): void {
+  sendJson(res, status, { error: { code, message, ...extra } });
+}
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c] as string,
+  );
+}
+
+function moneyAr(minor: number): string {
+  return `${(minor / 100).toFixed(2)} ر.س`;
+}
+
+/** Printable Arabic invoice page (Phase F; no PDF dependency). */
+function invoiceHtml(invoice: any, merchantName: string): string {
+  const statusAr: Record<string, string> = {
+    draft: "مسودة",
+    issued: "صادرة",
+    paid: "مدفوعة",
+    void: "ملغاة",
+  };
+  const lines = (invoice.lines ?? [])
+    .map(
+      (line: any) =>
+        `<tr><td>${escapeHtml(line.description)}</td>` +
+        `<td>${escapeHtml(line.quantity)}</td>` +
+        `<td>${moneyAr(line.unitAmountMinor)}</td>` +
+        `<td>${moneyAr(line.amountMinor)}</td></tr>`,
+    )
+    .join("");
+  return `<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>فاتورة ${escapeHtml(invoice.number)}</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="narrow-main">
+<section>
+<h2>فاتورة اشتراك — <span dir="ltr">${escapeHtml(invoice.number)}</span></h2>
+<p>المتجر: <b>${escapeHtml(merchantName)}</b></p>
+<p>الحالة: <span class="badge">${escapeHtml(statusAr[invoice.status] ?? invoice.status)}</span></p>
+<p>الفترة: <span dir="ltr">${escapeHtml(String(invoice.periodStart).slice(0, 10))}</span>
+إلى <span dir="ltr">${escapeHtml(String(invoice.periodEnd).slice(0, 10))}</span></p>
+${invoice.dueAt ? `<p>تاريخ الاستحقاق: <span dir="ltr">${escapeHtml(String(invoice.dueAt).slice(0, 10))}</span></p>` : ""}
+<div class="table-wrap"><table>
+<thead><tr><th>البند</th><th>الكمية</th><th>سعر الوحدة</th><th>المبلغ</th></tr></thead>
+<tbody>${lines}</tbody>
+</table></div>
+<table>
+<tr><th>المجموع قبل الضريبة</th><td>${moneyAr(invoice.subtotalMinor)}</td></tr>
+<tr><th>ضريبة القيمة المضافة (${(invoice.vatRateBps / 100).toFixed(2)}٪)</th><td>${moneyAr(invoice.vatMinor)}</td></tr>
+<tr><th>الإجمالي المستحق</th><td><b>${moneyAr(invoice.totalMinor)}</b></td></tr>
+</table>
+${invoice.paidAt ? `<p>دُفعت في <span dir="ltr">${escapeHtml(String(invoice.paidAt).slice(0, 10))}</span>${invoice.paymentReference ? ` — مرجع: <span dir="ltr">${escapeHtml(invoice.paymentReference)}</span>` : ""}</p>` : ""}
+${invoice.note ? `<p class="muted">${escapeHtml(invoice.note)}</p>` : ""}
+<p class="muted">هذه الفاتورة صادرة من المنصة؛ الدفع حاليًا بتحويل يدوي يُسجَّل من إدارة المنصة حتى اعتماد بوابة دفع.</p>
+</section>
+</main>
+</body>
+</html>`;
 }
 
 async function readJsonBody(
@@ -344,6 +424,11 @@ export interface AppOptions {
   notificationProvider?: NotificationProvider | "log" | "none";
   publicBaseUrl?: string;
   notificationRetryBaseMs?: number;
+  /** Self-service signup on/off (Phase F; config SIGNUP_ENABLED). */
+  signupEnabled?: boolean;
+  trialDays?: number;
+  vatRateBps?: number;
+  requireEmailVerificationForOrders?: boolean;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -356,8 +441,17 @@ export function createApp(options: AppOptions = {}): any {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   const repo = new SqliteRepository(db);
-  const service = new LogisticsService(repo, options.serviceOptions ?? {});
   const config = options.config;
+  const service = new LogisticsService(repo, {
+    trialDays: options.trialDays ?? config?.trialDays,
+    vatRateBps: options.vatRateBps ?? config?.vatRateBps,
+    requireVerifiedEmailForOrders:
+      options.requireEmailVerificationForOrders ??
+      config?.requireEmailVerificationForOrders,
+    ...(options.serviceOptions ?? {}),
+  });
+  const signupEnabled =
+    options.signupEnabled ?? config?.signupEnabled ?? true;
   const auth = new AuthStore(db, {
     sessionTtlMs: options.sessionTtlMs ?? config?.sessionTtlMs,
   });
@@ -465,6 +559,7 @@ export function createApp(options: AppOptions = {}): any {
   const indexHtml = loadAsset("index.html")?.body ?? null;
   const driverHtml = loadAsset("driver.html")?.body ?? null;
   const trackHtml = loadAsset("track.html")?.body ?? null;
+  const adminHtml = loadAsset("admin.html")?.body ?? null;
   const staticAssets: Record<
     string,
     { asset: { body: string; etag: string } | null; contentType: string }
@@ -479,6 +574,10 @@ export function createApp(options: AppOptions = {}): any {
     },
     "/track.js": {
       asset: loadAsset("track.js"),
+      contentType: "text/javascript; charset=utf-8",
+    },
+    "/admin.js": {
+      asset: loadAsset("admin.js"),
       contentType: "text/javascript; charset=utf-8",
     },
     "/style.css": {
@@ -722,6 +821,20 @@ export function createApp(options: AppOptions = {}): any {
           userId = auth.verifyAccessKey(body.accessKey, body.userId);
           if (!userId) {
             throw new HttpError(401, "UNAUTHORIZED", "Invalid access key");
+          }
+        }
+        // Suspended merchant (Phase F): members cannot log in;
+        // platform admin (no merchant) is unaffected.
+        const loginUser = await repo.getUser(userId);
+        if (loginUser?.merchantId) {
+          const merchant = await repo.getMerchant(loginUser.merchantId);
+          if (merchant?.status === "suspended") {
+            throw new HttpError(
+              403,
+              "MERCHANT_SUSPENDED",
+              "Merchant account is suspended; contact platform support",
+              "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+            );
           }
         }
         const { token } = startSession(req, res, userId);
@@ -1434,6 +1547,431 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Public plan catalogue for the signup page (Phase F).
+      // Prices are 0 placeholders (pricePlaceholder) until the owner
+      // decides pricing — the UI must say so, not show "free".
+      method: "GET",
+      pattern: /^\/plans$/,
+      auth: false,
+      handler: async () => ({ body: { plans: await service.listPlans() } }),
+    },
+    {
+      // Self-service signup (Phase F): merchant + manager + trial.
+      // Always 202 with the same generic message whether the email
+      // was new or already registered, so signup cannot be used to
+      // enumerate accounts; a duplicate never touches the existing
+      // account's password. Rate-limited per IP; a CAPTCHA is a
+      // deployment dependency before public launch (docs/BILLING.md).
+      method: "POST",
+      pattern: /^\/signup$/,
+      rateLimit: "signup",
+      bodyFields: ["merchantName", "managerName", "email", "password"],
+      auth: false,
+      handler: async ({ body }) => {
+        if (!signupEnabled) {
+          throw new HttpError(
+            403,
+            "SIGNUP_DISABLED",
+            "Self-service signup is disabled",
+            "التسجيل الذاتي متوقف حاليًا؛ تواصل مع المنصة لإنشاء حساب.",
+          );
+        }
+        try {
+          AuthStore.validatePassword(body.password);
+        } catch (error) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            error instanceof Error ? error.message : "Invalid password",
+          );
+        }
+        const generic = {
+          ok: true,
+          message:
+            "If this email is not registered yet, your account and " +
+            "free trial were created. Verify your email, then log in.",
+          messageAr:
+            "إذا لم يكن هذا البريد مسجلًا من قبل فقد أُنشئ حسابك " +
+            "وبدأت فترتك التجريبية. أكّد بريدك ثم سجّل الدخول.",
+        };
+        let result;
+        try {
+          result = await service.signupMerchant({
+            merchantName: body.merchantName,
+            managerName: body.managerName,
+            email: body.email,
+          });
+        } catch (error) {
+          if (
+            error instanceof DomainError &&
+            error.code === "VALIDATION" &&
+            /already in use/.test(error.message)
+          ) {
+            // Burn similar scrypt work; reveal nothing.
+            await auth.verifyPassword(null, body.password);
+            return { status: 202, body: generic };
+          }
+          throw error;
+        }
+        await auth.setPassword(result.manager.id, body.password);
+        return {
+          status: 202,
+          body: { ...generic, ...issueVerification(result.manager.id) },
+        };
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          subscription: await service.getMerchantSubscription(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/settings$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: await service.getMerchantSettings(actorId, params.merchantId),
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/settings$/,
+      auth: true,
+      bodyFields: ["name", "phone", "city", "logoUrl", "notificationPreferences"],
+      handler: async ({ actorId, params, body }) => {
+        rejectUnknownKeys(
+          body.notificationPreferences,
+          ["customerOrderUpdates", "merchantOutcomeAlerts"],
+          "notificationPreferences",
+        );
+        const merchant = await service.updateMerchantSettings(
+          actorId,
+          params.merchantId,
+          {
+            name: body.name,
+            phone: body.phone,
+            city: body.city,
+            logoUrl: body.logoUrl,
+            notificationPreferences: body.notificationPreferences,
+          },
+        );
+        return { body: { merchant } };
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/invoices$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          invoices: await service.listMerchantInvoices(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      // Invoice JSON, or printable HTML with a .html suffix.
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/invoices\/(?<invoiceRef>[^/]+)$/,
+      auth: true,
+      handler: async ({ actorId, params, res }) => {
+        const wantsHtml = params.invoiceRef.endsWith(".html");
+        const invoiceId = wantsHtml
+          ? params.invoiceRef.slice(0, -".html".length)
+          : params.invoiceRef;
+        requireIdParam(invoiceId, "invoiceId");
+        const invoice = await service.getMerchantInvoice(
+          actorId,
+          params.merchantId,
+          invoiceId,
+        );
+        if (!wantsHtml) {
+          return { body: { invoice } };
+        }
+        const merchant = await repo.getMerchant(params.merchantId);
+        const page = invoiceHtml(invoice, merchant?.name ?? "");
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-length": Buffer.byteLength(page),
+        });
+        res.end(page);
+        return { raw: true };
+      },
+    },
+    // ---- platform admin console API (Phase F) -----------------------
+    {
+      method: "GET",
+      pattern: /^\/admin\/merchants$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { merchants: await service.adminListMerchants(actorId) },
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/admin\/merchants\/(?<merchantId>[^/]+)$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          merchant: await service.adminGetMerchant(actorId, params.merchantId),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/merchants\/(?<merchantId>[^/]+)\/suspend$/,
+      auth: true,
+      bodyFields: ["reason"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          merchant: await service.suspendMerchant(
+            actorId,
+            params.merchantId,
+            { reason: body.reason ?? null },
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/merchants\/(?<merchantId>[^/]+)\/reactivate$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: {
+          merchant: await service.reactivateMerchant(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/merchants\/(?<merchantId>[^/]+)\/extend-trial$/,
+      auth: true,
+      bodyFields: ["days"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          subscription: await service.extendTrial(
+            actorId,
+            params.merchantId,
+            { days: body.days },
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/merchants\/(?<merchantId>[^/]+)\/change-plan$/,
+      auth: true,
+      bodyFields: ["planId"],
+      handler: async ({ actorId, params, body }) => {
+        requireIdParam(
+          typeof body.planId === "string" ? body.planId : "",
+          "planId",
+        );
+        return {
+          body: {
+            subscription: await service.changePlan(
+              actorId,
+              params.merchantId,
+              { planId: body.planId },
+            ),
+          },
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/admin\/merchants\/(?<merchantId>[^/]+)\/cancel-subscription$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: {
+          subscription: await service.cancelSubscription(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/admin\/merchants\/(?<merchantId>[^/]+)\/reactivate-subscription$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: {
+          subscription: await service.reactivateSubscription(
+            actorId,
+            params.merchantId,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/admin\/merchants\/(?<merchantId>[^/]+)\/generate-invoice$/,
+      auth: true,
+      bodyFields: ["draft"],
+      handler: async ({ actorId, params, body }) => ({
+        status: 201,
+        body: {
+          invoice: await service.generateInvoice(actorId, params.merchantId, {
+            draft: body.draft === true,
+          }),
+        },
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/admin\/plans$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { plans: await service.adminListPlans(actorId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/plans$/,
+      auth: true,
+      bodyFields: ["slug", "name", "monthlyPriceMinor", "limits", "isDefault", "active"],
+      handler: async ({ actorId, body }) => {
+        rejectUnknownKeys(
+          body.limits,
+          ["maxDrivers", "maxOrdersPerMonth", "maxStaffSeats"],
+          "limits",
+        );
+        return {
+          status: 201,
+          body: {
+            plan: await service.createPlan(actorId, {
+              slug: body.slug,
+              name: body.name,
+              monthlyPriceMinor: body.monthlyPriceMinor,
+              limits: body.limits,
+              isDefault: body.isDefault,
+              active: body.active,
+            }),
+          },
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/plans\/(?<planId>[^/]+)$/,
+      auth: true,
+      bodyFields: ["name", "monthlyPriceMinor", "limits", "isDefault", "active"],
+      handler: async ({ actorId, params, body }) => {
+        rejectUnknownKeys(
+          body.limits,
+          ["maxDrivers", "maxOrdersPerMonth", "maxStaffSeats"],
+          "limits",
+        );
+        return {
+          body: {
+            plan: await service.updatePlan(actorId, params.planId, {
+              name: body.name,
+              monthlyPriceMinor: body.monthlyPriceMinor,
+              limits: body.limits,
+              isDefault: body.isDefault,
+              active: body.active,
+            }),
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      pattern: /^\/admin\/invoices$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { invoices: await service.adminListInvoices(actorId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/issue$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: { invoice: await service.issueInvoice(actorId, params.invoiceId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/pay$/,
+      auth: true,
+      bodyFields: ["method", "reference", "note"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          invoice: await service.recordInvoicePayment(
+            actorId,
+            params.invoiceId,
+            {
+              method: body.method,
+              reference: body.reference ?? null,
+              note: body.note ?? null,
+            },
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/void$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: { invoice: await service.voidInvoice(actorId, params.invoiceId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/admin\/subscriptions\/sweep$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId }) => ({
+        body: await service.sweepSubscriptions(actorId),
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/admin\/totals$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { totals: await service.platformTotals(actorId) },
+      }),
+    },
+    {
+      method: "GET",
+      pattern: /^\/admin\/audit$/,
+      auth: true,
+      handler: async ({ actorId, query }) => ({
+        body: {
+          audit: await service.adminListAudit(
+            actorId,
+            query.get("merchantId") ?? undefined,
+          ),
+        },
+      }),
+    },
+    {
       method: "GET",
       pattern: /^\/track\/(?<token>[^/]+)$/,
       rateLimit: "track",
@@ -1495,10 +2033,16 @@ export function createApp(options: AppOptions = {}): any {
         (path === "/" ||
           path === "/index.html" ||
           path === "/driver" ||
-          path === "/driver.html") &&
+          path === "/driver.html" ||
+          path === "/admin" ||
+          path === "/admin.html") &&
         (req.method === "GET" || req.method === "HEAD")
       ) {
-        const page = path.startsWith("/driver") ? driverHtml : indexHtml;
+        const page = path.startsWith("/driver")
+          ? driverHtml
+          : path.startsWith("/admin")
+            ? adminHtml
+            : indexHtml;
         if (page === null) {
           sendError(res, 404, "NOT_FOUND", "Page not built");
           return;
@@ -1620,6 +2164,27 @@ export function createApp(options: AppOptions = {}): any {
             "Missing or invalid session token",
           );
           return;
+        }
+        // Suspension takes effect immediately, even for sessions
+        // opened before it (logout stays available).
+        if (path !== "/logout") {
+          const actor = await repo.getUser(actorId);
+          if (actor?.merchantId) {
+            const merchant = await repo.getMerchant(actor.merchantId);
+            if (merchant?.status === "suspended") {
+              sendError(
+                res,
+                403,
+                "MERCHANT_SUSPENDED",
+                "Merchant account is suspended; contact platform support",
+                {
+                  messageAr:
+                    "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+                },
+              );
+              return;
+            }
+          }
         }
         // Cookie-authenticated mutations require the double-submit
         // CSRF token; Bearer requests are not ambient credentials
@@ -1744,13 +2309,19 @@ export function createApp(options: AppOptions = {}): any {
       if (res.headersSent) {
         res.end();
       } else if (error instanceof HttpError) {
-        sendError(res, error.status, error.code, error.message);
+        sendError(res, error.status, error.code, error.message, {
+          ...(error.messageAr ? { messageAr: error.messageAr } : {}),
+        });
       } else if (error instanceof DomainError) {
         sendError(
           res,
           ERROR_STATUS[error.code] ?? 400,
           error.code,
           error.message,
+          {
+            ...(error.messageAr ? { messageAr: error.messageAr } : {}),
+            ...(error.details ? { details: error.details } : {}),
+          },
         );
       } else {
         // Internal detail stays server-side, keyed by requestId; the
