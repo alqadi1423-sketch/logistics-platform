@@ -860,7 +860,7 @@ function renderDrawer({ order: o, events, proofs }) {
       ? '<hr class="u35"><div>' +
         '<h3 class="u42">رابط تتبع العميل</h3>' +
         '<p class="muted u43">شاركه مع العميل ليرى حالة طلبه دون حساب.</p>' +
-        '<div class="u7"><input readonly dir="ltr" id="drawerTrack" value="' +
+        '<div class="u7"><input readonly dir="ltr" id="drawerTrack" aria-label="رابط تتبع العميل" value="' +
         esc(location.origin + "/track/" + o.trackingToken) + '">' +
         '<button class="btn secondary" id="drawerCopyTrack" class="u8">نسخ</button></div></div>'
       : "");

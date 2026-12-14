@@ -14,6 +14,7 @@
     "load:smoke": "node scripts/load-smoke.mjs",
     "onboard": "node scripts/onboard-merchant.mjs",
     "security:check": "node scripts/security-check.mjs",
+    "audit:consistency": "node scripts/consistency-audit.mjs",
     "benchmark": "node scripts/benchmark.mjs",
     "sdk:generate": "node scripts/generate-sdk.mjs",
     "sdk:check": "node scripts/generate-sdk.mjs --check",

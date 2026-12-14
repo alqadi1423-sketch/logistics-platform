@@ -29,6 +29,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { SqliteRepository } from "../packages/domain/src/sqlite-repository.ts";
+import { LogisticsService } from "../packages/domain/src/services.ts";
 
 const STATUSES = [
   "new", "assigned", "picked_up", "in_transit",
@@ -196,6 +197,29 @@ export async function runBenchmark({ orders = 10_000, quick = false, keep = fals
     await measure("listPendingNotifications due (limit 50)", iters * 2, async () => {
       await repo.listPendingNotifications(50, iso(30 * 86_400_000));
     }, results);
+    // Wave 11: merchant analytics end-to-end (service layer) over
+    // merchant m0's full seeded history. m0 holds orders/merchants
+    // orders, so `--orders 100000` measures analytics at 10,000
+    // orders for one merchant; the default 10,000-order run
+    // measures it at 1,000. Window is the default 90 days anchored
+    // at the seed start, covering every seeded order/event.
+    await repo.insertUser({
+      id: "m0-mgr", merchantId: "m0", name: "Bench Manager",
+      email: "bench-mgr@example.com", role: "merchant_manager",
+      emailVerified: true, active: true, createdAt: iso(0),
+    });
+    const service = new LogisticsService(repo);
+    const analyticsOrders = Math.ceil(orders / merchants);
+    await measure(
+      `merchantAnalytics (m0, ${analyticsOrders} orders, 90d)`,
+      Math.max(5, Math.floor(iters / 5)),
+      async () => {
+        await service.merchantAnalytics("m0-mgr", "m0", {
+          from: iso(0), to: iso(90 * 86_400_000),
+        });
+      },
+      results,
+    );
     let inserted = 0;
     await measure("insertOrder (autocommit, WAL)", iters, async () => {
       const n = inserted++;

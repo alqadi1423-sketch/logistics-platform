@@ -197,6 +197,52 @@ Chaos tests also cover, with no production change needed:
 - Batch labels: `POST /merchants/{id}/orders/labels`, one
   request for up to 100 labels with per-order failures.
 
+## Merchant analytics bounds (Wave 11)
+
+`merchantAnalytics` (manager only, read-only) is **not** windowed
+at the repository layer: it loads the merchant's full orders,
+order events, and COD collections (`listOrdersByMerchant`,
+`listOrderEventsByMerchant`, `listCodCollectionsByMerchant`) and
+aggregates in JS. The 366-day cap bounds the *reported* window
+(default 90 days), not the scan — cohort first-order months are
+searched in full history before `to` by design, so cost grows
+linearly with total merchant history, not window size:
+
+- Complexity: O(orders + events + collections) time and memory
+  per call, plus O(customers x cohort months) retention rows
+  (offsets capped at 11). The Wave 11 grouping change removed the
+  old O(drivers x events) scorecard filters, and `Intl`
+  formatters are now cached per timezone instead of constructed
+  per order; neither changes results.
+- Measured on the development VM (2026-12-14) via the benchmark's
+  new `merchantAnalytics` operation (`scripts/benchmark.mjs`;
+  merchant m0 holds `orders/10`, so `--orders 100000` is the
+  10,000-orders-per-merchant case): **1,000 orders** (2,000
+  events, 300 collections) p50 34.0ms / p95 50.8ms (n=10);
+  **10,000 orders** (20,000 events, 3,000 collections) p50
+  322ms / p95 349ms (n=10), 90-day window. Dominated by JSON
+  payload parsing of the full row sets, like
+  `listOrdersByMerchant` above (~99ms for 10,000 rows alone).
+- Hard bounds today: window at most 366 days (400 beyond),
+  manager-of-that-merchant only (staff/driver/other tenant/admin
+  refused), no phone identity in the output. There is **no**
+  analytics-specific rate limit or result cache: a manager
+  polling analytics in a loop burns shared CPU proportional to
+  their own history. Acceptable at Pilot scale (one merchant,
+  <=2,000 orders/day per SPEC 9.1 implies the scan reaches
+  10,000 orders in the first week and ~700,000 in a year, where
+  this design would cost seconds per call and must be replaced).
+- Why not indexed now: windowed events/collections could reuse
+  the Wave 7 report-window pattern, but cohorts need a
+  full-history aggregate (first month + active months per
+  normalized phone) that no existing index serves; doing only
+  half would keep the orders scan while adding a second
+  repository surface (in-memory + SQLite + PostgreSQL drift
+  tests). The documented trigger to build it: a merchant
+  approaching ~50,000 lifetime orders, or analytics polling
+  becoming a product feature. Correctness/cap behaviour is
+  asserted in `apps/api/test/wave11-abuse.test.ts`.
+
 ## Soak (Wave 9)
 
 ```sh

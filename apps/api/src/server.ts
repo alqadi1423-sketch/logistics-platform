@@ -39,6 +39,7 @@ import {
   type NotificationWorker,
 } from "./notifications.ts";
 import { createMetricsRegistry, normalizeRoute } from "./metrics.ts";
+import { pwaIcon, type PwaIconSize } from "./pwa-icons.ts";
 import { createEmailSender, type EmailSender } from "./email.ts";
 import {
   encryptWebhookSecret,
@@ -1061,17 +1062,17 @@ export function createApp(options: AppOptions = {}): any {
   const driverHtml = loadAsset("driver.html")?.body ?? null;
   const trackHtml = loadAsset("track.html")?.body ?? null;
   const adminHtml = loadAsset("admin.html")?.body ?? null;
-  function loadBinaryAsset(
-    name: string,
-  ): { body: Buffer; etag: string } | null {
-    try {
-      const body = readFileSync(join(publicDir, name));
-      const etag =
-        '"' + createHash("sha256").update(body).digest("hex").slice(0, 32) + '"';
-      return { body, etag };
-    } catch {
-      return null;
-    }
+  // PWA icons are generated in code (see pwa-icons.ts), not read
+  // from disk: binary assets do not survive the repository
+  // snapshot push, so files under apps/web/public would 404 on
+  // a fresh clone. Same URLs, same ETag/revalidation behavior.
+  function generatedIconAsset(
+    size: PwaIconSize,
+  ): { body: Buffer; etag: string } {
+    const body = pwaIcon(size);
+    const etag =
+      '"' + createHash("sha256").update(body).digest("hex").slice(0, 32) + '"';
+    return { body, etag };
   }
   const staticAssets: Record<
     string,
@@ -1125,11 +1126,11 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     "/driver-icon-192.png": {
-      asset: loadBinaryAsset("driver-icon-192.png"),
+      asset: generatedIconAsset(192),
       contentType: "image/png",
     },
     "/driver-icon-512.png": {
-      asset: loadBinaryAsset("driver-icon-512.png"),
+      asset: generatedIconAsset(512),
       contentType: "image/png",
     },
   };

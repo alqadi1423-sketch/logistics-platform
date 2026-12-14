@@ -2,7 +2,7 @@
 
 هذا الدليل لربط متجرك الإلكتروني أو نظامك بالمنصة: إنشاء الطلبات
 تلقائيًا، متابعة حالتها، واستقبال إشعارات فورية عند تغيّرها.
-المواصفة الكاملة للنقاط في [openapi.yaml](openapi.yaml).
+المواصفة الكاملة للنقاط في [openapi.yaml](openapi.yaml) (222 عملية).
 
 ## المفاهيم الأساسية
 
@@ -348,7 +348,7 @@ const { order } = await client.postMerchantsByMerchantIdOrders({
   assign/collect/cancel/inspect على المرتجع؛ حقول طرد
   `parcel` وبنود مسعّرة `unitAmountMinor` و`itemOutcomes`
   للتسليم الجزئي وحد نقد مندوب `codCashLimitMinor` (معطل
-  افتراضيًا). التفاصيل في openapi.yaml (214 عملية).
+  افتراضيًا). التفاصيل في openapi.yaml.
 - **موجة 8**: مراقبة webhook `GET /merchants/{id}/webhook-deliveries`
   (زمن محاولة/ملخص/فلاتر) وإعادة يدوية
   `POST .../webhook-deliveries/{deliveryId}/replay` (تسليم جديد

@@ -7730,11 +7730,26 @@ export class LogisticsService {
       .sort((a, b) => b.orders - a.orders);
 
     // ---- driver scorecard ----------------------------------------
+    // Group window events/collections once (Wave 11): the previous
+    // per-driver filters were O(drivers x events). Semantics are
+    // unchanged; see docs/PERFORMANCE.md for the remaining bounds.
+    const eventsByActor = new Map<string, typeof events>();
+    for (const event of events) {
+      if (!inWindow(event.at)) continue;
+      const bucket = eventsByActor.get(event.actorId);
+      if (bucket) bucket.push(event);
+      else eventsByActor.set(event.actorId, [event]);
+    }
+    const collectionsByDriver = new Map<string, typeof collections>();
+    for (const collection of collections) {
+      if (!inWindow(collection.at)) continue;
+      const bucket = collectionsByDriver.get(collection.driverId);
+      if (bucket) bucket.push(collection);
+      else collectionsByDriver.set(collection.driverId, [collection]);
+    }
     const weights = { deliveryRate: 0.5, onTimeRate: 0.3, nonPartialRate: 0.2 };
     const driverScorecards: DriverScorecardRow[] = drivers.map((driver) => {
-      const mine = events.filter(
-        (e) => e.actorId === driver.userId && inWindow(e.at),
-      );
+      const mine = eventsByActor.get(driver.userId) ?? [];
       const deliveredEvents = mine.filter((e) => e.toStatus === "delivered");
       const delivered = new Set(deliveredEvents.map((e) => e.orderId)).size;
       const failed = new Set(
@@ -7760,9 +7775,7 @@ export class LogisticsService {
           (Date.parse(event.at) - Date.parse(order.createdAt)) / 60000;
         if (minutes >= 0) myDurations.push(minutes);
       }
-      const myCollections = collections.filter(
-        (c) => c.driverId === driver.id && inWindow(c.at),
-      );
+      const myCollections = collectionsByDriver.get(driver.id) ?? [];
       const partialCollections = myCollections.filter((c) => c.partial).length;
       const deliveryRate = outcomes === 0 ? null : delivered / outcomes;
       const onTimeRate =
@@ -17527,14 +17540,44 @@ function requireTimezone(value: string | undefined): string {
     .resolvedOptions().timeZone;
 }
 
+/**
+ * Intl formatters are expensive to construct and analytics calls
+ * localDateOf once per order (Wave 11): cache per timezone. Keys
+ * are validated IANA names; the size guard keeps the cache bounded
+ * even if a caller passes arbitrary strings.
+ */
+const dateFormatterCache = new Map<string, Intl.DateTimeFormat>();
+function cachedFormatter(
+  kind: "date" | "datetime",
+  timezone: string,
+): Intl.DateTimeFormat {
+  const key = `${kind}:${timezone}`;
+  let formatter = dateFormatterCache.get(key);
+  if (!formatter) {
+    if (dateFormatterCache.size >= 64) dateFormatterCache.clear();
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      ...(kind === "datetime"
+        ? {
+            hour: "2-digit" as const,
+            minute: "2-digit" as const,
+            second: "2-digit" as const,
+            hourCycle: "h23" as const,
+          }
+        : {}),
+    });
+    dateFormatterCache.set(key, formatter);
+  }
+  return formatter;
+}
+
 /** Calendar date (YYYY-MM-DD) of a UTC instant in a timezone. */
 function localDateOf(iso: string, timezone: string): string {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(iso));
+  const parts = cachedFormatter("date", timezone)
+    .formatToParts(new Date(iso));
   const part = (type: string) =>
     parts.find((candidate) => candidate.type === type)?.value ?? "";
   return `${part("year")}-${part("month")}-${part("day")}`;
@@ -17542,16 +17585,8 @@ function localDateOf(iso: string, timezone: string): string {
 
 /** Offset of a timezone at an instant: local wall time minus UTC. */
 function timezoneOffsetMs(ms: number, timezone: string): number {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date(ms));
+  const parts = cachedFormatter("datetime", timezone)
+    .formatToParts(new Date(ms));
   const part = (type: string) =>
     Number(parts.find((candidate) => candidate.type === type)?.value ?? 0);
   const wallAsUtc = Date.UTC(
