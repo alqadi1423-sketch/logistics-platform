@@ -8,8 +8,9 @@
  * Last task list is cached for offline viewing, cleared on logout.
  * Design: docs/UX.md.
  */
-const { $, esc, icon, money, num, ago, initials, chip, api, toast,
-  emptyState, skeletonRows, busy, fieldError, clearFieldErrors } = window.UI;
+const { $, esc, icon, money, num, ago, when, dateOnly, initials, chip, api,
+  toast, emptyState, errorState, skeletonRows, wireRetry, busy, fieldError,
+  clearFieldErrors, confirmDialog, promptDialog } = window.UI;
 const STATUS_AR = window.UI.STATUS_AR;
 const QUEUE_KEY = "driverQueue.v1";
 const CONFLICTS_KEY = "driverConflicts.v1";
@@ -325,6 +326,7 @@ async function refreshToday(showErrors = true) {
     fromCache = false;
     saveJson(CACHE_KEY, today);
     renderToday();
+    loadDriverExtras();
     updateLocationSharing();
   } catch (error) {
     const cached = loadJson(CACHE_KEY, null);
@@ -489,6 +491,177 @@ async function orderAction(act, orderId, btn) {
   }
 }
 
+/* ================= earnings & handover acknowledgement ============ */
+const EARN_KIND_AR = { delivery: "تسليم",
+  failed_attempt: "محاولة تعذّرت", return: "إرجاع" };
+const ACK_AR = { pending: "بانتظار إقرارك",
+  acknowledged: "أقررت به", disputed: "اعترضت عليه" };
+const ACK_CLASS = { pending: "new", acknowledged: "done",
+  disputed: "problem" };
+const dateStr = (d) => d.getFullYear() + "-" +
+  String(d.getMonth() + 1).padStart(2, "0") + "-" +
+  String(d.getDate()).padStart(2, "0");
+let earnFrom = (() => {
+  const d = new Date();
+  return dateStr(new Date(d.getFullYear(), d.getMonth(), 1));
+})();
+let earnTo = dateStr(new Date());
+const driverBase = () => "/merchants/" +
+  encodeURIComponent(today.driver.merchantId);
+
+function loadDriverExtras() {
+  loadEarnings();
+  loadDriverHandovers();
+}
+
+async function loadEarnings() {
+  const el = $("earningsBody");
+  if (!el || !today) return;
+  el.innerHTML =
+    '<div class="u7">' +
+    '<input type="date" id="earnFrom" class="u49" aria-label="من تاريخ" value="' +
+    esc(earnFrom) + '">' +
+    '<input type="date" id="earnTo" class="u49" aria-label="إلى تاريخ" value="' +
+    esc(earnTo) + '">' +
+    '<button class="btn secondary" id="earnBtn">عرض</button></div>' +
+    '<div id="earnOut" class="u6">' + skeletonRows(3) + "</div>";
+  $("earnBtn").onclick = () => {
+    earnFrom = $("earnFrom").value;
+    earnTo = $("earnTo").value;
+    loadEarnings();
+  };
+  const out = $("earnOut");
+  if (!earnFrom || !earnTo || earnTo < earnFrom) {
+    out.innerHTML = errorState("اختر فترة صحيحة: النهاية بعد البداية.");
+    wireRetry(out, loadEarnings);
+    return;
+  }
+  try {
+    const from = new Date(earnFrom + "T00:00:00").toISOString();
+    const to = new Date(
+      new Date(earnTo + "T00:00:00").getTime() + 86400000).toISOString();
+    const { statement: st } = await api("GET",
+      driverBase() + "/drivers/" + encodeURIComponent(today.driver.id) +
+      "/pay-statement?from=" + encodeURIComponent(from) +
+      "&to=" + encodeURIComponent(to));
+    const stat = (label, value) =>
+      '<div class="kpi"><span class="k-label">' + esc(label) + "</span>" +
+      '<span class="k-value u50">' + esc(value) + "</span></div>";
+    out.innerHTML =
+      '<div class="stat-grid">' +
+      stat("إجمالي أجرك", money(st.totalPayMinor)) +
+      stat("تسليمات (" + num(st.deliveries) + ")", money(st.deliveryPayMinor)) +
+      stat("عمولة التحصيل", money(st.commissionMinor)) +
+      stat("محاولات متعذرة (" + num(st.failedAttempts) + ")",
+        money(st.failedAttemptPayMinor)) +
+      stat("مرتجعات (" + num(st.returns) + ")", money(st.returnPayMinor)) +
+      "</div>" +
+      (st.lines.length
+        ? '<div class="list-rows">' + st.lines.map((l) =>
+            '<div class="list-row"><div><b>' +
+            esc(EARN_KIND_AR[l.kind] || l.kind) + "</b>" +
+            '<div class="cell-sub">' + esc(when(l.at)) +
+            (l.commissionMinor
+              ? " · منها عمولة " + money(l.commissionMinor) : "") +
+            '</div></div><span class="spacer"></span>' +
+            '<span class="money">' + money(l.amountMinor) +
+            "</span></div>").join("") + "</div>"
+        : emptyState({ icon: "cash", title: "لا أجور في هذه الفترة",
+            body: "يُسجل أجرك عند كل تسليم أو محاولة متعذرة أو إرجاع " +
+              "إذا فعّل متجرك سياسة التسعير." }));
+  } catch (err) {
+    out.innerHTML = errorState(err.message);
+    wireRetry(out, loadEarnings);
+  }
+}
+
+async function loadDriverHandovers() {
+  const el = $("handoversBody");
+  if (!el || !today) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { handovers } = await api("GET", driverBase() + "/handovers");
+    const sorted = [...handovers].sort((a, b) =>
+      String(b.at).localeCompare(String(a.at)));
+    el.innerHTML = sorted.length
+      ? '<div class="list-rows">' + sorted.slice(0, 20).map((h) => {
+          const status = h.ackStatus || "pending";
+          return '<div class="list-row"><div>' +
+            '<span class="money">' + money(h.amountMinor) + "</span> " +
+            '<span class="chip ' + (ACK_CLASS[status] || "neutral") + '">' +
+            esc(ACK_AR[status] || status) + "</span>" +
+            '<div class="cell-sub">' + esc(when(h.at)) +
+            (h.note ? " · " + esc(h.note) : "") + "</div>" +
+            (status === "disputed" && h.disputeReason
+              ? '<div class="cell-sub">سبب اعتراضك: ' +
+                esc(h.disputeReason) + "</div>" : "") +
+            (h.disputeResolutionNote
+              ? '<div class="cell-sub">حلّ المدير: ' +
+                esc(h.disputeResolutionNote) + "</div>" : "") +
+            '</div><span class="spacer"></span>' +
+            (status !== "acknowledged"
+              ? '<span class="row-actions">' +
+                '<button class="btn sm" data-ack="' + esc(h.id) + '">' +
+                (status === "disputed" ? "سحب الاعتراض والإقرار" : "إقرار") +
+                "</button>" +
+                (status === "pending"
+                  ? '<button class="btn danger-ghost sm" data-dispute="' +
+                    esc(h.id) + '">اعتراض</button>' : "") +
+                "</span>"
+              : "") +
+            "</div>";
+        }).join("") + "</div>"
+      : emptyState({ icon: "cash", title: "لا تسليمات نقد بعد",
+          body: "حين يستلم المتجر نقدًا منك سيظهر هنا لتقرّ به." });
+    el.querySelectorAll("[data-ack]").forEach((b) => {
+      b.onclick = () => acknowledgeHandover(
+        sorted.find((h) => h.id === b.getAttribute("data-ack")), b);
+    });
+    el.querySelectorAll("[data-dispute]").forEach((b) => {
+      b.onclick = () => disputeHandover(
+        sorted.find((h) => h.id === b.getAttribute("data-dispute")));
+    });
+  } catch (err) {
+    el.innerHTML = errorState(err.message);
+    wireRetry(el, loadDriverHandovers);
+  }
+}
+async function acknowledgeHandover(handover, btn) {
+  if (!handover) return;
+  if (!await confirmDialog({
+    title: "الإقرار بتسليم " + money(handover.amountMinor) + "؟",
+    body: "تؤكد أنك سلّمت هذا المبلغ للمتجر بتاريخ " +
+      dateOnly(handover.at) + ".",
+    confirmText: "نعم، أقرّ بالتسليم",
+  })) return;
+  await busy(btn, async () => {
+    try {
+      await api("POST",
+        driverBase() + "/handovers/" + encodeURIComponent(handover.id) +
+        "/acknowledge", {});
+      toast("أقررت بالتسليم.");
+      loadDriverHandovers();
+    } catch (err) { toast(err.message, false); }
+  });
+}
+async function disputeHandover(handover) {
+  if (!handover) return;
+  const reason = await promptDialog({
+    title: "الاعتراض على تسليم " + money(handover.amountMinor),
+    label: "سبب الاعتراض (يصل مديرك)",
+    placeholder: "مثال: سلّمت مبلغًا أكبر من المسجل",
+    confirmText: "إرسال الاعتراض", multiline: true,
+  });
+  if (!reason) return;
+  try {
+    await api("POST",
+      driverBase() + "/handovers/" + encodeURIComponent(handover.id) +
+      "/dispute", { reason });
+    toast("سُجل اعتراضك؛ سيراجعه مديرك.");
+    loadDriverHandovers();
+  } catch (err) { toast(err.message, false); }
+}
+
 /* ================= location sharing (opt-in) ================= */
 function stopLocationWatch() {
   if (watchId !== null && navigator.geolocation) {
@@ -583,6 +756,8 @@ $("keyLoginBtn").onclick = async () => {
 $("logoutBtn").onclick = async () => {
   try { await api("POST", "/logout", {}); } catch {}
   me = null; today = null; fromCache = false;
+  $("earningsBody").innerHTML = "";
+  $("handoversBody").innerHTML = "";
   stopLocationWatch();
   localStorage.removeItem(CACHE_KEY);
   renderToday();

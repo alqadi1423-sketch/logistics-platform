@@ -441,6 +441,8 @@ function publicOrder(order: any, includeTrackingToken = false): any {
   rest.pickupLocation = rest.pickupLocation ?? null;
   rest.dropoffLocation = rest.dropoffLocation ?? null;
   rest.externalRef = rest.externalRef ?? null;
+  rest.branchId = rest.branchId ?? null;
+  rest.orderNumber = rest.orderNumber ?? null;
   rest.deliveryAttempts = rest.deliveryAttempts ?? 0;
   return rest;
 }
@@ -597,26 +599,6 @@ export function createApp(options: AppOptions = {}): any {
   }
   const repo = new SqliteRepository(db);
   const config = options.config;
-  const service = new LogisticsService(repo, {
-    trialDays: options.trialDays ?? config?.trialDays,
-    vatRateBps: options.vatRateBps ?? config?.vatRateBps,
-    requireVerifiedEmailForOrders:
-      options.requireEmailVerificationForOrders ??
-      config?.requireEmailVerificationForOrders,
-    sellerName: options.sellerName ?? config?.sellerName ?? null,
-    sellerVatNumber:
-      options.sellerVatNumber ?? config?.sellerVatNumber ?? null,
-    paymentProvider:
-      options.paymentProvider ?? config?.paymentProvider ?? null,
-    ...(options.serviceOptions ?? {}),
-  });
-  const paymentProvider =
-    options.paymentProvider ?? config?.paymentProvider ?? null;
-  const paymentWebhookSecret =
-    options.paymentWebhookSecret ?? config?.paymentWebhookSecret ?? null;
-  const mfaIssuer = options.mfaIssuer ?? config?.mfaIssuer ?? "Logistics Platform";
-  const signupEnabled =
-    options.signupEnabled ?? config?.signupEnabled ?? true;
   const auth = new AuthStore(db, {
     mfaEncryptionKey:
       options.mfaSecretEncryptionKey ??
@@ -631,6 +613,30 @@ export function createApp(options: AppOptions = {}): any {
           ? config.accessKeyTtlDays * 24 * 60 * 60 * 1000
           : undefined),
   });
+  const service = new LogisticsService(repo, {
+    trialDays: options.trialDays ?? config?.trialDays,
+    vatRateBps: options.vatRateBps ?? config?.vatRateBps,
+    requireVerifiedEmailForOrders:
+      options.requireEmailVerificationForOrders ??
+      config?.requireEmailVerificationForOrders,
+    sellerName: options.sellerName ?? config?.sellerName ?? null,
+    sellerVatNumber:
+      options.sellerVatNumber ?? config?.sellerVatNumber ?? null,
+    paymentProvider:
+      options.paymentProvider ?? config?.paymentProvider ?? null,
+    // Wave 4 retention: expired reset/verification tokens live in
+    // the auth store; the domain purge calls this hook (scoped).
+    authTokenRetention: ({ dryRun, nowMs, userIds }) =>
+      auth.purgeExpiredOneTimeTokens({ dryRun, nowMs, userIds }),
+    ...(options.serviceOptions ?? {}),
+  });
+  const paymentProvider =
+    options.paymentProvider ?? config?.paymentProvider ?? null;
+  const paymentWebhookSecret =
+    options.paymentWebhookSecret ?? config?.paymentWebhookSecret ?? null;
+  const mfaIssuer = options.mfaIssuer ?? config?.mfaIssuer ?? "Logistics Platform";
+  const signupEnabled =
+    options.signupEnabled ?? config?.signupEnabled ?? true;
   const trustProxy =
     options.trustProxy ?? config?.trustProxy ?? process.env.TRUST_PROXY === "1";
   const devAuthTokens =
@@ -1558,7 +1564,7 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
       apiKeyScope: "orders:write",
-      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor", "zoneId", "deliveryWindowStart", "deliveryWindowEnd", "priority", "slaDueAt"],
+      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor", "zoneId", "branchId", "deliveryWindowStart", "deliveryWindowEnd", "priority", "slaDueAt"],
       handler: async ({ actorId, apiKey, params, body }) => {
         rejectUnknownKeys(body.items, ["description", "quantity"], "items");
         rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
@@ -1575,6 +1581,7 @@ export function createApp(options: AppOptions = {}): any {
           weightGrams: body.weightGrams ?? null,
           codAmountMinor: body.codAmountMinor ?? 0,
           zoneId: body.zoneId ?? null,
+          branchId: body.branchId ?? null,
           deliveryWindowStart: body.deliveryWindowStart ?? null,
           deliveryWindowEnd: body.deliveryWindowEnd ?? null,
           priority: body.priority ?? "normal",
@@ -1608,12 +1615,20 @@ export function createApp(options: AppOptions = {}): any {
             status: (query.get("status") as any) ?? undefined,
             driverId: query.get("driverId") ?? undefined,
             zoneId: query.get("zoneId") ?? undefined,
+            branchId: query.get("branchId") ?? undefined,
           });
           return { body: { orders: page.items.map((o) => publicOrder(o, includeToken)), nextCursor: page.nextCursor, total: page.total } };
         }
+        const branchId = query.get("branchId") ?? undefined;
         const orders = apiKey
-          ? await service.apiListOrders(apiKey)
-          : await service.listOrders(actorId, params.merchantId);
+          ? (await service.apiListOrders(apiKey)).filter(
+              (order: any) =>
+                branchId === undefined ||
+                (order.branchId ?? null) === branchId,
+            )
+          : await service.listOrders(actorId, params.merchantId, {
+              branchId,
+            });
         return {
           body: { orders: orders.map((o) => publicOrder(o, includeToken)) },
         };
@@ -1890,7 +1905,7 @@ export function createApp(options: AppOptions = {}): any {
       bodyFields: [
         "customerName", "customerPhone", "pickupAddress",
         "dropoffAddress", "pickupLocation", "dropoffLocation",
-        "items", "codAmountMinor", "note",
+        "items", "codAmountMinor", "branchId", "note",
       ],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(body.items, ["description", "quantity"], "items");
@@ -2290,11 +2305,14 @@ export function createApp(options: AppOptions = {}): any {
         // Default date is merchant-local today (G-14), resolved in
         // the domain from the merchant timezone — never UTC today.
         const date = query.get("date") ?? undefined;
+        const branchId = query.get("branchId") ?? undefined;
         return {
           body: {
             report: apiKey
-              ? await service.apiDailyReport(apiKey, date)
-              : await service.dailyReport(actorId, params.merchantId, date),
+              ? await service.apiDailyReport(apiKey, date, branchId)
+              : await service.dailyReport(actorId, params.merchantId, date, {
+                  branchId,
+                }),
           },
         };
       },
@@ -3198,6 +3216,44 @@ export function createApp(options: AppOptions = {}): any {
     { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-export$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.exportMerchantData(actorId, params.merchantId) }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,params,body}) => ({ body: await service.runRetentionPurge(actorId, params.merchantId, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
     { method: "POST", pattern: /^\/admin\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,body}) => ({ body: await service.runRetentionPurge(actorId, undefined, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
+    // ---- Wave 4: branches, labels/scan, operations intelligence -----
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/branches$/, auth: true, bodyFields: ["name","code","address","city","phone","location"], handler: async ({actorId,params,body}) => { rejectUnknownKeys(body.location, ["lat","lng"], "location"); return { status: 201, body: { branch: await service.createBranch(actorId, params.merchantId, body) } }; } },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/branches$/, auth: true, handler: async ({actorId,params}) => ({ body: { branches: await service.listBranches(actorId, params.merchantId) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/branches\/(?<branchId>[^/]+)$/, auth: true, handler: async ({actorId,params}) => ({ body: { branch: await service.getBranch(actorId, params.merchantId, params.branchId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/branches\/(?<branchId>[^/]+)$/, auth: true, bodyFields: ["name","code","address","city","phone","location","active"], handler: async ({actorId,params,body}) => { rejectUnknownKeys(body.location, ["lat","lng"], "location"); return { body: { branch: await service.updateBranch(actorId, params.merchantId, params.branchId, body) } }; } },
+    { method: "DELETE", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/branches\/(?<branchId>[^/]+)$/, auth: true, handler: async ({actorId,params}) => { await service.deleteBranch(actorId, params.merchantId, params.branchId); return { body: { ok: true } }; } },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/label$/, auth: true, handler: async ({actorId,params}) => ({ body: { label: await service.getOrderLabel(actorId, params.merchantId, params.orderId) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/by-order-number\/(?<orderNumber>[^/]+)$/, auth: true, handler: async ({actorId,params}) => {
+        if (!/^\d{1,12}$/.test(params.orderNumber)) throw new HttpError(400, "VALIDATION", "orderNumber must be a positive integer");
+        const order = await service.getOrderByOrderNumber(actorId, params.merchantId, Number(params.orderNumber));
+        return { body: { order: publicOrder(order, await viewerSeesTrackingToken(actorId, null)) } };
+      } },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/route-suggestion$/, auth: true, bodyFields: ["driverId","source","orderIds","startLocation","maxStops"], handler: async ({actorId,params,body}) => { rejectUnknownKeys(body.startLocation, ["lat","lng"], "startLocation"); return { body: { suggestion: await service.suggestRouteSequence(actorId, params.merchantId, body) } }; } },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/cash-anomalies$/, auth: true, handler: async ({actorId,params,query}) => {
+        const num = (name: string) => query.has(name) ? Number(query.get(name)) : undefined;
+        return { body: { report: await service.cashAnomalyReport(actorId, params.merchantId, {
+          from: query.get("from") ?? undefined,
+          to: query.get("to") ?? undefined,
+          thresholds: {
+            minCollections: num("minCollections"),
+            partialRateThreshold: num("partialRateThreshold"),
+            shortageCountThreshold: num("shortageCountThreshold"),
+            shortageMinorThreshold: num("shortageMinorThreshold"),
+            outstandingMinorThreshold: num("outstandingMinorThreshold"),
+          },
+        }) } };
+      } },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/reconciliation$/, auth: true, handler: async ({actorId,params,query}) => ({ body: { reconciliation: await service.dailyReconciliation(actorId, params.merchantId, query.get("date") ?? undefined) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/accounting-journal\.csv$/, auth: true, handler: async ({actorId,params,query,res}) => {
+        const journal = await service.accountingJournal(actorId, params.merchantId, {
+          from: query.get("from") ?? undefined,
+          to: query.get("to") ?? undefined,
+          date: query.get("date") ?? undefined,
+        });
+        if (query.get("format") === "json") return { body: { journal } };
+        sendCsv(res, "accounting-journal.csv", journal.csv);
+        return { raw: true };
+      } },
     // ---- Wave 3: MFA (G-32) -------------------------------------------
     {
       method: "GET",

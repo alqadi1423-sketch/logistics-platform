@@ -35,6 +35,7 @@ import type {
   DriverLocation,
   Invoice,
   Merchant,
+  MerchantBranch,
   MerchantNotificationPreferences,
   MerchantProfile,
   Notification,
@@ -111,6 +112,16 @@ import {
   allocateHandovers,
   type SettlementSummary,
 } from "./settlement.ts";
+import { code128Svg } from "./barcode.ts";
+import {
+  buildJournal,
+  resolveCashAnomalyThresholds,
+  sequenceRoute,
+  type CashAnomalyThresholds,
+  type JournalEntry,
+  type JournalEntryInput,
+} from "./operations.ts";
+import { toCsv } from "./csv.ts";
 
 /** Input bounds (Phase A hardening). Money caps are minor units. */
 export const LIMITS = {
@@ -145,6 +156,8 @@ export const LIMITS = {
   webhookUrl: 500,
   zoneName: 80,
   zoneDescription: 300,
+  branchName: 80,
+  branchCode: 40,
   maxActiveOrders: 1000,
   zonesPerDriver: 100,
   subjectRef: 254,
@@ -206,7 +219,25 @@ export interface ServiceOptions {
    * requires_provider and no money moves.
    */
   paymentProvider?: string | null;
+  /**
+   * Wave 4 retention hook: expired password-reset / email-
+   * verification tokens live in the API auth store, not this
+   * repository. The API layer injects the real purger; without it
+   * runRetentionPurge honestly reports authTokensPurged = 0 with
+   * authTokenPurgeConfigured = false instead of faking a purge.
+   * `userIds` scopes a merchant purge (null = platform-wide).
+   */
+  authTokenRetention?: AuthTokenRetentionPurger;
 }
+
+/** Injected by the API layer (auth store) for retention purges. */
+export type AuthTokenRetentionPurger = (input: {
+  dryRun: boolean;
+  nowMs: number;
+  userIds: string[] | null;
+}) =>
+  | { passwordReset: number; emailVerification: number }
+  | Promise<{ passwordReset: number; emailVerification: number }>;
 
 export interface DriverPayStatement {
   merchantId: string;
@@ -362,6 +393,178 @@ export interface CreateOrderInput {
   priority?: OrderPriority;
   slaDueAt?: string | null;
   zoneId?: string | null;
+  /** Wave 4: optional merchant branch; validated tenant-scoped. */
+  branchId?: string | null;
+}
+
+
+// ---- Wave 4: operations intelligence ----------------------------------
+// Read-only, manager-only. A route suggestion never assigns or
+// mutates; anomaly flags are prompts to review under proposal
+// thresholds; reconciliation/journal amounts are exact integer
+// minor units recomputed from the append-only money records.
+
+export interface RouteSuggestionStop {
+  sequence: number;
+  orderId: string;
+  orderNumber: number | null;
+  location: GeoPoint;
+  zoneId: string | null;
+  branchId: string | null;
+  legDistanceMeters: number;
+  cumulativeDistanceMeters: number;
+}
+
+export interface RouteSuggestion {
+  merchantId: string;
+  driverId: string | null;
+  source: "driver" | "unassigned" | "explicit";
+  /** Suggestion only: nothing was assigned or mutated. */
+  suggestionOnly: true;
+  startLocation: GeoPoint | null;
+  stops: RouteSuggestionStop[];
+  totalDistanceMeters: number;
+  nearestNeighborDistanceMeters: number;
+  improvementMeters: number;
+  /** Eligible orders with no dropoff coordinates, never guessed. */
+  withoutCoordinates: { orderId: string; orderNumber: number | null }[];
+  excluded: {
+    orderId: string;
+    orderNumber: number | null;
+    reason: "terminal_status" | "zone_incompatible" | "assigned_to_other_driver";
+  }[];
+  /** Sequenced stops beyond the capacity limit, in route order. */
+  deferredOverCapacity: { orderId: string; orderNumber: number | null }[];
+  capacity: {
+    maxActiveOrders: number | null;
+    activeOrders: number;
+    /** Stop limit applied to this suggestion; null = no limit. */
+    limitApplied: number | null;
+  };
+  generatedAt: string;
+}
+
+export interface CashAnomalyDriver {
+  driverId: string;
+  driverName: string;
+  collections: number;
+  collectedMinor: number;
+  expectedMinor: number;
+  partialCollections: number;
+  partialRate: number;
+  partialOutstandingMinor: number;
+  shortageAdjustments: number;
+  shortageMinor: number;
+  adjustmentsMinor: number;
+  handovers: number;
+  handedOverMinor: number;
+  disputedHandovers: number;
+  /** Cumulative driver cash outstanding at period end. */
+  outstandingMinor: number;
+  flags: {
+    type:
+      | "frequent_partial_collection"
+      | "repeated_shortage"
+      | "large_shortage_total"
+      | "high_outstanding";
+    detail: string;
+  }[];
+}
+
+export interface CashAnomalyReport {
+  merchantId: string;
+  from: string;
+  to: string;
+  /** Proposal thresholds (owner review pending), echoed exactly. */
+  thresholds: CashAnomalyThresholds;
+  thresholdsAreProposal: true;
+  drivers: CashAnomalyDriver[];
+  flaggedDrivers: number;
+}
+
+export interface ReconciliationCheck {
+  key: string;
+  expectedMinor: number;
+  actualMinor: number;
+  differenceMinor: number;
+  ok: boolean;
+}
+
+export interface DailyReconciliation {
+  merchantId: string;
+  date: string;
+  timezone: string;
+  openingDriverCashMinor: number;
+  collectionsMinor: number;
+  expectedCollectionsMinor: number;
+  partialOutstandingCreatedMinor: number;
+  debtCollectedByDriverMinor: number;
+  debtCollectedDirectMinor: number;
+  debtWrittenOffMinor: number;
+  handoversMinor: number;
+  adjustmentsMinor: number;
+  closingDriverCashMinor: number;
+  openingCustomerDebtMinor: number;
+  closingCustomerDebtMinor: number;
+  deliveryFeesMinor: number;
+  driverEarningsMinor: number;
+  /**
+   * Explicit zero-difference equation:
+   * opening + collections + debtByDriver - handovers
+   *   + adjustments - closing = differenceMinor (0 when balanced).
+   */
+  equation: {
+    openingMinor: number;
+    inflowsMinor: number;
+    handoversMinor: number;
+    adjustmentsMinor: number;
+    closingMinor: number;
+    differenceMinor: number;
+  };
+  checks: ReconciliationCheck[];
+  balanced: boolean;
+  drivers: {
+    driverId: string;
+    driverName: string;
+    openingMinor: number;
+    collectedMinor: number;
+    handedOverMinor: number;
+    adjustmentsMinor: number;
+    closingMinor: number;
+  }[];
+}
+
+export interface AccountingJournal {
+  merchantId: string;
+  from: string;
+  to: string;
+  currency: string;
+  /** Proposal chart of accounts; see operations.ts. */
+  accountsAreProposal: true;
+  entries: JournalEntry[];
+  totals: {
+    debitMinor: number;
+    creditMinor: number;
+    differenceMinor: number;
+  };
+  csv: string;
+}
+
+/** Printable order label (Wave 4): minimal customer/address data. */
+export interface OrderLabel {
+  merchantId: string;
+  orderId: string;
+  orderNumber: number;
+  /** Exact Code 128 payload: the order number as decimal text. */
+  barcodeText: string;
+  barcodeFormat: "code128-b";
+  barcodeSvg: string;
+  customerName: string;
+  dropoffAddress: string;
+  branchId: string | null;
+  branchName: string | null;
+  codAmountMinor: number;
+  status: OrderStatus;
 }
 
 export interface DriverDailyStats {
@@ -399,6 +602,13 @@ export interface DailyReport {
   merchantId: string;
   date: string;
   timezone: string;
+  /**
+   * Wave 4 branch scope; null = whole merchant. Branch reports
+   * attribute order-linked money (collections, debt) through the
+   * order's branch; driver-level handovers/adjustments carry no
+   * branch and are excluded rather than guessed.
+   */
+  branchId: string | null;
   ordersCreated: number;
   delivered: number;
   failed: number;
@@ -578,6 +788,7 @@ export interface EditOrderInput {
   priority?: OrderPriority;
   slaDueAt?: string | null;
   zoneId?: string | null;
+  branchId?: string | null;
   note?: string | null;
 }
 
@@ -610,8 +821,17 @@ export interface RetentionPurgeResult {
   notificationSecretsScrubbed: number;
   driverLocationsDeleted: number;
   webhookDeliveriesDeleted: number;
-  /** Auth tokens/sessions live in the API auth store, not this repo. */
+  /**
+   * Expired reset/verification tokens purged via the injected auth
+   * store hook (Wave 4). 0 with authTokenPurgeConfigured=false when
+   * no hook is wired — never a faked count.
+   */
   authTokensPurged: number;
+  authTokensByPurpose: {
+    passwordReset: number;
+    emailVerification: number;
+  };
+  authTokenPurgeConfigured: boolean;
   /** Money, audit, and order records are never purged. */
   protectedRecordsPurged: 0;
 }
@@ -823,6 +1043,7 @@ export class LogisticsService {
   sellerName: string | null;
   sellerVatNumber: string | null;
   paymentProvider: string | null;
+  authTokenRetention: AuthTokenRetentionPurger | null;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
@@ -860,6 +1081,7 @@ export class LogisticsService {
     this.sellerName = options.sellerName?.trim() || null;
     this.sellerVatNumber = options.sellerVatNumber?.trim() || null;
     this.paymentProvider = options.paymentProvider?.trim() || null;
+    this.authTokenRetention = options.authTokenRetention ?? null;
     // Serialize mutating operations within this process so concurrent
     // calls cannot interleave check-then-write sequences (bootstrap
     // twice, double delivery, parallel handovers exceeding cash).
@@ -910,9 +1132,10 @@ export class LogisticsService {
       "changePlan",
       "cancelSubscription",
       "reactivateSubscription",
-      "issueInvoice",
-      "recordInvoicePayment",
-      "voidInvoice",
+      // issueInvoice/recordInvoicePayment/voidInvoice/
+      // createCreditNote are queueOnly below: their period-lock
+      // check must audit a blocked attempt OUTSIDE the mutation
+      // transaction, or the rollback would erase the audit.
       "updateMerchantSettings",
       // Integrations mutations.
       "createApiKey",
@@ -928,7 +1151,6 @@ export class LogisticsService {
       "updateDriverCapacity",
       "reassignOrder",
       "respondToAssignment",
-      "createCreditNote",
       "sweepInvoiceDunning",
       "createDataRequest",
       "updateDataRequestStatus",
@@ -948,6 +1170,10 @@ export class LogisticsService {
       "merchantChangePlan",
       "merchantCancelSubscription",
       "merchantReactivateSubscription",
+      // Wave 4 branch mutations.
+      "createBranch",
+      "updateBranch",
+      "deleteBranch",
     ] as const;
     const queueOnly = [
       // deliverOrder manages its own transactions (G-08): a failed
@@ -970,6 +1196,12 @@ export class LogisticsService {
       // Bulk assign commits per order so one failure cannot roll
       // back the orders that succeeded (per-order results, G-28).
       "bulkAssignOrders",
+      // Wave 4: invoice ops manage their own transaction so a
+      // period-lock block can be audited before throwing.
+      "issueInvoice",
+      "recordInvoicePayment",
+      "voidInvoice",
+      "createCreditNote",
     ] as const;
     for (const name of transactional) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
@@ -1584,6 +1816,23 @@ export class LogisticsService {
     return zone;
   }
 
+  /** Branch ids must exist and belong to the merchant (Wave 4). */
+  private async requireBranchInMerchant(
+    merchantId: string,
+    branchId: string,
+  ): Promise<MerchantBranch> {
+    const branch = await this.repo.getBranch(branchId);
+    if (!branch) {
+      throw new NotFoundError(`Branch ${branchId} not found`);
+    }
+    if (branch.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Branch belongs to a different merchant",
+      );
+    }
+    return branch;
+  }
+
   private async requireZoneIds(
     merchantId: string,
     zoneIds: string[] | undefined,
@@ -1625,6 +1874,15 @@ export class LogisticsService {
       const zone = await this.requireZoneInMerchant(merchantId, fields.zoneId);
       if (!zone.active) {
         throw new ValidationError(`Zone ${zone.name} is inactive`);
+      }
+    }
+    if (fields.branchId !== null) {
+      const branch = await this.requireBranchInMerchant(
+        merchantId,
+        fields.branchId,
+      );
+      if (!branch.active) {
+        throw new ValidationError(`Branch ${branch.name} is inactive`);
       }
     }
     const at = this.now();
@@ -2097,6 +2355,274 @@ export class LogisticsService {
     });
   }
 
+  // ---- Wave 4: merchant branches -------------------------------------
+  // Manager-only CRUD. Orders optionally reference a branch; a
+  // referenced branch is deactivated, never deleted, so historical
+  // orders and branch reports keep resolving.
+
+  async createBranch(
+    actorId: string,
+    merchantId: string,
+    input: {
+      name: string;
+      code?: string | null;
+      address?: string | null;
+      city?: string | null;
+      phone?: string | null;
+      location?: GeoPoint | null;
+    },
+  ): Promise<MerchantBranch> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const fields = this.validateBranchInput(input);
+    await this.assertBranchUnique(merchantId, fields, null);
+    const at = this.now();
+    const branch: MerchantBranch = {
+      id: this.idGen(),
+      merchantId,
+      ...fields,
+      active: true,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.repo.insertBranch(branch);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "branch_created",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: branch.name,
+      afterSummary: `branch=${branch.id} name=${branch.name}`,
+      at,
+    });
+    return branch;
+  }
+
+  async listBranches(
+    actorId: string,
+    merchantId: string,
+  ): Promise<MerchantBranch[]> {
+    await this.requireMerchantManager(actorId, merchantId);
+    return this.repo.listBranchesByMerchant(merchantId);
+  }
+
+  async getBranch(
+    actorId: string,
+    merchantId: string,
+    branchId: string,
+  ): Promise<MerchantBranch> {
+    await this.requireMerchantManager(actorId, merchantId);
+    return this.requireBranchInMerchant(merchantId, branchId);
+  }
+
+  async updateBranch(
+    actorId: string,
+    merchantId: string,
+    branchId: string,
+    input: {
+      name?: string;
+      code?: string | null;
+      address?: string | null;
+      city?: string | null;
+      phone?: string | null;
+      location?: GeoPoint | null;
+      active?: boolean;
+    },
+  ): Promise<MerchantBranch> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const branch = await this.requireBranchInMerchant(merchantId, branchId);
+    if (input.active !== undefined && typeof input.active !== "boolean") {
+      throw new ValidationError("active must be a boolean");
+    }
+    const fields = this.validateBranchInput({
+      name: input.name ?? branch.name,
+      code: input.code !== undefined ? input.code : branch.code,
+      address: input.address !== undefined ? input.address : branch.address,
+      city: input.city !== undefined ? input.city : branch.city,
+      phone: input.phone !== undefined ? input.phone : branch.phone,
+      location:
+        input.location !== undefined
+          ? input.location
+          : (branch.location ?? null),
+    });
+    await this.assertBranchUnique(merchantId, fields, branch.id);
+    const at = this.now();
+    const updated: MerchantBranch = {
+      ...branch,
+      ...fields,
+      active: input.active ?? branch.active,
+      updatedAt: at,
+    };
+    await this.repo.updateBranch(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "branch_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: updated.name,
+      beforeSummary: `name=${branch.name} active=${branch.active}`,
+      afterSummary: `name=${updated.name} active=${updated.active}`,
+      at,
+    });
+    return updated;
+  }
+
+  /** Deleting a referenced branch is refused; deactivate instead. */
+  async deleteBranch(
+    actorId: string,
+    merchantId: string,
+    branchId: string,
+  ): Promise<void> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const branch = await this.requireBranchInMerchant(merchantId, branchId);
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    if (orders.some((order) => (order.branchId ?? null) === branchId)) {
+      throw new ValidationError(
+        "Branch is referenced by orders; deactivate it instead of deleting",
+      );
+    }
+    await this.repo.deleteBranch(branchId);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "branch_deleted",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: branch.name,
+      beforeSummary: `branch=${branch.id} name=${branch.name}`,
+      at: this.now(),
+    });
+  }
+
+  private validateBranchInput(input: {
+    name: string;
+    code?: string | null;
+    address?: string | null;
+    city?: string | null;
+    phone?: string | null;
+    location?: GeoPoint | null;
+  }) {
+    return {
+      name: requireText(input.name, "name", LIMITS.branchName),
+      code: optionalText(input.code, "code", LIMITS.branchCode),
+      address: optionalText(input.address, "address", LIMITS.address),
+      city: optionalText(input.city, "city", LIMITS.city),
+      phone:
+        input.phone === null || input.phone === undefined ||
+        (typeof input.phone === "string" && input.phone.trim() === "")
+          ? null
+          : requirePhone(input.phone, "phone"),
+      location: optionalGeoPoint(input.location, "location"),
+    };
+  }
+
+  private async assertBranchUnique(
+    merchantId: string,
+    fields: { name: string; code: string | null },
+    exceptBranchId: string | null,
+  ): Promise<void> {
+    const existing = await this.repo.listBranchesByMerchant(merchantId);
+    if (
+      existing.some(
+        (branch) =>
+          branch.id !== exceptBranchId &&
+          branch.name.toLowerCase() === fields.name.toLowerCase(),
+      )
+    ) {
+      throw new ValidationError(`Branch already exists: ${fields.name}`);
+    }
+    if (
+      fields.code !== null &&
+      existing.some(
+        (branch) =>
+          branch.id !== exceptBranchId &&
+          branch.code !== null &&
+          branch.code.toLowerCase() === fields.code!.toLowerCase(),
+      )
+    ) {
+      throw new ValidationError(`Branch code already exists: ${fields.code}`);
+    }
+  }
+
+  // ---- Wave 4: order label + barcode scan lookup ----------------------
+  // The barcode payload is the human order number alone; lookup is
+  // tenant-scoped, so the same number under another merchant is a
+  // different order and never resolves here.
+
+  /**
+   * Printable label data for one order (manager/staff only: labels
+   * carry customer name/address). Legacy orders without an order
+   * number cannot be labelled — no number is fabricated for them.
+   */
+  async getOrderLabel(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderLabel> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError("Only merchant manager/staff can print labels");
+    }
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (order.orderNumber === undefined || order.orderNumber === null) {
+      throw new DomainError(
+        "ORDER_NUMBER_MISSING",
+        "Order has no order number to encode on a label",
+        { messageAr: "الطلب بلا رقم طلب لطباعة الملصق." },
+      );
+    }
+    const barcodeText = String(order.orderNumber);
+    const branch = order.branchId
+      ? await this.repo.getBranch(order.branchId)
+      : null;
+    return {
+      merchantId,
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      barcodeText,
+      barcodeFormat: "code128-b",
+      barcodeSvg: code128Svg(barcodeText),
+      customerName: order.customerName,
+      dropoffAddress: order.dropoffAddress,
+      branchId: order.branchId ?? null,
+      branchName:
+        branch && branch.merchantId === merchantId ? branch.name : null,
+      codAmountMinor: order.codAmountMinor,
+      status: order.status,
+    };
+  }
+
+  /**
+   * Scan lookup by the order number encoded on the label. Same
+   * visibility as getOrder: manager/staff see the merchant's
+   * orders, a driver only orders assigned to them.
+   */
+  async getOrderByOrderNumber(
+    actorId: string,
+    merchantId: string,
+    orderNumber: number,
+  ): Promise<Order> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (!Number.isInteger(orderNumber) || orderNumber < 1) {
+      throw new ValidationError("orderNumber must be a positive integer");
+    }
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const order = orders.find(
+      (candidate) => candidate.orderNumber === orderNumber,
+    );
+    if (!order) {
+      throw new NotFoundError(
+        `Order number ${orderNumber} not found for this merchant`,
+      );
+    }
+    await this.requireOrderVisibility(actor, order);
+    return order;
+  }
+
   /** Sets a driver's capacity and/or served zones (manager only). */
   async updateDriverCapacity(
     actorId: string,
@@ -2491,12 +3017,28 @@ export class LogisticsService {
         input.slaDueAt !== undefined ? input.slaDueAt : (order.slaDueAt ?? null),
       zoneId:
         input.zoneId !== undefined ? input.zoneId : (order.zoneId ?? null),
+      branchId:
+        input.branchId !== undefined
+          ? input.branchId
+          : (order.branchId ?? null),
     };
     const fields = this.validateCreateOrderInput(merged);
     if (fields.zoneId !== null && fields.zoneId !== (order.zoneId ?? null)) {
       const zone = await this.requireZoneInMerchant(merchantId, fields.zoneId);
       if (!zone.active) {
         throw new ValidationError(`Zone ${zone.name} is inactive`);
+      }
+    }
+    if (
+      fields.branchId !== null &&
+      fields.branchId !== (order.branchId ?? null)
+    ) {
+      const branch = await this.requireBranchInMerchant(
+        merchantId,
+        fields.branchId,
+      );
+      if (!branch.active) {
+        throw new ValidationError(`Branch ${branch.name} is inactive`);
       }
     }
     const editable = [
@@ -2513,6 +3055,7 @@ export class LogisticsService {
       "priority",
       "slaDueAt",
       "zoneId",
+      "branchId",
     ] as const;
     const currentValue = (field: (typeof editable)[number]) =>
       field === "priority"
@@ -2650,12 +3193,22 @@ export class LogisticsService {
     return order;
   }
 
-  async listOrders(actorId: string, merchantId: string): Promise<Order[]> {
+  async listOrders(
+    actorId: string,
+    merchantId: string,
+    options: { branchId?: string } = {},
+  ): Promise<Order[]> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
-    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    let orders = await this.repo.listOrdersByMerchant(merchantId);
     if (actor.role === "driver") {
       const driver = await this.repo.getDriverByUserId(actor.id);
-      return orders.filter((order) => order.driverId === driver?.id);
+      orders = orders.filter((order) => order.driverId === driver?.id);
+    }
+    if (options.branchId !== undefined) {
+      await this.requireBranchInMerchant(merchantId, options.branchId);
+      orders = orders.filter(
+        (order) => (order.branchId ?? null) === options.branchId,
+      );
     }
     return orders;
   }
@@ -4516,6 +5069,7 @@ export class LogisticsService {
       status?: OrderStatus;
       driverId?: string;
       zoneId?: string;
+      branchId?: string;
       priority?: OrderPriority;
     } = {},
   ): Promise<Page<Order>> {
@@ -4538,6 +5092,12 @@ export class LogisticsService {
     }
     if (options.zoneId !== undefined) {
       orders = orders.filter((order) => (order.zoneId ?? null) === options.zoneId);
+    }
+    if (options.branchId !== undefined) {
+      await this.requireBranchInMerchant(merchantId, options.branchId);
+      orders = orders.filter(
+        (order) => (order.branchId ?? null) === options.branchId,
+      );
     }
     if (options.priority !== undefined) {
       orders = orders.filter(
@@ -4627,12 +5187,13 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     date?: string,
+    options: { branchId?: string } = {},
   ): Promise<DailyReport> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
       throw new ForbiddenError("Only merchant manager/staff can read reports");
     }
-    return this.dailyReportInternal(merchantId, date);
+    return this.dailyReportInternal(merchantId, date, options.branchId);
   }
 
   /**
@@ -4644,6 +5205,7 @@ export class LogisticsService {
     merchantId: string,
     startMs: number,
     endMs: number,
+    branchId?: string,
   ) {
     const inWindow = (iso: string) => {
       const ms = Date.parse(iso);
@@ -4653,17 +5215,45 @@ export class LogisticsService {
     const sum = <T,>(rows: T[], pick: (row: T) => number) =>
       rows.reduce((total, row) => total + pick(row), 0);
 
-    const orders = await this.repo.listOrdersByMerchant(merchantId);
-    const events = await this.repo.listOrderEventsByMerchant(merchantId);
-    const collections =
-      await this.repo.listCodCollectionsByMerchant(merchantId);
-    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const allOrders = await this.repo.listOrdersByMerchant(merchantId);
+    // Wave 4 branch scope: order-linked records attribute through
+    // the order's branch. Handovers/adjustments are driver-level
+    // with no branch, so a branch report excludes them (zero)
+    // instead of allocating them by guesswork.
+    const branchOrderIds =
+      branchId === undefined
+        ? null
+        : new Set(
+            allOrders
+              .filter((order) => (order.branchId ?? null) === branchId)
+              .map((order) => order.id),
+          );
+    const orderInScope = (orderId: string) =>
+      branchOrderIds === null || branchOrderIds.has(orderId);
+    const orders = allOrders.filter((order) => orderInScope(order.id));
+    const events = (
+      await this.repo.listOrderEventsByMerchant(merchantId)
+    ).filter((event) => orderInScope(event.orderId));
+    const collections = (
+      await this.repo.listCodCollectionsByMerchant(merchantId)
+    ).filter((collection) => orderInScope(collection.orderId));
+    const handovers =
+      branchId === undefined
+        ? await this.repo.listCodHandoversByMerchant(merchantId)
+        : [];
     const adjustments =
-      await this.repo.listCashAdjustmentsByMerchant(merchantId);
-    const debtCollections =
-      await this.repo.listDebtCollectionsByMerchant(merchantId);
-    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
-    const returns = await this.repo.listOrderReturnsByMerchant(merchantId);
+      branchId === undefined
+        ? await this.repo.listCashAdjustmentsByMerchant(merchantId)
+        : [];
+    const debtCollections = (
+      await this.repo.listDebtCollectionsByMerchant(merchantId)
+    ).filter((entry) => orderInScope(entry.orderId));
+    const writeOffs = (
+      await this.repo.listDebtWriteOffsByMerchant(merchantId)
+    ).filter((entry) => orderInScope(entry.orderId));
+    const returns = (
+      await this.repo.listOrderReturnsByMerchant(merchantId)
+    ).filter((entry) => orderInScope(entry.orderId));
     const drivers = await this.repo.listDriversByMerchant(merchantId);
 
     const outcomeIds = (status: OrderStatus) =>
@@ -4852,8 +5442,12 @@ export class LogisticsService {
   private async dailyReportInternal(
     merchantId: string,
     dateInput?: string,
+    branchId?: string,
   ): Promise<DailyReport> {
     const merchant = await this.requireMerchant(merchantId);
+    if (branchId !== undefined) {
+      await this.requireBranchInMerchant(merchantId, branchId);
+    }
     const timezone = merchantTimezone(merchant);
     // Default: merchant-local today, never UTC today (G-14).
     const date = dateInput ?? localDateOf(this.now(), timezone);
@@ -4862,7 +5456,7 @@ export class LogisticsService {
     }
     const startMs = zonedMidnightUtcMs(date, timezone);
     const endMs = zonedMidnightUtcMs(addDaysToDateString(date, 1), timezone);
-    const agg = await this.reportAggregates(merchantId, startMs, endMs);
+    const agg = await this.reportAggregates(merchantId, startMs, endMs, branchId);
     const delivered = agg.deliveredIds.size;
     const failed = agg.failedIds.size;
     const returned = agg.returnedIds.size;
@@ -4871,6 +5465,7 @@ export class LogisticsService {
       merchantId,
       date,
       timezone,
+      branchId: branchId ?? null,
       ordersCreated: agg.orders.filter((order) =>
         agg.inWindow(order.createdAt),
       ).length,
@@ -6572,6 +7167,28 @@ export class LogisticsService {
     if (existing) {
       return existing;
     }
+    // Wave 4 period lock: system auto-creation (subscription
+    // refresh) also refuses a new invoice intersecting a closed
+    // period. No actor exists on that path, so the refusal itself
+    // is the record; explicit admin creates are audited in
+    // generateInvoice before reaching here.
+    const closedIntersecting = await this.closedPeriodIntersecting(
+      subscription.merchantId,
+      input.periodStart,
+      input.periodEnd,
+    );
+    if (closedIntersecting) {
+      throw new DomainError(
+        "FINANCIAL_PERIOD_CLOSED",
+        `Invoice period ${input.periodStart} to ${input.periodEnd} ` +
+          `intersects closed financial period ` +
+          `${closedIntersecting.periodStart} to ` +
+          `${closedIntersecting.periodEnd}`,
+        {
+          messageAr: "فترة الفاتورة تتقاطع مع فترة مالية مغلقة.",
+        },
+      );
+    }
     // No overlapping billing periods per merchant (G-29): a
     // non-void invoice whose [periodStart, periodEnd) intersects
     // the requested period blocks creation. Adjacent periods
@@ -6661,6 +7278,134 @@ export class LogisticsService {
     return invoice;
   }
 
+  // ---- Wave 4: invoice locking under financial period close --------
+  // An invoice whose [periodStart, periodEnd) intersects a closed
+  // financial period (S-052) cannot be created, issued, paid,
+  // voided, or credit-noted. The check runs outside the mutation
+  // transaction so a blocked attempt is itself audit-logged and the
+  // audit survives the refusal; reopening the period (audited, with
+  // reason) is the only way through. Adjacent periods (invoice end
+  // == close start, or vice versa) do not intersect.
+
+  private async closedPeriodIntersecting(
+    merchantId: string,
+    periodStart: string,
+    periodEnd: string,
+  ): Promise<FinancialPeriodClose | null> {
+    const closes =
+      await this.repo.listFinancialPeriodClosesByMerchant(merchantId);
+    return (
+      closes.find(
+        (close) =>
+          close.status === "closed" &&
+          Date.parse(periodStart) < Date.parse(close.periodEnd) &&
+          Date.parse(close.periodStart) < Date.parse(periodEnd),
+      ) ?? null
+    );
+  }
+
+  private async assertInvoicePeriodOpen(
+    actorId: string,
+    merchantId: string,
+    periodStart: string,
+    periodEnd: string,
+    operation: string,
+    invoiceNumber: string | null,
+  ): Promise<void> {
+    const closed = await this.closedPeriodIntersecting(
+      merchantId,
+      periodStart,
+      periodEnd,
+    );
+    if (!closed) return;
+    await this.recordAudit({
+      merchantId,
+      actorId,
+      action: "invoice_period_lock_blocked",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note:
+        `${operation} blocked: invoice period ${periodStart} to ` +
+        `${periodEnd} intersects closed period ${closed.periodStart} ` +
+        `to ${closed.periodEnd}` +
+        (invoiceNumber ? ` (${invoiceNumber})` : ""),
+      at: this.now(),
+    });
+    throw new DomainError(
+      "FINANCIAL_PERIOD_CLOSED",
+      `Invoice period ${periodStart} to ${periodEnd} intersects ` +
+        `closed financial period ${closed.periodStart} to ` +
+        `${closed.periodEnd}; reopen it with a reason first`,
+      {
+        messageAr: "فترة الفاتورة تتقاطع مع فترة مالية مغلقة.",
+        details: {
+          closedPeriodStart: closed.periodStart,
+          closedPeriodEnd: closed.periodEnd,
+        },
+      },
+    );
+  }
+
+  /** Period-lock gate shared by the invoice mutation wrappers. */
+  private async assertInvoiceUnlocked(
+    actorId: string,
+    invoiceId: string,
+    operation: string,
+  ): Promise<void> {
+    await this.requirePlatformAdmin(actorId);
+    const invoice = await this.requireInvoice(invoiceId);
+    await this.assertInvoicePeriodOpen(
+      actorId,
+      invoice.merchantId,
+      invoice.periodStart,
+      invoice.periodEnd,
+      operation,
+      invoice.number,
+    );
+  }
+
+  async issueInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+    await this.assertInvoiceUnlocked(actorId, invoiceId, "issue");
+    return this.repo.transaction(() =>
+      this.issueInvoiceInternal(actorId, invoiceId),
+    );
+  }
+
+  async recordInvoicePayment(
+    actorId: string,
+    invoiceId: string,
+    input: {
+      method?: string;
+      reference?: string | null;
+      note?: string | null;
+      amountMinor?: number;
+    } = {},
+  ): Promise<Invoice> {
+    await this.assertInvoiceUnlocked(actorId, invoiceId, "pay");
+    return this.repo.transaction(() =>
+      this.recordInvoicePaymentInternal(actorId, invoiceId, input),
+    );
+  }
+
+  async voidInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+    await this.assertInvoiceUnlocked(actorId, invoiceId, "void");
+    return this.repo.transaction(() =>
+      this.voidInvoiceInternal(actorId, invoiceId),
+    );
+  }
+
+  async createCreditNote(
+    actorId: string,
+    invoiceId: string,
+    input: { amountMinor: number; reason: string },
+  ): Promise<{ creditNote: CreditNote; invoice: Invoice }> {
+    await this.assertInvoiceUnlocked(actorId, invoiceId, "credit-note");
+    return this.repo.transaction(() =>
+      this.createCreditNoteInternal(actorId, invoiceId, input),
+    );
+  }
+
   /**
    * Admin: generate the invoice for the merchant's current period
    * (or an explicit period). Idempotent per period: a second call
@@ -6690,6 +7435,15 @@ export class LogisticsService {
     ) {
       throw new ValidationError("Invoice period end must be after start");
     }
+    // Wave 4 period lock (audited on block, before any write).
+    await this.assertInvoicePeriodOpen(
+      actor.id,
+      merchantId,
+      periodStart,
+      periodEnd,
+      "create",
+      null,
+    );
     // Invoice + audit commit together (G-02); the refresh above
     // already committed as its own system transition.
     return this.repo.transaction(async () => {
@@ -6712,7 +7466,7 @@ export class LogisticsService {
     });
   }
 
-  async issueInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+  private async issueInvoiceInternal(actorId: string, invoiceId: string): Promise<Invoice> {
     const actor = await this.requirePlatformAdmin(actorId);
     const invoice = await this.requireInvoice(invoiceId);
     if (invoice.status !== "draft") {
@@ -6751,7 +7505,7 @@ export class LogisticsService {
    * Overpayment is rejected. Fully paying the current period's
    * invoice moves a past_due subscription back to active.
    */
-  async recordInvoicePayment(
+  private async recordInvoicePaymentInternal(
     actorId: string,
     invoiceId: string,
     input: {
@@ -6875,7 +7629,7 @@ export class LogisticsService {
     return updated;
   }
 
-  async voidInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
+  private async voidInvoiceInternal(actorId: string, invoiceId: string): Promise<Invoice> {
     const actor = await this.requirePlatformAdmin(actorId);
     const invoice = await this.requireInvoice(invoiceId);
     if (invoice.status === "paid") {
@@ -7013,7 +7767,7 @@ export class LogisticsService {
    * balance immediately (G-29). Append-only; never exceeds the
    * balance; covering the balance settles the invoice as paid.
    */
-  async createCreditNote(
+  private async createCreditNoteInternal(
     actorId: string,
     invoiceId: string,
     input: { amountMinor: number; reason: string },
@@ -7321,6 +8075,7 @@ export class LogisticsService {
       users: await this.repo.listUsersByMerchant(merchantId),
       drivers: await this.repo.listDriversByMerchant(merchantId),
       zones: await this.repo.listZonesByMerchant(merchantId),
+      branches: await this.repo.listBranchesByMerchant(merchantId),
       // Tracking tokens and confirmation-code hashes are secrets
       // and never leave in an export.
       orders: orders.map(
@@ -7386,8 +8141,11 @@ export class LogisticsService {
    * any remaining notification payloads past retention, and stale
    * driver locations. Pending outbox rows are never deleted (only
    * secret-scrubbed once past retention). Money, audit, and order
-   * records are never purged. Auth tokens/sessions live in the
-   * API auth store, not this repository (authTokensPurged = 0).
+   * records are never purged. Wave 4: expired password-reset /
+   * email-verification tokens are purged through the injected auth
+   * store hook (merchant-scoped by that merchant's user ids);
+   * without a hook the count stays an honest 0 and
+   * authTokenPurgeConfigured is false.
    */
   async runRetentionPurge(
     actorId: string,
@@ -7490,6 +8248,24 @@ export class LogisticsService {
         if (!dryRun) await this.repo.deleteWebhookDelivery(delivery.id);
       }
     }
+    let authTokensByPurpose = { passwordReset: 0, emailVerification: 0 };
+    const authTokenPurgeConfigured = this.authTokenRetention !== null;
+    if (this.authTokenRetention) {
+      const userIds =
+        merchantId === undefined
+          ? null
+          : (await this.repo.listUsersByMerchant(merchantId)).map(
+              (user) => user.id,
+            );
+      authTokensByPurpose = await this.authTokenRetention({
+        dryRun,
+        nowMs,
+        userIds,
+      });
+    }
+    const authTokensPurged =
+      authTokensByPurpose.passwordReset +
+      authTokensByPurpose.emailVerification;
     const result: RetentionPurgeResult = {
       dryRun,
       merchantId: merchantId ?? null,
@@ -7498,7 +8274,9 @@ export class LogisticsService {
       notificationSecretsScrubbed,
       driverLocationsDeleted,
       webhookDeliveriesDeleted,
-      authTokensPurged: 0,
+      authTokensPurged,
+      authTokensByPurpose,
+      authTokenPurgeConfigured,
       protectedRecordsPurged: 0,
     };
     if (!dryRun) {
@@ -7513,7 +8291,8 @@ export class LogisticsService {
           `notifications=${notificationsDeleted} ` +
           `secretsScrubbed=${notificationSecretsScrubbed} ` +
           `locations=${driverLocationsDeleted} ` +
-          `webhookDeliveries=${webhookDeliveriesDeleted}`,
+          `webhookDeliveries=${webhookDeliveriesDeleted} ` +
+          `authTokens=${authTokensPurged}`,
         at,
       });
     }
@@ -7837,9 +8616,13 @@ export class LogisticsService {
     return this.requireOrderByExternalRef(apiKey.merchantId, externalRef);
   }
 
-  async apiDailyReport(apiKey: ApiKey, date?: string): Promise<DailyReport> {
+  async apiDailyReport(
+    apiKey: ApiKey,
+    date?: string,
+    branchId?: string,
+  ): Promise<DailyReport> {
     await this.requireMerchantForApiKey(apiKey.merchantId);
-    return this.dailyReportInternal(apiKey.merchantId, date);
+    return this.dailyReportInternal(apiKey.merchantId, date, branchId);
   }
 
   /** Dashboard lookup by the merchant's own store reference. */
@@ -9285,6 +10068,977 @@ export class LogisticsService {
     }
   }
 
+  // ---- Wave 4: operations intelligence (manager-only, read-only) ----
+
+  /**
+   * Route sequencing suggestion: nearest-neighbor + 2-opt over
+   * dropoff coordinates. NEVER assigns or mutates an order — the
+   * manager applies (or ignores) the suggestion through the normal
+   * assignment flow, which re-checks capacity and zones.
+   *
+   * Candidate set: explicit orderIds, else a driver's assigned
+   * non-terminal orders (source "driver"), else unassigned orders.
+   * With source "unassigned" plus a driverId, that driver is the
+   * prospective assignee for capacity/zone checks. Orders without
+   * dropoff coordinates are listed separately, never placed by
+   * guesswork. Distances are haversine estimates, not road routes.
+   */
+  async suggestRouteSequence(
+    actorId: string,
+    merchantId: string,
+    input: {
+      driverId?: string | null;
+      source?: "driver" | "unassigned";
+      orderIds?: string[];
+      startLocation?: GeoPoint | null;
+      maxStops?: number;
+    } = {},
+  ): Promise<RouteSuggestion> {
+    await this.requireMerchantManager(actorId, merchantId);
+    if (
+      input.source !== undefined &&
+      input.source !== "driver" &&
+      input.source !== "unassigned"
+    ) {
+      throw new ValidationError('source must be "driver" or "unassigned"');
+    }
+    if (
+      input.maxStops !== undefined &&
+      (!Number.isInteger(input.maxStops) ||
+        input.maxStops < 1 ||
+        input.maxStops > 500)
+    ) {
+      throw new ValidationError("maxStops must be an integer 1-500");
+    }
+    const driver = input.driverId
+      ? await this.requireDriverInMerchant(merchantId, input.driverId)
+      : null;
+    const allOrders = await this.repo.listOrdersByMerchant(merchantId);
+    const source: RouteSuggestion["source"] =
+      input.orderIds !== undefined
+        ? "explicit"
+        : (input.source ?? (driver ? "driver" : "unassigned"));
+    if (source === "driver" && !driver) {
+      throw new ValidationError(
+        'driverId is required when source is "driver"',
+      );
+    }
+    let candidates: Order[];
+    if (source === "explicit") {
+      const orderIds = input.orderIds ?? [];
+      if (
+        !Array.isArray(orderIds) ||
+        orderIds.length === 0 ||
+        orderIds.length > 500 ||
+        new Set(orderIds).size !== orderIds.length
+      ) {
+        throw new ValidationError(
+          "orderIds must be 1-500 unique order ids",
+        );
+      }
+      candidates = [];
+      for (const orderId of orderIds) {
+        candidates.push(await this.requireOrderInMerchant(merchantId, orderId));
+      }
+    } else if (source === "driver") {
+      candidates = allOrders.filter(
+        (order) => order.driverId === driver!.id,
+      );
+    } else {
+      candidates = allOrders.filter((order) => order.driverId === null);
+    }
+
+    const terminal = new Set(["delivered", "returned", "cancelled"]);
+    const excluded: RouteSuggestion["excluded"] = [];
+    const withoutCoordinates: RouteSuggestion["withoutCoordinates"] = [];
+    const routable: Order[] = [];
+    const driverZones = driver?.zoneIds ?? [];
+    for (const order of candidates) {
+      const ref = {
+        orderId: order.id,
+        orderNumber: order.orderNumber ?? null,
+      };
+      if (terminal.has(order.status)) {
+        excluded.push({ ...ref, reason: "terminal_status" });
+        continue;
+      }
+      if (
+        source === "explicit" &&
+        driver &&
+        order.driverId !== null &&
+        order.driverId !== driver.id
+      ) {
+        excluded.push({ ...ref, reason: "assigned_to_other_driver" });
+        continue;
+      }
+      if (
+        driver &&
+        driverZones.length > 0 &&
+        order.zoneId != null &&
+        !driverZones.includes(order.zoneId)
+      ) {
+        excluded.push({ ...ref, reason: "zone_incompatible" });
+        continue;
+      }
+      if (!order.dropoffLocation || !isValidGeoPoint(order.dropoffLocation)) {
+        withoutCoordinates.push(ref);
+        continue;
+      }
+      routable.push(order);
+    }
+
+    const activeOrders = driver
+      ? allOrders.filter(
+          (order) =>
+            order.driverId === driver.id &&
+            ACTIVE_ORDER_STATUSES.includes(order.status),
+        ).length
+      : 0;
+    let limitApplied: number | null = input.maxStops ?? null;
+    if (driver && driver.maxActiveOrders != null) {
+      // Own assigned stops already occupy capacity; prospective
+      // (unassigned/explicit-unassigned) stops fit in what remains.
+      const ownStopsOnly =
+        source === "driver" ||
+        (source === "explicit" &&
+          candidates.length > 0 &&
+          candidates.every((order) => order.driverId === driver.id));
+      const capacityLimit = ownStopsOnly
+        ? driver.maxActiveOrders
+        : Math.max(0, driver.maxActiveOrders - activeOrders);
+      limitApplied =
+        limitApplied === null
+          ? capacityLimit
+          : Math.min(limitApplied, capacityLimit);
+    }
+
+    const startLocation =
+      input.startLocation !== undefined && input.startLocation !== null
+        ? optionalGeoPoint(input.startLocation, "startLocation")
+        : driver
+          ? await this.repo
+              .getDriverLocation(driver.id)
+              .then((location) =>
+                location && location.merchantId === merchantId
+                  ? { lat: location.lat, lng: location.lng }
+                  : null,
+              )
+          : null;
+    const sequenced = sequenceRoute(
+      routable.map((order) => ({
+        orderId: order.id,
+        orderNumber: order.orderNumber ?? null,
+        location: order.dropoffLocation as GeoPoint,
+      })),
+      startLocation,
+    );
+    const orderById = new Map(routable.map((order) => [order.id, order]));
+    const kept =
+      limitApplied === null
+        ? sequenced.stops
+        : sequenced.stops.slice(0, limitApplied);
+    const deferred =
+      limitApplied === null ? [] : sequenced.stops.slice(limitApplied);
+    // Recompute legs for the kept prefix (truncation only drops the
+    // tail, so kept legs/cumulative are already exact).
+    const totalDistanceMeters =
+      kept.length === 0
+        ? 0
+        : kept[kept.length - 1].cumulativeDistanceMeters;
+    return {
+      merchantId,
+      driverId: driver?.id ?? null,
+      source,
+      suggestionOnly: true,
+      startLocation,
+      stops: kept.map((stop) => ({
+        sequence: stop.sequence,
+        orderId: stop.orderId,
+        orderNumber: stop.orderNumber,
+        location: stop.location,
+        zoneId: orderById.get(stop.orderId)?.zoneId ?? null,
+        branchId: orderById.get(stop.orderId)?.branchId ?? null,
+        legDistanceMeters: stop.legDistanceMeters,
+        cumulativeDistanceMeters: stop.cumulativeDistanceMeters,
+      })),
+      totalDistanceMeters,
+      nearestNeighborDistanceMeters:
+        sequenced.nearestNeighborDistanceMeters,
+      improvementMeters: sequenced.improvementMeters,
+      withoutCoordinates,
+      excluded,
+      deferredOverCapacity: deferred.map((stop) => ({
+        orderId: stop.orderId,
+        orderNumber: stop.orderNumber,
+      })),
+      capacity: {
+        maxActiveOrders: driver?.maxActiveOrders ?? null,
+        activeOrders,
+        limitApplied,
+      },
+      generatedAt: this.now(),
+    };
+  }
+
+  /**
+   * Cash anomaly flags per driver over [from, to): frequent partial
+   * collections, repeated/large shortage adjustments, and high
+   * cumulative cash outstanding. Thresholds are configurable
+   * proposal defaults; a flag prompts review, nothing is sanctioned
+   * or mutated. Defaults to the last 30 days.
+   */
+  async cashAnomalyReport(
+    actorId: string,
+    merchantId: string,
+    input: {
+      from?: string;
+      to?: string;
+      thresholds?: Partial<CashAnomalyThresholds>;
+    } = {},
+  ): Promise<CashAnomalyReport> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const to = input.to
+      ? requireTimestamp(input.to, "to")
+      : this.now();
+    const from = input.from
+      ? requireTimestamp(input.from, "from")
+      : new Date(Date.parse(to) - 30 * 86_400_000).toISOString();
+    if (Date.parse(from) >= Date.parse(to)) {
+      throw new ValidationError("from must be before to");
+    }
+    const thresholds = resolveCashAnomalyThresholds(input.thresholds);
+    const inPeriod = (iso: string) =>
+      Date.parse(iso) >= Date.parse(from) && Date.parse(iso) < Date.parse(to);
+    const throughEnd = (iso: string) => Date.parse(iso) < Date.parse(to);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const adjustments =
+      await this.repo.listCashAdjustmentsByMerchant(merchantId);
+    const debtByDriver = (
+      await this.repo.listDebtCollectionsByMerchant(merchantId)
+    ).filter((entry) => entry.collectedBy === "driver");
+    const sum = <T,>(rows: T[], pick: (row: T) => number) =>
+      rows.reduce((total, row) => total + pick(row), 0);
+
+    const rows: CashAnomalyDriver[] = drivers.map((driver) => {
+      const ownCollections = collections.filter(
+        (c) => c.driverId === driver.id && inPeriod(c.at),
+      );
+      const ownAdjustments = adjustments.filter(
+        (a) => a.driverId === driver.id && inPeriod(a.at),
+      );
+      const shortages = ownAdjustments.filter(
+        (a) => a.kind === "discrepancy_shortage",
+      );
+      const ownHandovers = handovers.filter(
+        (h) => h.driverId === driver.id && inPeriod(h.at),
+      );
+      const partialCollections = ownCollections.filter(
+        (c) => c.partial,
+      ).length;
+      const partialRate =
+        ownCollections.length === 0
+          ? 0
+          : partialCollections / ownCollections.length;
+      const shortageMinor = sum(shortages, (a) => a.magnitudeMinor);
+      const outstandingMinor =
+        sum(
+          collections.filter(
+            (c) => c.driverId === driver.id && throughEnd(c.at),
+          ),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter(
+            (c) => c.driverId === driver.id && throughEnd(c.at),
+          ),
+          (c) => c.amountMinor,
+        ) -
+        sum(
+          handovers.filter(
+            (h) => h.driverId === driver.id && throughEnd(h.at),
+          ),
+          (h) => h.amountMinor,
+        ) +
+        sum(
+          adjustments.filter(
+            (a) => a.driverId === driver.id && throughEnd(a.at),
+          ),
+          (a) => a.amountMinor,
+        );
+      const flags: CashAnomalyDriver["flags"] = [];
+      if (
+        ownCollections.length >= thresholds.minCollections &&
+        partialRate >= thresholds.partialRateThreshold &&
+        partialCollections > 0
+      ) {
+        flags.push({
+          type: "frequent_partial_collection",
+          detail:
+            `${partialCollections}/${ownCollections.length} partial ` +
+            `collections (rate ${partialRate.toFixed(2)} >= ` +
+            `${thresholds.partialRateThreshold})`,
+        });
+      }
+      if (
+        shortages.length >= thresholds.shortageCountThreshold &&
+        shortages.length > 0
+      ) {
+        flags.push({
+          type: "repeated_shortage",
+          detail:
+            `${shortages.length} shortage adjustments >= ` +
+            `${thresholds.shortageCountThreshold}`,
+        });
+      }
+      if (
+        shortageMinor >= thresholds.shortageMinorThreshold &&
+        shortageMinor > 0
+      ) {
+        flags.push({
+          type: "large_shortage_total",
+          detail:
+            `shortage total ${shortageMinor} minor >= ` +
+            `${thresholds.shortageMinorThreshold}`,
+        });
+      }
+      if (outstandingMinor > thresholds.outstandingMinorThreshold) {
+        flags.push({
+          type: "high_outstanding",
+          detail:
+            `cash outstanding ${outstandingMinor} minor > ` +
+            `${thresholds.outstandingMinorThreshold}`,
+        });
+      }
+      return {
+        driverId: driver.id,
+        driverName: driver.name,
+        collections: ownCollections.length,
+        collectedMinor: sum(ownCollections, (c) => c.collectedMinor),
+        expectedMinor: sum(ownCollections, (c) => c.expectedMinor),
+        partialCollections,
+        partialRate,
+        partialOutstandingMinor: sum(
+          ownCollections,
+          (c) => c.outstandingMinor,
+        ),
+        shortageAdjustments: shortages.length,
+        shortageMinor,
+        adjustmentsMinor: sum(ownAdjustments, (a) => a.amountMinor),
+        handovers: ownHandovers.length,
+        handedOverMinor: sum(ownHandovers, (h) => h.amountMinor),
+        disputedHandovers: ownHandovers.filter(
+          (h) => handoverAckStatus(h) === "disputed",
+        ).length,
+        outstandingMinor,
+        flags,
+      };
+    });
+    return {
+      merchantId,
+      from,
+      to,
+      thresholds,
+      thresholdsAreProposal: true,
+      drivers: rows,
+      flaggedDrivers: rows.filter((row) => row.flags.length > 0).length,
+    };
+  }
+
+  /**
+   * Daily reconciliation for one merchant-local day (manager only):
+   * collections, handovers, adjustments, debt movements, delivery
+   * fees, and driver earnings, with the zero-difference equation
+   * computed explicitly plus integrity checks that catch
+   * inconsistent records (collection expected != collected +
+   * outstanding, adjustment sign contradicting its kind, negative
+   * closing cash/debt) instead of assuming balance.
+   */
+  async dailyReconciliation(
+    actorId: string,
+    merchantId: string,
+    dateInput?: string,
+  ): Promise<DailyReconciliation> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    const timezone = merchantTimezone(merchant);
+    const date = dateInput ?? localDateOf(this.now(), timezone);
+    if (!isRealCalendarDate(date)) {
+      throw new ValidationError("date must be a real YYYY-MM-DD date");
+    }
+    const startMs = zonedMidnightUtcMs(date, timezone);
+    const endMs = zonedMidnightUtcMs(addDaysToDateString(date, 1), timezone);
+    const before = (iso: string) => Date.parse(iso) < startMs;
+    const inDay = (iso: string) => {
+      const ms = Date.parse(iso);
+      return ms >= startMs && ms < endMs;
+    };
+    const throughDay = (iso: string) => Date.parse(iso) < endMs;
+    const sum = <T,>(rows: T[], pick: (row: T) => number) =>
+      rows.reduce((total, row) => total + pick(row), 0);
+
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const adjustments =
+      await this.repo.listCashAdjustmentsByMerchant(merchantId);
+    const debtCollections =
+      await this.repo.listDebtCollectionsByMerchant(merchantId);
+    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
+    const earnings =
+      await this.repo.listDriverEarningsByMerchant(merchantId);
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const debtByDriver = debtCollections.filter(
+      (entry) => entry.collectedBy === "driver",
+    );
+    const debtDirect = debtCollections.filter(
+      (entry) => entry.collectedBy === "manager",
+    );
+
+    const driverCash = (when: (iso: string) => boolean, driverId?: string) =>
+      sum(
+        collections.filter(
+          (c) => when(c.at) && (driverId === undefined || c.driverId === driverId),
+        ),
+        (c) => c.collectedMinor,
+      ) +
+      sum(
+        debtByDriver.filter(
+          (c) => when(c.at) && (driverId === undefined || c.driverId === driverId),
+        ),
+        (c) => c.amountMinor,
+      ) -
+      sum(
+        handovers.filter(
+          (h) => when(h.at) && (driverId === undefined || h.driverId === driverId),
+        ),
+        (h) => h.amountMinor,
+      ) +
+      sum(
+        adjustments.filter(
+          (a) => when(a.at) && (driverId === undefined || a.driverId === driverId),
+        ),
+        (a) => a.amountMinor,
+      );
+
+    const openingDriverCashMinor = driverCash(before);
+    const closingDriverCashMinor = driverCash(throughDay);
+    const collectionsMinor = sum(
+      collections.filter((c) => inDay(c.at)),
+      (c) => c.collectedMinor,
+    );
+    const expectedCollectionsMinor = sum(
+      collections.filter((c) => inDay(c.at)),
+      (c) => c.expectedMinor,
+    );
+    const partialOutstandingCreatedMinor = sum(
+      collections.filter((c) => inDay(c.at)),
+      (c) => c.outstandingMinor,
+    );
+    const debtCollectedByDriverMinor = sum(
+      debtByDriver.filter((c) => inDay(c.at)),
+      (c) => c.amountMinor,
+    );
+    const debtCollectedDirectMinor = sum(
+      debtDirect.filter((c) => inDay(c.at)),
+      (c) => c.amountMinor,
+    );
+    const debtWrittenOffMinor = sum(
+      writeOffs.filter((w) => inDay(w.at)),
+      (w) => w.amountMinor,
+    );
+    const handoversMinor = sum(
+      handovers.filter((h) => inDay(h.at)),
+      (h) => h.amountMinor,
+    );
+    const adjustmentsMinor = sum(
+      adjustments.filter((a) => inDay(a.at)),
+      (a) => a.amountMinor,
+    );
+    const customerDebt = (when: (iso: string) => boolean) =>
+      sum(collections.filter((c) => when(c.at)), (c) => c.outstandingMinor) -
+      sum(debtCollections.filter((c) => when(c.at)), (c) => c.amountMinor) -
+      sum(writeOffs.filter((w) => when(w.at)), (w) => w.amountMinor);
+    const openingCustomerDebtMinor = customerDebt(before);
+    const closingCustomerDebtMinor = customerDebt(throughDay);
+
+    const deliveredOrderIds = new Set(
+      events
+        .filter((event) => event.toStatus === "delivered" && inDay(event.at))
+        .map((event) => event.orderId),
+    );
+    const deliveryFeesMinor = sum(
+      orders.filter((order) => deliveredOrderIds.has(order.id)),
+      (order) => order.deliveryFee?.amountMinor ?? 0,
+    );
+    const driverEarningsMinor = sum(
+      earnings.filter((earning) => inDay(earning.at)),
+      (earning) => earning.amountMinor,
+    );
+
+    const inflowsMinor = collectionsMinor + debtCollectedByDriverMinor;
+    const differenceMinor =
+      openingDriverCashMinor +
+      inflowsMinor -
+      handoversMinor +
+      adjustmentsMinor -
+      closingDriverCashMinor;
+
+    // Integrity checks against independently stated expectations.
+    const expectedSignedAdjustment = (a: CashAdjustment) =>
+      a.kind === "discrepancy_shortage"
+        ? -a.magnitudeMinor
+        : a.kind === "correction"
+          ? a.amountMinor
+          : a.magnitudeMinor;
+    const dayAdjustments = adjustments.filter((a) => inDay(a.at));
+    const driverRows = drivers.map((driver) => ({
+      driverId: driver.id,
+      driverName: driver.name,
+      openingMinor: driverCash(before, driver.id),
+      collectedMinor:
+        sum(
+          collections.filter((c) => c.driverId === driver.id && inDay(c.at)),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter((c) => c.driverId === driver.id && inDay(c.at)),
+          (c) => c.amountMinor,
+        ),
+      handedOverMinor: sum(
+        handovers.filter((h) => h.driverId === driver.id && inDay(h.at)),
+        (h) => h.amountMinor,
+      ),
+      adjustmentsMinor: sum(
+        adjustments.filter((a) => a.driverId === driver.id && inDay(a.at)),
+        (a) => a.amountMinor,
+      ),
+      closingMinor: driverCash(throughDay, driver.id),
+    }));
+    const checks: ReconciliationCheck[] = [
+      {
+        key: "driver_cash_equation",
+        expectedMinor: closingDriverCashMinor,
+        actualMinor:
+          openingDriverCashMinor +
+          inflowsMinor -
+          handoversMinor +
+          adjustmentsMinor,
+        differenceMinor,
+        ok: differenceMinor === 0,
+      },
+      {
+        key: "collection_expected_identity",
+        expectedMinor: expectedCollectionsMinor,
+        actualMinor: collectionsMinor + partialOutstandingCreatedMinor,
+        differenceMinor:
+          expectedCollectionsMinor -
+          (collectionsMinor + partialOutstandingCreatedMinor),
+        ok:
+          expectedCollectionsMinor ===
+          collectionsMinor + partialOutstandingCreatedMinor,
+      },
+      {
+        key: "customer_debt_equation",
+        expectedMinor: closingCustomerDebtMinor,
+        actualMinor:
+          openingCustomerDebtMinor +
+          partialOutstandingCreatedMinor -
+          debtCollectedByDriverMinor -
+          debtCollectedDirectMinor -
+          debtWrittenOffMinor,
+        differenceMinor:
+          openingCustomerDebtMinor +
+          partialOutstandingCreatedMinor -
+          debtCollectedByDriverMinor -
+          debtCollectedDirectMinor -
+          debtWrittenOffMinor -
+          closingCustomerDebtMinor,
+        ok:
+          openingCustomerDebtMinor +
+            partialOutstandingCreatedMinor -
+            debtCollectedByDriverMinor -
+            debtCollectedDirectMinor -
+            debtWrittenOffMinor ===
+          closingCustomerDebtMinor,
+      },
+      {
+        key: "adjustment_sign_consistency",
+        expectedMinor: sum(dayAdjustments, expectedSignedAdjustment),
+        actualMinor: adjustmentsMinor,
+        differenceMinor:
+          adjustmentsMinor - sum(dayAdjustments, expectedSignedAdjustment),
+        ok:
+          adjustmentsMinor ===
+          sum(dayAdjustments, expectedSignedAdjustment),
+      },
+      {
+        key: "closing_cash_non_negative",
+        expectedMinor: 0,
+        actualMinor: Math.min(
+          closingDriverCashMinor,
+          ...driverRows.map((row) => row.closingMinor),
+        ),
+        differenceMinor: Math.min(
+          0,
+          closingDriverCashMinor,
+          ...driverRows.map((row) => row.closingMinor),
+        ),
+        ok:
+          closingDriverCashMinor >= 0 &&
+          driverRows.every((row) => row.closingMinor >= 0),
+      },
+      {
+        key: "closing_debt_non_negative",
+        expectedMinor: 0,
+        actualMinor: closingCustomerDebtMinor,
+        differenceMinor: Math.min(0, closingCustomerDebtMinor),
+        ok: closingCustomerDebtMinor >= 0,
+      },
+    ];
+    return {
+      merchantId,
+      date,
+      timezone,
+      openingDriverCashMinor,
+      collectionsMinor,
+      expectedCollectionsMinor,
+      partialOutstandingCreatedMinor,
+      debtCollectedByDriverMinor,
+      debtCollectedDirectMinor,
+      debtWrittenOffMinor,
+      handoversMinor,
+      adjustmentsMinor,
+      closingDriverCashMinor,
+      openingCustomerDebtMinor,
+      closingCustomerDebtMinor,
+      deliveryFeesMinor,
+      driverEarningsMinor,
+      equation: {
+        openingMinor: openingDriverCashMinor,
+        inflowsMinor,
+        handoversMinor,
+        adjustmentsMinor,
+        closingMinor: closingDriverCashMinor,
+        differenceMinor,
+      },
+      checks,
+      balanced: checks.every((check) => check.ok),
+      drivers: driverRows,
+    };
+  }
+
+  /**
+   * Accounting journal export (manager only): balanced debit/credit
+   * entries for collections (incl. partial receivable), debt
+   * collections/write-offs, handovers, adjustments, driver
+   * earnings, and delivery fees over [from, to) — or one
+   * merchant-local `date`. Every entry balances by construction and
+   * is re-proved in buildJournal; totals are exact minor units.
+   */
+  async accountingJournal(
+    actorId: string,
+    merchantId: string,
+    input: { from?: string; to?: string; date?: string } = {},
+  ): Promise<AccountingJournal> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    const timezone = merchantTimezone(merchant);
+    let from: string;
+    let to: string;
+    if (input.date !== undefined) {
+      if (!isRealCalendarDate(input.date)) {
+        throw new ValidationError("date must be a real YYYY-MM-DD date");
+      }
+      from = new Date(
+        zonedMidnightUtcMs(input.date, timezone),
+      ).toISOString();
+      to = new Date(
+        zonedMidnightUtcMs(addDaysToDateString(input.date, 1), timezone),
+      ).toISOString();
+    } else {
+      to = input.to ? requireTimestamp(input.to, "to") : this.now();
+      from = input.from
+        ? requireTimestamp(input.from, "from")
+        : new Date(
+            zonedMidnightUtcMs(
+              localDateOf(to, timezone),
+              timezone,
+            ),
+          ).toISOString();
+    }
+    if (Date.parse(from) >= Date.parse(to)) {
+      throw new ValidationError("from must be before to");
+    }
+    const inPeriod = (iso: string) =>
+      Date.parse(iso) >= Date.parse(from) && Date.parse(iso) < Date.parse(to);
+    const policy = await this.repo.getPricingPolicyByMerchant(merchantId);
+    const currency = policy?.currency ?? "SAR";
+
+    const inputs: JournalEntryInput[] = [];
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    for (const collection of collections.filter((c) => inPeriod(c.at))) {
+      const lines: JournalEntryInput["lines"] = [];
+      if (collection.collectedMinor > 0) {
+        lines.push({
+          account: "driverCash",
+          debitMinor: collection.collectedMinor,
+          creditMinor: 0,
+          driverId: collection.driverId,
+          orderId: collection.orderId,
+        });
+      }
+      if (collection.outstandingMinor > 0) {
+        lines.push({
+          account: "customerReceivable",
+          debitMinor: collection.outstandingMinor,
+          creditMinor: 0,
+          driverId: collection.driverId,
+          orderId: collection.orderId,
+        });
+      }
+      const total = collection.collectedMinor + collection.outstandingMinor;
+      if (total === 0) continue;
+      lines.push({
+        account: "merchantCodPayable",
+        debitMinor: 0,
+        creditMinor: total,
+        driverId: collection.driverId,
+        orderId: collection.orderId,
+      });
+      inputs.push({
+        at: collection.at,
+        sourceType: "cod_collection",
+        sourceId: collection.id,
+        memo: collection.partial
+          ? "COD partial collection at delivery"
+          : "COD collection at delivery",
+        lines,
+      });
+    }
+    const debtCollections =
+      await this.repo.listDebtCollectionsByMerchant(merchantId);
+    for (const entry of debtCollections.filter((c) => inPeriod(c.at))) {
+      inputs.push({
+        at: entry.at,
+        sourceType: "debt_collection",
+        sourceId: entry.id,
+        memo:
+          entry.collectedBy === "driver"
+            ? "Customer debt collected by driver"
+            : "Customer debt paid directly to merchant",
+        lines: [
+          {
+            account:
+              entry.collectedBy === "driver" ? "driverCash" : "merchantCash",
+            debitMinor: entry.amountMinor,
+            creditMinor: 0,
+            driverId: entry.driverId,
+            orderId: entry.orderId,
+          },
+          {
+            account: "customerReceivable",
+            debitMinor: 0,
+            creditMinor: entry.amountMinor,
+            driverId: entry.driverId,
+            orderId: entry.orderId,
+          },
+        ],
+      });
+    }
+    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
+    for (const entry of writeOffs.filter((w) => inPeriod(w.at))) {
+      inputs.push({
+        at: entry.at,
+        sourceType: "debt_write_off",
+        sourceId: entry.id,
+        memo: `Customer debt written off: ${entry.reason}`,
+        lines: [
+          {
+            account: "badDebtExpense",
+            debitMinor: entry.amountMinor,
+            creditMinor: 0,
+            orderId: entry.orderId,
+          },
+          {
+            account: "customerReceivable",
+            debitMinor: 0,
+            creditMinor: entry.amountMinor,
+            orderId: entry.orderId,
+          },
+        ],
+      });
+    }
+    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    for (const handover of handovers.filter((h) => inPeriod(h.at))) {
+      if (handover.amountMinor === 0) continue;
+      inputs.push({
+        at: handover.at,
+        sourceType: "cod_handover",
+        sourceId: handover.id,
+        memo: "Driver cash handover to merchant",
+        lines: [
+          {
+            account: "merchantCash",
+            debitMinor: handover.amountMinor,
+            creditMinor: 0,
+            driverId: handover.driverId,
+          },
+          {
+            account: "driverCash",
+            debitMinor: 0,
+            creditMinor: handover.amountMinor,
+            driverId: handover.driverId,
+          },
+        ],
+      });
+    }
+    const adjustments =
+      await this.repo.listCashAdjustmentsByMerchant(merchantId);
+    for (const adjustment of adjustments.filter((a) => inPeriod(a.at))) {
+      const magnitude = Math.abs(adjustment.amountMinor);
+      if (magnitude === 0) continue;
+      const positive = adjustment.amountMinor > 0;
+      inputs.push({
+        at: adjustment.at,
+        sourceType: "cash_adjustment",
+        sourceId: adjustment.id,
+        memo: `Cash adjustment (${adjustment.kind}): ${adjustment.reason}`,
+        lines: [
+          {
+            account: positive ? "driverCash" : "cashAdjustmentClearing",
+            debitMinor: magnitude,
+            creditMinor: 0,
+            driverId: adjustment.driverId,
+          },
+          {
+            account: positive ? "cashAdjustmentClearing" : "driverCash",
+            debitMinor: 0,
+            creditMinor: magnitude,
+            driverId: adjustment.driverId,
+          },
+        ],
+      });
+    }
+    const earnings =
+      await this.repo.listDriverEarningsByMerchant(merchantId);
+    for (const earning of earnings.filter((e) => inPeriod(e.at))) {
+      if (earning.amountMinor === 0) continue;
+      inputs.push({
+        at: earning.at,
+        sourceType: "driver_earning",
+        sourceId: earning.id,
+        memo: `Driver earning (${earning.kind})`,
+        lines: [
+          {
+            account: "driverPayExpense",
+            debitMinor: earning.amountMinor,
+            creditMinor: 0,
+            driverId: earning.driverId,
+            orderId: earning.orderId,
+          },
+          {
+            account: "driverPayPayable",
+            debitMinor: 0,
+            creditMinor: earning.amountMinor,
+            driverId: earning.driverId,
+            orderId: earning.orderId,
+          },
+        ],
+      });
+    }
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    const deliveredAt = new Map<string, string>();
+    for (const event of events) {
+      if (event.toStatus === "delivered" && inPeriod(event.at)) {
+        const previous = deliveredAt.get(event.orderId);
+        if (!previous || event.at < previous) {
+          deliveredAt.set(event.orderId, event.at);
+        }
+      }
+    }
+    for (const order of orders) {
+      const at = deliveredAt.get(order.id);
+      const fee = order.deliveryFee?.amountMinor ?? 0;
+      if (!at || fee === 0) continue;
+      inputs.push({
+        at,
+        sourceType: "delivery_fee",
+        sourceId: order.id,
+        memo: "Delivery fee on delivered order",
+        lines: [
+          {
+            account: "deliveryFeeReceivable",
+            debitMinor: fee,
+            creditMinor: 0,
+            driverId: order.driverId,
+            orderId: order.id,
+          },
+          {
+            account: "deliveryFeeRevenue",
+            debitMinor: 0,
+            creditMinor: fee,
+            driverId: order.driverId,
+            orderId: order.id,
+          },
+        ],
+      });
+    }
+
+    const entries = buildJournal(inputs);
+    const debitMinor = entries.reduce(
+      (sum, entry) => sum + entry.debitMinor,
+      0,
+    );
+    const creditMinor = entries.reduce(
+      (sum, entry) => sum + entry.creditMinor,
+      0,
+    );
+    const csv = toCsv(
+      [
+        "entryId", "date", "accountCode", "accountName", "debitMinor",
+        "creditMinor", "currency", "memo", "sourceType", "sourceId",
+        "driverId", "orderId",
+      ],
+      entries.flatMap((entry) =>
+        entry.lines.map((line) => [
+          entry.entryId,
+          entry.at,
+          line.accountCode,
+          line.accountName,
+          line.debitMinor,
+          line.creditMinor,
+          currency,
+          entry.memo,
+          entry.sourceType,
+          entry.sourceId,
+          line.driverId,
+          line.orderId,
+        ]),
+      ),
+    );
+    return {
+      merchantId,
+      from,
+      to,
+      currency,
+      accountsAreProposal: true,
+      entries,
+      totals: {
+        debitMinor,
+        creditMinor,
+        differenceMinor: debitMinor - creditMinor,
+      },
+      csv,
+    };
+  }
+
   // ---- Wave 3: merchant self-service subscription (S-062) -------------
 
   /** Manager changes own plan (same no-proration rule as admin). */
@@ -9630,6 +11384,7 @@ function validateScheduling(input: CreateOrderInput) {
     priority,
     slaDueAt: optionalTimestamp(input.slaDueAt, "slaDueAt"),
     zoneId: optionalText(input.zoneId, "zoneId", 128),
+    branchId: optionalText(input.branchId, "branchId", 128),
   };
 }
 

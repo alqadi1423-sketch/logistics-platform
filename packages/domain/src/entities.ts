@@ -512,6 +512,13 @@ export interface Order {
   /** Delivery zone; null/absent = unzoned (any driver may take it). */
   zoneId?: string | null;
   /**
+   * Merchant branch the order belongs to (Wave 4). Null/absent on
+   * pre-Wave-4 orders and orders created without a branch; money
+   * records stay driver-scoped, so branch reports attribute cash
+   * through the order where a record references one.
+   */
+  branchId?: string | null;
+  /**
    * Delivery-fee quote snapshot at creation (Wave 3, G-33): frozen
    * even if the merchant later changes pricing policy. Null/absent
    * when pricing was disabled or on pre-Wave-3 orders. The fee is
@@ -884,7 +891,12 @@ export type AuditAction =
   | "refund_failed"
   | "feature_flag_updated"
   | "financial_period_closed"
-  | "financial_period_reopened";
+  | "financial_period_reopened"
+  // Wave 4: branches + invoice period-lock blocks.
+  | "branch_created"
+  | "branch_updated"
+  | "branch_deleted"
+  | "invoice_period_lock_blocked";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -1305,4 +1317,28 @@ export interface FinancialPeriodClose {
   reopenedBy: string | null;
   reopenedAt: string | null;
   reopenReason: string | null;
+}
+
+// ---- Wave 4: merchant branches ----------------------------------------
+
+/**
+ * A physical branch of one merchant (Wave 4). Orders may reference
+ * a branch; existing orders without one stay valid (branchId null).
+ * Deleting a branch referenced by orders is refused by the service
+ * (deactivate instead), so historical orders never dangle.
+ */
+export interface MerchantBranch {
+  id: string;
+  merchantId: string;
+  name: string;
+  /** Optional merchant-chosen code, unique per merchant when set. */
+  code: string | null;
+  address: string | null;
+  city: string | null;
+  phone: string | null;
+  /** Optional WGS84 coordinates (route-suggestion start point). */
+  location?: GeoPoint | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
 }

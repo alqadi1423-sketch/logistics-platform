@@ -2143,3 +2143,259 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
+  # ---- Wave 4: branches, labels/scan, operations intelligence ----
+  # Invoice create/issue/pay/void/credit-note additionally return
+  # 409 FINANCIAL_PERIOD_CLOSED when the invoice period intersects
+  # a closed financial period (blocked attempts are audit-logged).
+  # Retention purge also purges expired password-reset/email-
+  # verification tokens (authTokensPurged + authTokensByPurpose)
+  # and terminal webhook delivery logs past retention.
+  # Orders list and daily report accept ?branchId= (tenant-scoped);
+  # order creation/edit accept branchId.
+  /merchants/{merchantId}/branches:
+    post:
+      summary: Create merchant branch (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                code: { type: [string, "null"] }
+                address: { type: [string, "null"] }
+                city: { type: [string, "null"] }
+                phone: { type: [string, "null"] }
+                location:
+                  type: [object, "null"]
+                  properties:
+                    lat: { type: number }
+                    lng: { type: number }
+      responses:
+        "201": { description: "{branch}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    get:
+      summary: List merchant branches (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{branches}" }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/branches/{branchId}:
+    get:
+      summary: Get merchant branch (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: branchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{branch}" }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      summary: Update merchant branch incl. active flag (manager only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: branchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{branch}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    delete:
+      summary: Delete unreferenced branch (manager only; referenced branches must be deactivated)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: branchId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{ok: true}" }
+        "400": { description: Branch referenced by orders }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/label:
+    get:
+      summary: Printable order label with Code 128-B barcode SVG of the order number (manager/staff)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "{label: {orderNumber, barcodeText, barcodeSvg, customerName, dropoffAddress, branchName, codAmountMinor}}" }
+        "400": { description: Order has no order number }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/by-order-number/{orderNumber}:
+    get:
+      summary: Scan lookup by order number (tenant-scoped; driver sees own assigned only)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: orderNumber
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        "200": { description: "{order}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant/visibility) }
+        "404": { description: Not found for this merchant }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/operations/route-suggestion:
+    post:
+      summary: Route sequencing suggestion, nearest-neighbor + 2-opt (manager only; never assigns or mutates)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                driverId: { type: [string, "null"] }
+                source: { type: string, enum: [driver, unassigned] }
+                orderIds:
+                  type: array
+                  items: { type: string }
+                startLocation:
+                  type: [object, "null"]
+                  properties:
+                    lat: { type: number }
+                    lng: { type: number }
+                maxStops: { type: integer, minimum: 1, maximum: 500 }
+      responses:
+        "200": { description: "{suggestion: {stops, totalDistanceMeters, withoutCoordinates, excluded, deferredOverCapacity, capacity}}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/operations/cash-anomalies:
+    get:
+      summary: Cash anomaly flags per driver (manager only; proposal thresholds, configurable)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: minCollections
+          in: query
+          schema: { type: integer }
+        - name: partialRateThreshold
+          in: query
+          schema: { type: number }
+        - name: shortageCountThreshold
+          in: query
+          schema: { type: integer }
+        - name: shortageMinorThreshold
+          in: query
+          schema: { type: integer }
+        - name: outstandingMinorThreshold
+          in: query
+          schema: { type: integer }
+      responses:
+        "200": { description: "{report: {thresholds, thresholdsAreProposal, drivers, flaggedDrivers}}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/operations/reconciliation:
+    get:
+      summary: Daily reconciliation with explicit zero-difference equation (manager only, merchant timezone)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200": { description: "{reconciliation: {equation, checks, balanced, drivers}}" }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/operations/accounting-journal.csv:
+    get:
+      summary: Balanced debit/credit accounting journal CSV (manager only; format=json for JSON)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, json] }
+      responses:
+        "200":
+          description: Journal CSV (or {journal} with format=json); every entry balanced, totals equal
+          content:
+            text/csv:
+              schema: { type: string }
+            application/json:
+              schema: { type: object }
+        "400": { description: Validation error }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }

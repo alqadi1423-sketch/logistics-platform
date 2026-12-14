@@ -50,6 +50,24 @@ function setAuthTab(which) {
 $("tabLogin").onclick = () => setAuthTab("login");
 $("tabSignup").onclick = () => setAuthTab("signup");
 
+/* Login, asking for the second factor when the account has MFA on
+   (the server answers MFA_REQUIRED; the code may be a TOTP code or
+   a one-time recovery code). */
+async function loginWithMfa(body) {
+  try {
+    return await api("POST", "/login", body);
+  } catch (err) {
+    if (err.code !== "MFA_REQUIRED" && err.code !== "MFA_INVALID") throw err;
+    const code = await promptDialog({
+      title: "التحقق بخطوتين",
+      label: "رمز تطبيق المصادقة (أو رمز استرداد)",
+      placeholder: "123456",
+      confirmText: "دخول",
+    });
+    if (!code) throw new Error("أُلغي الدخول؛ يلزم رمز التحقق بخطوتين.");
+    return api("POST", "/login", { ...body, totpCode: code });
+  }
+}
 async function afterLogin(user) {
   me = user;
   toast("أهلًا " + me.name + ".");
@@ -63,7 +81,7 @@ $("loginForm").onsubmit = async (e) => {
   if (!$("loginPassword").value) return fieldError("loginPassword", "أدخل كلمة المرور.");
   await busy($("passwordLoginBtn"), async () => {
     try {
-      const data = await api("POST", "/login",
+      const data = await loginWithMfa(
         { email, password: $("loginPassword").value });
       await afterLogin(data.user);
     } catch (err) { toast(err.message, false); }
@@ -74,7 +92,7 @@ $("loginBtn").onclick = async () => {
   if (!key) return fieldError("accessKey", "الصق مفتاح الوصول.");
   await busy($("loginBtn"), async () => {
     try {
-      const data = await api("POST", "/login", { accessKey: key });
+      const data = await loginWithMfa({ accessKey: key });
       await afterLogin(data.user);
     } catch (err) { toast(err.message, false); }
   });
@@ -938,6 +956,7 @@ function openHandover(driverId) {
       return fieldError("hoAmount",
         "المبلغ أكبر من المستحق على المندوب (" + money(outstanding) + ").");
     }
+    const note = $("hoNote").value.trim() || null;
     const partial = amountMinor < outstanding;
     if (partial && !await confirmDialog({
       title: "استلام جزئي؟",
@@ -949,7 +968,7 @@ function openHandover(driverId) {
       try {
         await api("POST",
           mp("/drivers/" + encodeURIComponent(driverId) + "/handovers"),
-          { amountMinor, note: $("hoNote").value.trim() || null });
+          { amountMinor, note });
         closeModal();
         toast("استُلم " + money(amountMinor) + " من " + d.name + ".");
         await reload();
@@ -1023,18 +1042,58 @@ function renderCash() {
         icon("download") + "تصدير التسويات CSV</button>" : "") +
     "</div>" +
     '<div class="card"><div class="table-wrap">' +
-    (sortedHandovers.length
+    (!isManager()
+      ? emptyState({ icon: "shield", title: "سجل التسليم للمدير فقط",
+          body: "تفاصيل تسليمات النقد وإقرارات المناديب يراها مدير المتجر؛ " +
+            "تظهر لك الإجماليات أعلاه وديون العملاء أدناه." })
+      : sortedHandovers.length
       ? "<table><thead><tr><th>المندوب</th><th>المبلغ</th><th>الوقت</th>" +
-        "<th>ملاحظة</th></tr></thead><tbody>" +
+        "<th>إقرار المندوب</th><th>ملاحظة</th><th></th></tr></thead><tbody>" +
         sortedHandovers.slice(0, 50).map((h) =>
           "<tr><td>" + esc(driverName(h.driverId)) + "</td>" +
           '<td class="money">' + money(h.amountMinor) + "</td>" +
           "<td>" + esc(when(h.at)) + "</td>" +
-          "<td>" + esc(h.note || "—") + "</td></tr>").join("") +
+          "<td>" + ackChip(h) +
+          (h.ackStatus === "disputed" && h.disputeReason
+            ? '<div class="cell-sub">السبب: ' + esc(h.disputeReason) + "</div>"
+            : "") +
+          (h.disputeResolutionNote
+            ? '<div class="cell-sub">حلّ النزاع: ' +
+              esc(h.disputeResolutionNote) + "</div>" : "") +
+          "</td>" +
+          "<td>" + esc(h.note || "—") + "</td>" +
+          '<td><span class="row-actions">' +
+          (h.ackStatus === "disputed"
+            ? '<button class="btn secondary sm" data-resolve-dispute="' +
+              esc(h.id) + '">حلّ النزاع</button>' : "") +
+          '<button class="btn ghost sm" data-reverse-handover="' +
+          esc(h.id) + '">عكس</button></span></td></tr>').join("") +
         "</tbody></table>"
       : emptyState({ icon: "cash", title: "لا تسليمات نقد بعد",
-          body: "عند استلام نقد من مندوب سيُسجل هنا ولا يُعدَّل." })) +
-    "</div></div>";
+          body: "عند استلام نقد من مندوب سيُسجل هنا ولا يُعدَّل، " +
+            "وسيُطلب من المندوب الإقرار به أو الاعتراض عليه بسبب." })) +
+    "</div></div>" +
+    /* customer debts (manager/staff read; manager acts) */
+    '<div class="section-title"><h2>ديون العملاء (تحصيل جزئي)</h2>' +
+    '<div class="spacer"></div>' +
+    '<label class="check-row"><input type="checkbox" id="debtsShowAll">' +
+    "إظهار المسوّاة والمشطوبة</label></div>" +
+    '<div class="card"><div class="table-wrap" id="debtsBody">' +
+    skeletonRows(3) + "</div></div>" +
+    (isManager()
+      ? /* cash adjustments ledger */
+        '<div class="section-title"><h2>قيود تسوية النقد</h2>' +
+        '<div class="spacer"></div>' +
+        '<button class="btn secondary sm" id="addAdjustmentBtn">' +
+        icon("plus") + "قيد تسوية جديد</button></div>" +
+        '<div class="card"><div class="table-wrap" id="adjustmentsBody">' +
+        skeletonRows(3) + "</div></div>" +
+        /* financial periods */
+        '<div class="section-title"><h2>الفترات المالية</h2></div>' +
+        '<div id="periodsBody">' + skeletonRows(3) + "</div>"
+      : '<div class="banner info u6">' + icon("shield") +
+        "<div>قيود تسوية النقد وإغلاق الفترات المالية من صلاحيات " +
+        "مدير المتجر.</div></div>");
   root.querySelectorAll("[data-handover]").forEach((b) => {
     b.onclick = () => openHandover(b.getAttribute("data-handover"));
   });
@@ -1052,6 +1111,21 @@ function renderCash() {
   });
   const exp = $("exportSettlements");
   if (exp) exp.onclick = () => downloadCsv("/export/settlements.csv", "settlements.csv");
+  root.querySelectorAll("[data-resolve-dispute]").forEach((b) => {
+    b.onclick = () => resolveHandoverDispute(
+      handovers.find((h) => h.id === b.getAttribute("data-resolve-dispute")));
+  });
+  root.querySelectorAll("[data-reverse-handover]").forEach((b) => {
+    b.onclick = () => openHandoverReverse(
+      handovers.find((h) => h.id === b.getAttribute("data-reverse-handover")));
+  });
+  $("debtsShowAll").onchange = loadDebtsSection;
+  loadDebtsSection();
+  if (isManager()) {
+    $("addAdjustmentBtn").onclick = () => openCashAdjustment();
+    loadAdjustmentsSection();
+    loadPeriodsSection();
+  }
 }
 async function downloadCsv(suffix, filename) {
   try {
@@ -1094,7 +1168,19 @@ async function renderReports() {
         '<button class="btn secondary" id="weeklyBtn">عرض</button></div>' +
         '<p class="muted u43">سبعة أيام من التاريخ المختار: ' +
         "نتائج التسليم، أزمنة التوصيل، النقد، وأسباب التعذر.</p>" +
-        '<div id="weeklyOut">' + skeletonRows(3) + "</div></div>"
+        '<div id="weeklyOut">' + skeletonRows(3) + "</div></div>" +
+        '<div class="card card-pad u6">' +
+        '<div class="toolbar u4"><h3>كشف أجور مندوب</h3>' +
+        "<div class='spacer'></div>" +
+        '<select id="payDriver" class="u49" aria-label="المندوب">' +
+        drivers.map((d) => '<option value="' + esc(d.id) + '">' +
+          esc(d.name) + "</option>").join("") + "</select>" +
+        '<input type="date" id="payFrom" class="u49" aria-label="من تاريخ">' +
+        '<input type="date" id="payTo" class="u49" aria-label="إلى تاريخ">' +
+        '<button class="btn secondary" id="payBtn">عرض الكشف</button></div>' +
+        '<p class="muted u43">أجر التسليم والعمولة والمحاولات المتعذرة ' +
+        "والمرتجعات كما سُجلت لحظة حدوثها، بسياسة التسعير السارية وقتها.</p>" +
+        '<div id="payOut">' + skeletonRows(3) + "</div></div>"
       : "");
   const loadDaily = async () => {
     const out = $("reportOut");
@@ -1191,6 +1277,7 @@ async function renderReports() {
     };
     $("weeklyBtn").onclick = loadWeekly;
     loadWeekly();
+    wirePayStatement();
     $("exportOrders").onclick = () =>
       downloadCsv("/export/orders.csv", "orders.csv");
     $("importFile").onchange = async (e) => {
@@ -1590,7 +1677,17 @@ async function renderSettings() {
       ' aria-label="تنبيهات المتجر"><span class="track"></span></span></div>' +
       '<div class="modal-actions"><button class="btn lg" type="submit" id="saveSettingsBtn">' +
       "حفظ الإعدادات</button></div>" +
-      "</div></form>";
+      "</div></form>" +
+      '<div class="section-title"><h2>مناطق التوصيل</h2>' +
+      '<div class="spacer"></div>' +
+      '<button class="btn secondary sm" id="addZoneBtn">' + icon("plus") +
+      "منطقة جديدة</button></div>" +
+      '<div class="card"><div class="table-wrap" id="zonesBody">' +
+      skeletonRows(3) + "</div></div>" +
+      '<div class="section-title"><h2>سياسة التسعير وأجور المناديب</h2></div>' +
+      '<div id="pricingBody">' + skeletonRows(4) + "</div>" +
+      '<div class="section-title"><h2>سجل التدقيق</h2></div>' +
+      '<div id="auditBody"></div>';
     $("settingsForm").onsubmit = async (e) => {
       e.preventDefault();
       await busy($("saveSettingsBtn"), async () => {
@@ -1611,6 +1708,10 @@ async function renderSettings() {
         } catch (err) { toast(err.message, false); }
       });
     };
+    $("addZoneBtn").onclick = () => openZoneDialog(null);
+    loadZonesSection();
+    loadPricingSection();
+    renderAuditSection();
   } catch (err) {
     viewError(err, renderSettings);
   }
@@ -1653,7 +1754,8 @@ function renderAccount() {
         '<button class="btn secondary block" data-account-nav="settings">' +
         icon("gear") + "إعدادات المتجر</button></div>"
       : "") +
-    "</div>";
+    "</div>" +
+    '<div id="mfaSection" class="u6">' + skeletonRows(2) + "</div>";
   root.querySelectorAll("[data-account-nav]").forEach((b) => {
     b.onclick = () => go(b.getAttribute("data-account-nav"));
   });
@@ -1690,6 +1792,7 @@ function renderAccount() {
       } catch (err) { toast(err.message, false); }
     });
   };
+  loadMfaSection();
 }
 function renderPlatform() {
   const root = $("viewRoot");
@@ -1752,6 +1855,908 @@ function renderPlatform() {
           body: "مفتاح وصول المدير. سلّمه له الآن عبر قناة آمنة — لن يظهر مجددًا.",
           secret: data.accessKey,
         });
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
+/* ================= wave-3 wiring: zones, pricing, pay, cash
+   adjustments, customer debts, periods, MFA, audit verify ======= */
+const riyalsToMinor = (v) => Math.round(parseFloat(v || "0") * 100);
+const minorToRiyals = (m) => (Number(m || 0) / 100).toFixed(2);
+const dateStr = (d) => d.getFullYear() + "-" +
+  String(d.getMonth() + 1).padStart(2, "0") + "-" +
+  String(d.getDate()).padStart(2, "0");
+const monthStartStr = () => {
+  const d = new Date();
+  return dateStr(new Date(d.getFullYear(), d.getMonth(), 1));
+};
+/* [from, to] picked dates -> API [from, to) timestamps, local days. */
+const rangeIso = (from, to) => ({
+  from: new Date(from + "T00:00:00").toISOString(),
+  to: new Date(new Date(to + "T00:00:00").getTime() + 86400000).toISOString(),
+});
+function sectionError(el, err, retry) {
+  el.innerHTML = errorState(err.message);
+  wireRetry(el, retry);
+}
+const ACK_AR = { pending: "بانتظار إقرار المندوب",
+  acknowledged: "أقرّها المندوب", disputed: "اعترض عليها المندوب" };
+const ACK_CLASS = { pending: "new", acknowledged: "done",
+  disputed: "problem" };
+const ackChip = (h) => {
+  const status = h.ackStatus || "pending";
+  return '<span class="chip ' + (ACK_CLASS[status] || "neutral") + '">' +
+    esc(ACK_AR[status] || status) + "</span>";
+};
+const ADJ_KIND_AR = {
+  discrepancy_shortage: "عجز عند التسليم",
+  discrepancy_overage: "زيادة عند التسليم",
+  reversal: "عكس تسليم نقد",
+  correction: "تصحيح قيد",
+};
+const EARN_KIND_AR = { delivery: "تسليم",
+  failed_attempt: "محاولة تعذّرت", return: "إرجاع" };
+
+/* ---------- customer debts ---------- */
+async function loadDebtsSection() {
+  const el = $("debtsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const showAll = $("debtsShowAll") && $("debtsShowAll").checked;
+    const { debts } = await api("GET",
+      mp("/customer-debts") + (showAll ? "?onlyOutstanding=false" : ""));
+    el.innerHTML = debts.length
+      ? "<table><thead><tr><th>العميل</th><th>المندوب</th>" +
+        "<th>الدين الأصلي</th><th>حُصّل لاحقًا</th><th>شُطب</th>" +
+        "<th>المتبقي</th><th>منذ</th><th></th></tr></thead><tbody>" +
+        debts.map((d, i) =>
+          "<tr><td><span class='cell-main'>" + esc(d.customerName) +
+          "</span><div class='cell-sub ltr'>" + esc(d.customerPhone) +
+          "</div></td>" +
+          "<td>" + esc(driverName(d.driverId)) + "</td>" +
+          '<td class="num">' + money(d.originalDebtMinor) + "</td>" +
+          '<td class="num">' + money(d.debtCollectedMinor) + "</td>" +
+          '<td class="num">' + money(d.writtenOffMinor) + "</td>" +
+          '<td class="money">' + (d.outstandingMinor > 0
+            ? money(d.outstandingMinor)
+            : '<span class="muted">مسوّى</span>') + "</td>" +
+          "<td>" + esc(dateOnly(d.at)) + "</td>" +
+          '<td><span class="row-actions">' +
+          (isManager() && d.outstandingMinor > 0
+            ? '<button class="btn sm" data-debt-collect="' + i +
+              '">تسجيل تحصيل</button>' +
+              '<button class="btn ghost sm" data-debt-writeoff="' + i +
+              '">شطب</button>' : "") +
+          "</span></td></tr>").join("") + "</tbody></table>"
+      : emptyState({ icon: "cash", title: "لا ديون عملاء",
+          body: "حين يدفع عميل جزءًا فقط عند الاستلام يظهر الباقي هنا " +
+            "مستحقًا حتى يُحصَّل أو يُشطب بسبب." });
+    el.querySelectorAll("[data-debt-collect]").forEach((b) => {
+      b.onclick = () =>
+        openDebtCollect(debts[Number(b.getAttribute("data-debt-collect"))]);
+    });
+    el.querySelectorAll("[data-debt-writeoff]").forEach((b) => {
+      b.onclick = () =>
+        openDebtWriteOff(debts[Number(b.getAttribute("data-debt-writeoff"))]);
+    });
+  } catch (err) { sectionError(el, err, loadDebtsSection); }
+}
+function openDebtCollect(debt) {
+  const wrap = openModal(
+    "<h2>تحصيل دين " + esc(debt.customerName) + "</h2>" +
+    '<p class="muted u46">المتبقي على العميل <b>' +
+    money(debt.outstandingMinor) + "</b>.</p>" +
+    '<form id="debtCollectForm" novalidate>' +
+    '<div class="field"><label for="dcAmount">المبلغ المحصّل (ريال) *</label>' +
+    '<input id="dcAmount" type="number" min="0" step="0.01" value="' +
+    minorToRiyals(debt.outstandingMinor) + '"></div>' +
+    '<div class="field"><label for="dcBy">من استلم النقد؟</label>' +
+    '<select id="dcBy"><option value="manager">المتجر مباشرة</option>' +
+    '<option value="driver">مندوب (يبقى النقد بيده حتى يسلّمه)</option>' +
+    "</select></div>" +
+    '<div class="field hidden" id="dcDriverField">' +
+    '<label for="dcDriver">المندوب</label><select id="dcDriver">' +
+    drivers.map((d) => '<option value="' + esc(d.id) + '"' +
+      (d.id === debt.driverId ? " selected" : "") + ">" + esc(d.name) +
+      "</option>").join("") + "</select></div>" +
+    '<div class="field"><label for="dcNote">ملاحظة</label>' +
+    '<input id="dcNote" maxlength="300"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="dcSubmit">تسجيل التحصيل</button>' +
+    '<button class="btn secondary lg" type="button" id="dcCancel">إلغاء</button>' +
+    "</div></form>");
+  $("dcBy").onchange = () =>
+    $("dcDriverField").classList.toggle("hidden", $("dcBy").value !== "driver");
+  wrap.querySelector("#dcCancel").onclick = closeModal;
+  wrap.querySelector("#debtCollectForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const amountMinor = riyalsToMinor($("dcAmount").value);
+    if (!(amountMinor > 0)) {
+      return fieldError("dcAmount", "أدخل مبلغًا أكبر من صفر.");
+    }
+    if (amountMinor > debt.outstandingMinor) {
+      return fieldError("dcAmount",
+        "المبلغ أكبر من المتبقي (" + money(debt.outstandingMinor) + ").");
+    }
+    const collectedBy = $("dcBy").value;
+    await busy($("dcSubmit"), async () => {
+      try {
+        await api("POST",
+          mp("/orders/" + encodeURIComponent(debt.orderId) + "/debt-collections"),
+          { amountMinor, collectedBy,
+            driverId: collectedBy === "driver" ? $("dcDriver").value : null,
+            note: $("dcNote").value.trim() || null });
+        closeModal();
+        toast("سُجّل تحصيل " + money(amountMinor) + " من دين العميل.");
+        await reload();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+function openDebtWriteOff(debt) {
+  const wrap = openModal(
+    "<h2>شطب دين " + esc(debt.customerName) + "</h2>" +
+    '<p class="muted u46">المتبقي <b>' + money(debt.outstandingMinor) +
+    "</b>. الشطب قيد نهائي لا يُعدَّل؛ يبقى ظاهرًا في سجل الدين.</p>" +
+    '<form id="debtWriteOffForm" novalidate>' +
+    '<div class="field"><label for="dwAmount">مبلغ الشطب (ريال) *</label>' +
+    '<input id="dwAmount" type="number" min="0" step="0.01" value="' +
+    minorToRiyals(debt.outstandingMinor) + '"></div>' +
+    '<div class="field"><label for="dwReason">سبب الشطب *</label>' +
+    '<input id="dwReason" maxlength="300" placeholder="مثال: تعذّر الوصول للعميل بعد محاولات"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn danger lg" type="submit" id="dwSubmit">شطب المبلغ</button>' +
+    '<button class="btn secondary lg" type="button" id="dwCancel">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#dwCancel").onclick = closeModal;
+  wrap.querySelector("#debtWriteOffForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const amountMinor = riyalsToMinor($("dwAmount").value);
+    if (!(amountMinor > 0)) {
+      return fieldError("dwAmount", "أدخل مبلغًا أكبر من صفر.");
+    }
+    if (amountMinor > debt.outstandingMinor) {
+      return fieldError("dwAmount",
+        "المبلغ أكبر من المتبقي (" + money(debt.outstandingMinor) + ").");
+    }
+    const reason = $("dwReason").value.trim();
+    if (!reason) {
+      return fieldError("dwReason", "سبب الشطب مطلوب.");
+    }
+    if (!await confirmDialog({
+      title: "تأكيد شطب " + money(amountMinor) + "؟",
+      body: "سيُغلق هذا الجزء من دين " + debt.customerName +
+        " نهائيًا بسبب: " + reason,
+      confirmText: "نعم، اشطب", danger: true,
+    })) return;
+    await busy($("dwSubmit"), async () => {
+      try {
+        await api("POST",
+          mp("/orders/" + encodeURIComponent(debt.orderId) + "/debt-write-off"),
+          { amountMinor, reason });
+        closeModal();
+        toast("شُطب " + money(amountMinor) + " من دين العميل.");
+        await reload();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
+/* ---------- cash adjustments & handover dispute/reverse ---------- */
+async function loadAdjustmentsSection() {
+  const el = $("adjustmentsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { adjustments } = await api("GET", mp("/cash-adjustments"));
+    const sorted = [...adjustments].sort((a, b) =>
+      String(b.at).localeCompare(String(a.at)));
+    el.innerHTML = sorted.length
+      ? "<table><thead><tr><th>المندوب</th><th>النوع</th>" +
+        "<th>الأثر على المستحق</th><th>السبب</th><th>الوقت</th></tr></thead><tbody>" +
+        sorted.slice(0, 50).map((a) =>
+          "<tr><td>" + esc(driverName(a.driverId)) + "</td>" +
+          "<td>" + esc(ADJ_KIND_AR[a.kind] || a.kind) + "</td>" +
+          '<td class="money">' + (a.amountMinor > 0 ? "+" : "−") +
+          money(Math.abs(a.amountMinor)) + "</td>" +
+          "<td>" + esc(a.reason) +
+          (a.note ? '<div class="cell-sub">' + esc(a.note) + "</div>" : "") +
+          "</td><td>" + esc(when(a.at)) + "</td></tr>").join("") +
+        "</tbody></table>"
+      : emptyState({ icon: "file", title: "لا قيود تسوية بعد",
+          body: "العجز أو الزيادة عند تسليم النقد، وعكس تسليم خاطئ، " +
+            "تُسجل هنا قيودًا لا تُعدَّل بدل تعديل السجلات الأصلية." });
+  } catch (err) { sectionError(el, err, loadAdjustmentsSection); }
+}
+function openCashAdjustment() {
+  if (!drivers.length) {
+    toast("أضف مندوبًا أولًا.", false);
+    return;
+  }
+  const wrap = openModal(
+    "<h2>قيد تسوية نقد</h2>" +
+    '<p class="muted u46">قيد إضافي لا يعدّل السجلات الأصلية، ' +
+    "ويغيّر المستحق على المندوب فورًا.</p>" +
+    '<form id="adjForm" novalidate>' +
+    '<div class="field"><label for="adjDriver">المندوب</label>' +
+    '<select id="adjDriver">' +
+    drivers.map((d) => '<option value="' + esc(d.id) + '">' +
+      esc(d.name) + "</option>").join("") + "</select></div>" +
+    '<div class="field"><label for="adjKind">نوع القيد</label>' +
+    '<select id="adjKind">' +
+    Object.entries(ADJ_KIND_AR).map(([k, label]) =>
+      '<option value="' + k + '">' + esc(label) + "</option>").join("") +
+    "</select>" +
+    '<div class="hint" id="adjKindHint"></div></div>' +
+    '<div class="field hidden" id="adjHandoverField">' +
+    '<label for="adjHandover">تسليم النقد المعكوس</label>' +
+    '<select id="adjHandover">' +
+    handovers.map((h) => '<option value="' + esc(h.id) + '" data-driver="' +
+      esc(h.driverId) + '">' + esc(driverName(h.driverId)) + " — " +
+      money(h.amountMinor) + " — " + esc(dateOnly(h.at)) +
+      "</option>").join("") + "</select></div>" +
+    '<div class="field"><label for="adjAmount">المبلغ (ريال) *</label>' +
+    '<input id="adjAmount" type="number" step="0.01" placeholder="0.00"></div>' +
+    '<div class="field"><label for="adjReason">السبب *</label>' +
+    '<input id="adjReason" maxlength="300" placeholder="مثال: عدّ النقد أظهر نقصًا عند التسليم"></div>' +
+    '<div class="field"><label for="adjNote">ملاحظة</label>' +
+    '<input id="adjNote" maxlength="300"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="adjSubmit">تسجيل القيد</button>' +
+    '<button class="btn secondary lg" type="button" id="adjCancel">إلغاء</button>' +
+    "</div></form>");
+  const HINTS = {
+    discrepancy_shortage: "نقد ناقص عند التسليم: ينقص المستحق على المندوب بالمبلغ.",
+    discrepancy_overage: "نقد زائد بيد المندوب: يزيد المستحق عليه حتى يسلّمه.",
+    reversal: "يعكس تسليم نقد سُجل خطأً، كليًا أو جزئيًا، فيعود المبلغ مستحقًا على المندوب.",
+    correction: "تصحيح خطأ تسجيل: مبلغ موجب يزيد المستحق، وسالب ينقصه.",
+  };
+  const syncKind = () => {
+    const kind = $("adjKind").value;
+    $("adjKindHint").textContent = HINTS[kind] || "";
+    $("adjHandoverField").classList.toggle("hidden", kind !== "reversal");
+    if (kind === "reversal") {
+      const opt = $("adjHandover").selectedOptions[0];
+      if (opt) $("adjDriver").value = opt.getAttribute("data-driver");
+    }
+  };
+  $("adjKind").onchange = syncKind;
+  $("adjHandover").onchange = syncKind;
+  syncKind();
+  wrap.querySelector("#adjCancel").onclick = closeModal;
+  wrap.querySelector("#adjForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const kind = $("adjKind").value;
+    const amountMinor = riyalsToMinor($("adjAmount").value);
+    if (!amountMinor) return fieldError("adjAmount", "أدخل مبلغًا غير صفري.");
+    if (kind !== "correction" && amountMinor < 0) {
+      return fieldError("adjAmount",
+        "المبلغ موجب لهذا النوع؛ الاتجاه يحدده نوع القيد.");
+    }
+    if (!$("adjReason").value.trim()) {
+      return fieldError("adjReason", "سبب القيد مطلوب.");
+    }
+    if (kind === "reversal" && !$("adjHandover").value) {
+      return fieldError("adjHandover", "اختر تسليم النقد المراد عكسه.");
+    }
+    await busy($("adjSubmit"), async () => {
+      try {
+        await api("POST",
+          mp("/drivers/" + encodeURIComponent($("adjDriver").value) +
+            "/cash-adjustments"),
+          { kind, amountMinor, reason: $("adjReason").value.trim(),
+            note: $("adjNote").value.trim() || null,
+            handoverId: kind === "reversal" ? $("adjHandover").value : null });
+        closeModal();
+        toast("سُجّل قيد التسوية.");
+        await reload();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+async function resolveHandoverDispute(handover) {
+  if (!handover) return;
+  const note = await promptDialog({
+    title: "حلّ نزاع تسليم " + money(handover.amountMinor),
+    label: "ملاحظة الحل (تظهر في السجل)",
+    placeholder: "مثال: راجعنا العدّ مع المندوب واتفقنا على المبلغ",
+    confirmText: "حلّ النزاع", multiline: true,
+  });
+  if (!note) return;
+  try {
+    await api("POST",
+      mp("/handovers/" + encodeURIComponent(handover.id) + "/resolve-dispute"),
+      { resolutionNote: note });
+    toast("حُلّ النزاع وسُجلت ملاحظته.");
+    await reload();
+  } catch (err) { toast(err.message, false); }
+}
+function openHandoverReverse(handover) {
+  if (!handover) return;
+  const wrap = openModal(
+    "<h2>عكس تسليم نقد</h2>" +
+    '<p class="muted u46">تسليم ' + esc(driverName(handover.driverId)) +
+    " بمبلغ <b>" + money(handover.amountMinor) + "</b> بتاريخ " +
+    esc(dateOnly(handover.at)) +
+    ". العكس قيد جديد يعيد المبلغ مستحقًا على المندوب، ولا يمحو التسليم الأصلي.</p>" +
+    '<form id="revForm" novalidate>' +
+    '<div class="field"><label for="revAmount">مبلغ العكس (ريال) *</label>' +
+    '<input id="revAmount" type="number" min="0" step="0.01" value="' +
+    minorToRiyals(handover.amountMinor) + '"></div>' +
+    '<div class="field"><label for="revReason">السبب *</label>' +
+    '<input id="revReason" maxlength="300" placeholder="مثال: سُجل التسليم مرتين"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn danger lg" type="submit" id="revSubmit">عكس المبلغ</button>' +
+    '<button class="btn secondary lg" type="button" id="revCancel">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#revCancel").onclick = closeModal;
+  wrap.querySelector("#revForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const amountMinor = riyalsToMinor($("revAmount").value);
+    if (!(amountMinor > 0)) {
+      return fieldError("revAmount", "أدخل مبلغًا أكبر من صفر.");
+    }
+    if (amountMinor > handover.amountMinor) {
+      return fieldError("revAmount",
+        "العكس أكبر من مبلغ التسليم (" + money(handover.amountMinor) + ").");
+    }
+    if (!$("revReason").value.trim()) {
+      return fieldError("revReason", "سبب العكس مطلوب.");
+    }
+    await busy($("revSubmit"), async () => {
+      try {
+        await api("POST",
+          mp("/handovers/" + encodeURIComponent(handover.id) + "/reverse"),
+          { amountMinor, reason: $("revReason").value.trim() });
+        closeModal();
+        toast("عُكس " + money(amountMinor) + " من التسليم.");
+        await reload();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+
+/* ---------- financial periods ---------- */
+async function loadPeriodsSection() {
+  const el = $("periodsBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { periods } = await api("GET", mp("/financial-periods"));
+    const sorted = [...periods].sort((a, b) =>
+      String(b.periodStart).localeCompare(String(a.periodStart)));
+    el.innerHTML =
+      '<div class="card card-pad">' +
+      '<form id="periodCloseForm" novalidate><div class="form-grid">' +
+      '<div class="field"><label for="perStart">إغلاق من تاريخ</label>' +
+      '<input type="date" id="perStart" value="' + monthStartStr() + '"></div>' +
+      '<div class="field"><label for="perEnd">إلى تاريخ (شامل)</label>' +
+      '<input type="date" id="perEnd" value="' + dateStr(new Date()) + '"></div>' +
+      '<div class="field"><label for="perNote">ملاحظة</label>' +
+      '<input id="perNote" maxlength="300" placeholder="مثال: إغلاق شهر"></div>' +
+      "</div>" +
+      '<p class="muted u43">بعد الإغلاق تُرفض أي حركة نقد مؤرخة داخل ' +
+      "الفترة؛ التصحيح يكون بقيد في فترة مفتوحة أو بإعادة فتح الفترة بسبب.</p>" +
+      '<button class="btn" type="submit" id="perCloseBtn">إغلاق الفترة</button>' +
+      "</form></div>" +
+      '<div class="card u6"><div class="table-wrap">' +
+      (sorted.length
+        ? "<table><thead><tr><th>الفترة</th><th>الحالة</th><th>أُغلقت</th>" +
+          "<th>ملاحظة</th><th></th></tr></thead><tbody>" +
+          sorted.map((p, i) =>
+            "<tr><td>" + esc(dateOnly(p.periodStart)) + " — " +
+            esc(dateOnly(new Date(Date.parse(p.periodEnd) - 1).toISOString())) +
+            "</td><td>" +
+            (p.status === "closed"
+              ? '<span class="chip neutral">مغلقة</span>'
+              : '<span class="chip progress">أُعيد فتحها</span>') +
+            (p.reopenReason
+              ? '<div class="cell-sub">سبب الفتح: ' + esc(p.reopenReason) +
+                "</div>" : "") +
+            "</td><td>" + esc(when(p.closedAt)) + "</td>" +
+            "<td>" + esc(p.note || "—") + "</td>" +
+            "<td>" + (p.status === "closed"
+              ? '<button class="btn ghost sm" data-reopen-period="' + i +
+                '">إعادة فتح</button>' : "") + "</td></tr>").join("") +
+          "</tbody></table>"
+        : emptyState({ icon: "clock", title: "لا فترات مغلقة",
+            body: "أغلق فترة بعد مراجعة نقدها لتجميد حركاتها." })) +
+      "</div></div>";
+    el.querySelectorAll("[data-reopen-period]").forEach((b) => {
+      b.onclick = () =>
+        reopenPeriod(sorted[Number(b.getAttribute("data-reopen-period"))]);
+    });
+    $("periodCloseForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const start = $("perStart").value;
+      const end = $("perEnd").value;
+      if (!start) return fieldError("perStart", "اختر بداية الفترة.");
+      if (!end || end < start) {
+        return fieldError("perEnd", "نهاية الفترة قبل بدايتها.");
+      }
+      if (!await confirmDialog({
+        title: "إغلاق الفترة؟",
+        body: "من " + start + " إلى " + end +
+          " شاملًا. لن تُقبل حركات نقد مؤرخة داخلها بعد الإغلاق.",
+        confirmText: "إغلاق الفترة", danger: true,
+      })) return;
+      await busy($("perCloseBtn"), async () => {
+        try {
+          const range = rangeIso(start, end);
+          await api("POST", mp("/financial-periods/close"), {
+            periodStart: range.from, periodEnd: range.to,
+            note: $("perNote").value.trim() || null,
+          });
+          toast("أُغلقت الفترة المالية.");
+          loadPeriodsSection();
+        } catch (err) { toast(err.message, false); }
+      });
+    };
+  } catch (err) { sectionError(el, err, loadPeriodsSection); }
+}
+async function reopenPeriod(period) {
+  const reason = await promptDialog({
+    title: "إعادة فتح الفترة",
+    label: "سبب إعادة الفتح (يُسجل في التدقيق)",
+    placeholder: "مثال: قيد نقد سقط سهوًا من إغلاق الشهر",
+    confirmText: "إعادة الفتح", multiline: true,
+  });
+  if (!reason) return;
+  try {
+    await api("POST",
+      mp("/financial-periods/" + encodeURIComponent(period.id) + "/reopen"),
+      { reason });
+    toast("أُعيد فتح الفترة.");
+    loadPeriodsSection();
+  } catch (err) { toast(err.message, false); }
+}
+
+/* ---------- driver pay statement (merchant) ---------- */
+function statementHtml(st) {
+  const stat = (label, value) =>
+    '<div class="kpi"><span class="k-label">' + esc(label) + "</span>" +
+    '<span class="k-value u50">' + esc(value) + "</span></div>";
+  return '<div class="stat-grid">' +
+    stat("إجمالي الأجر", money(st.totalPayMinor)) +
+    stat("أجر التسليمات (" + num(st.deliveries) + ")",
+      money(st.deliveryPayMinor)) +
+    stat("عمولة التحصيل", money(st.commissionMinor)) +
+    stat("محاولات متعذرة (" + num(st.failedAttempts) + ")",
+      money(st.failedAttemptPayMinor)) +
+    stat("مرتجعات (" + num(st.returns) + ")", money(st.returnPayMinor)) +
+    stat("نقد حصّله", money(st.codCollectedMinor)) +
+    "</div>" +
+    (st.lines.length
+      ? "<table><thead><tr><th>النوع</th><th>الأجر</th><th>منه عمولة</th>" +
+        "<th>الوقت</th></tr></thead><tbody>" +
+        st.lines.map((l) =>
+          "<tr><td>" + esc(EARN_KIND_AR[l.kind] || l.kind) + "</td>" +
+          '<td class="money">' + money(l.amountMinor) + "</td>" +
+          '<td class="num">' + money(l.commissionMinor) + "</td>" +
+          "<td>" + esc(when(l.at)) + "</td></tr>").join("") +
+        "</tbody></table>"
+      : emptyState({ icon: "cash", title: "لا أجور في هذه الفترة",
+          body: "تُسجل الأجور عند التسليم أو التعذر أو الإرجاع " +
+            "إذا كانت سياسة التسعير مفعّلة." }));
+}
+function wirePayStatement() {
+  $("payFrom").value = monthStartStr();
+  $("payTo").value = dateStr(new Date());
+  const load = async () => {
+    const out = $("payOut");
+    if (!$("payDriver").value) {
+      out.innerHTML = emptyState({ icon: "truck", title: "لا مناديب بعد",
+          body: "أضف مندوبًا ليظهر كشف أجوره هنا." });
+      return;
+    }
+    if (!$("payFrom").value || !$("payTo").value ||
+        $("payTo").value < $("payFrom").value) {
+      out.innerHTML = errorState("اختر فترة صحيحة: النهاية بعد البداية.");
+      wireRetry(out, load);
+      return;
+    }
+    out.innerHTML = skeletonRows(3);
+    try {
+      const range = rangeIso($("payFrom").value, $("payTo").value);
+      const { statement } = await api("GET",
+        mp("/drivers/" + encodeURIComponent($("payDriver").value) +
+          "/pay-statement") +
+        "?from=" + encodeURIComponent(range.from) +
+        "&to=" + encodeURIComponent(range.to));
+      out.innerHTML = statementHtml(statement);
+    } catch (err) { sectionError(out, err, load); }
+  };
+  $("payBtn").onclick = load;
+  $("payDriver").onchange = load;
+  load();
+}
+
+/* ---------- zones ---------- */
+async function loadZonesSection() {
+  const el = $("zonesBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(3);
+  try {
+    const { zones } = await api("GET", mp("/zones"));
+    el.innerHTML = zones.length
+      ? "<table><thead><tr><th>المنطقة</th><th>الوصف</th><th>الحالة</th>" +
+        "<th></th></tr></thead><tbody>" +
+        zones.map((z, i) =>
+          "<tr><td><span class='cell-main'>" + esc(z.name) + "</span></td>" +
+          "<td>" + esc(z.description || "—") + "</td>" +
+          "<td>" + (z.active
+            ? '<span class="chip done">مفعّلة</span>'
+            : '<span class="chip neutral">معطّلة</span>') + "</td>" +
+          '<td><span class="row-actions">' +
+          '<button class="btn secondary sm" data-zone-edit="' + i +
+          '">تعديل</button>' +
+          '<button class="btn ghost sm" data-zone-delete="' + i +
+          '">حذف</button></span></td></tr>').join("") +
+        "</tbody></table>"
+      : emptyState({ icon: "nav", title: "لا مناطق بعد",
+          body: "المناطق تربط الطلبات والمناديب بأحياء أو مدن، " +
+            "ويمكن تسعير كل منطقة على حدة في سياسة التسعير." });
+    el.querySelectorAll("[data-zone-edit]").forEach((b) => {
+      b.onclick = () =>
+        openZoneDialog(zones[Number(b.getAttribute("data-zone-edit"))]);
+    });
+    el.querySelectorAll("[data-zone-delete]").forEach((b) => {
+      b.onclick = () =>
+        deleteZone(zones[Number(b.getAttribute("data-zone-delete"))]);
+    });
+  } catch (err) { sectionError(el, err, loadZonesSection); }
+}
+function openZoneDialog(zone) {
+  const wrap = openModal(
+    "<h2>" + (zone ? "تعديل منطقة" : "منطقة جديدة") + "</h2>" +
+    '<form id="zoneForm" novalidate>' +
+    '<div class="field"><label for="zoneName">اسم المنطقة *</label>' +
+    '<input id="zoneName" maxlength="80" value="' +
+    esc(zone ? zone.name : "") + '" placeholder="مثال: شمال الرياض"></div>' +
+    '<div class="field"><label for="zoneDesc">الوصف</label>' +
+    '<input id="zoneDesc" maxlength="300" value="' +
+    esc(zone ? zone.description || "" : "") + '"></div>' +
+    (zone
+      ? '<div class="toggle-row"><div><div class="t-title">منطقة مفعّلة</div>' +
+        '<div class="t-sub">تعطيلها يوقف استخدامها دون حذف سجلها.</div></div>' +
+        '<span class="switch"><input type="checkbox" id="zoneActive"' +
+        (zone.active ? " checked" : "") +
+        ' aria-label="تفعيل المنطقة"><span class="track"></span></span></div>'
+      : "") +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="zoneSubmit">' +
+    (zone ? "حفظ التعديل" : "إنشاء المنطقة") + "</button>" +
+    '<button class="btn secondary lg" type="button" id="zoneCancel">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#zoneCancel").onclick = closeModal;
+  wrap.querySelector("#zoneForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("zoneName").value.trim()) {
+      return fieldError("zoneName", "أدخل اسم المنطقة.");
+    }
+    await busy($("zoneSubmit"), async () => {
+      try {
+        const body = { name: $("zoneName").value.trim(),
+          description: $("zoneDesc").value.trim() || null };
+        if (zone) {
+          body.active = $("zoneActive").checked;
+          await api("POST", mp("/zones/" + encodeURIComponent(zone.id)), body);
+          toast("حُفظت المنطقة.");
+        } else {
+          await api("POST", mp("/zones"), body);
+          toast("أُنشئت المنطقة.");
+        }
+        closeModal();
+        loadZonesSection();
+        loadPricingSection();
+      } catch (err) { toast(err.message, false); }
+    });
+  };
+}
+async function deleteZone(zone) {
+  if (!await confirmDialog({
+    title: "حذف منطقة «" + zone.name + "»؟",
+    body: "الحذف نهائي، ويُرفض إن كانت مرتبطة بطلبات أو مناديب — " +
+      "عطّلها بدلًا من حذفها في تلك الحالة.",
+    confirmText: "حذف المنطقة", danger: true,
+  })) return;
+  try {
+    await api("DELETE", mp("/zones/" + encodeURIComponent(zone.id)));
+    toast("حُذفت المنطقة.");
+    loadZonesSection();
+    loadPricingSection();
+  } catch (err) { toast(err.message, false); }
+}
+
+/* ---------- pricing policy ---------- */
+async function loadPricingSection() {
+  const el = $("pricingBody");
+  if (!el) return;
+  el.innerHTML = skeletonRows(4);
+  try {
+    const [{ policy }, { zones }] = await Promise.all([
+      api("GET", mp("/pricing-policy")),
+      api("GET", mp("/zones")),
+    ]);
+    const fee = policy.deliveryFee;
+    const pay = policy.driverPay;
+    const amountField = (id, label, minor, hint) =>
+      '<div class="field"><label for="' + id + '">' + esc(label) +
+      ' (ريال)</label><input id="' + id +
+      '" type="number" min="0" step="0.01" value="' +
+      (minor == null ? "" : minorToRiyals(minor)) + '">' +
+      (hint ? '<div class="hint">' + esc(hint) + "</div>" : "") + "</div>";
+    const overrideRows = (kind, overrides) => zones.length
+      ? '<div class="form-grid">' + zones.map((z) =>
+          '<div class="field"><label for="ov-' + kind + "-" + esc(z.id) +
+          '">' + esc(z.name) + (z.active ? "" : " (معطّلة)") +
+          '</label><input id="ov-' + kind + "-" + esc(z.id) +
+          '" data-override="' + kind + '" data-zone="' + esc(z.id) +
+          '" type="number" min="0" step="0.01" placeholder="كالأساسي" value="' +
+          (overrides[z.id] == null ? "" : minorToRiyals(overrides[z.id])) +
+          '"></div>').join("") + "</div>"
+      : '<p class="muted">لا مناطق بعد؛ أنشئ منطقة أعلاه لتسعيرها على حدة.</p>';
+    el.innerHTML =
+      '<form id="pricingForm" novalidate><div class="card card-pad">' +
+      '<div class="toggle-row"><div><div class="t-title">تفعيل التسعير</div>' +
+      '<div class="t-sub">عند التفعيل تُحسب رسوم التوصيل على الطلبات ' +
+      "الجديدة وتُسجل أجور المناديب عند كل نتيجة. الطلبات والأجور " +
+      "السابقة لا تتغير بتعديل السياسة.</div></div>" +
+      '<span class="switch"><input type="checkbox" id="prEnabled"' +
+      (policy.enabled ? " checked" : "") +
+      ' aria-label="تفعيل التسعير"><span class="track"></span></span></div>' +
+      '<p class="muted u43">إصدار السياسة الحالي: ' + num(policy.version) +
+      (policy.updatedAt ? " · آخر تحديث " + esc(when(policy.updatedAt)) : "") +
+      "</p><hr>" +
+      "<h3 class='u41'>رسوم التوصيل على العميل</h3>" +
+      '<div class="form-grid">' +
+      amountField("prBaseFee", "الرسوم الأساسية", fee.baseFeeMinor) +
+      amountField("prPerKg", "لكل كيلوغرام يبدأ", fee.perStartedKgMinor) +
+      amountField("prFreeAbove", "توصيل مجاني عند تحصيل لا يقل عن",
+        fee.freeAboveCodMinor, "اتركه فارغًا لإلغاء قاعدة المجاني.") +
+      '<div class="field"><label for="prCurrency">العملة (رمز ISO)</label>' +
+      '<input id="prCurrency" dir="ltr" maxlength="3" value="' +
+      esc(policy.currency || "SAR") + '"></div></div>' +
+      "<h3 class='u41'>رسوم خاصة بمنطقة (بدل الأساسية)</h3>" +
+      overrideRows("fee", fee.zoneFeeOverrides || {}) +
+      "<hr><h3 class='u41'>أجور المناديب</h3>" +
+      '<div class="form-grid">' +
+      amountField("prPerDelivery", "أجر كل تسليم", pay.perDeliveryMinor) +
+      '<div class="field"><label for="prCommission">عمولة التحصيل (٪)</label>' +
+      '<input id="prCommission" type="number" min="0" max="100" step="0.01" value="' +
+      (Number(pay.codCommissionBps || 0) / 100) + '">' +
+      '<div class="hint">نسبة من النقد المحصّل عند التسليم.</div></div>' +
+      amountField("prFailed", "أجر المحاولة المتعذرة", pay.failedAttemptMinor) +
+      amountField("prReturn", "أجر الإرجاع للمتجر", pay.returnMinor) +
+      "</div>" +
+      "<h3 class='u41'>أجر تسليم خاص بمنطقة (بدل الأساسي)</h3>" +
+      overrideRows("pay", pay.zonePayOverrides || {}) +
+      '<div class="modal-actions">' +
+      '<button class="btn lg" type="submit" id="prSubmit">حفظ سياسة التسعير</button>' +
+      "</div></div></form>";
+    $("pricingForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const readAmount = (id, label) => {
+        const v = riyalsToMinor($(id).value);
+        if ($(id).value.trim() === "" || !(v >= 0)) {
+          fieldError(id, "أدخل " + label + " مبلغًا غير سالب.");
+          return null;
+        }
+        return v;
+      };
+      const baseFeeMinor = readAmount("prBaseFee", "الرسوم الأساسية");
+      const perStartedKgMinor = readAmount("prPerKg", "رسوم الكيلوغرام");
+      const perDeliveryMinor = readAmount("prPerDelivery", "أجر التسليم");
+      const failedAttemptMinor = readAmount("prFailed", "أجر المحاولة");
+      const returnMinor = readAmount("prReturn", "أجر الإرجاع");
+      if ([baseFeeMinor, perStartedKgMinor, perDeliveryMinor,
+           failedAttemptMinor, returnMinor].includes(null)) return;
+      const freeRaw = $("prFreeAbove").value.trim();
+      const freeAboveCodMinor = freeRaw === "" ? null : riyalsToMinor(freeRaw);
+      if (freeAboveCodMinor !== null && !(freeAboveCodMinor >= 0)) {
+        return fieldError("prFreeAbove", "أدخل مبلغًا غير سالب أو اتركه فارغًا.");
+      }
+      const commissionPct = parseFloat($("prCommission").value || "0");
+      if (!(commissionPct >= 0 && commissionPct <= 100)) {
+        return fieldError("prCommission", "العمولة بين ٠٪ و١٠٠٪.");
+      }
+      const currency = $("prCurrency").value.trim().toUpperCase();
+      if (!/^[A-Z]{3}$/.test(currency)) {
+        return fieldError("prCurrency", "رمز عملة من ثلاثة أحرف، مثل SAR.");
+      }
+      const collectOverrides = (kind) => {
+        const out = {};
+        let invalid = false;
+        el.querySelectorAll('[data-override="' + kind + '"]').forEach((input) => {
+          if (input.value.trim() === "") return;
+          const v = riyalsToMinor(input.value);
+          if (!(v >= 0)) { invalid = true; return; }
+          out[input.getAttribute("data-zone")] = v;
+        });
+        return invalid ? null : out;
+      };
+      const zoneFeeOverrides = collectOverrides("fee");
+      const zonePayOverrides = collectOverrides("pay");
+      if (!zoneFeeOverrides || !zonePayOverrides) {
+        toast("مبالغ المناطق يجب ألا تكون سالبة.", false);
+        return;
+      }
+      const enabled = $("prEnabled").checked;
+      if (!await confirmDialog({
+        title: "حفظ سياسة التسعير؟",
+        body: enabled
+          ? "ستسري على الطلبات الجديدة ونتائج التسليم القادمة فقط."
+          : "التسعير معطّل: لن تُحسب رسوم توصيل ولا أجور مناديب جديدة.",
+        confirmText: "حفظ السياسة",
+      })) return;
+      await busy($("prSubmit"), async () => {
+        try {
+          await api("POST", mp("/pricing-policy"), {
+            enabled, currency,
+            deliveryFee: { baseFeeMinor, perStartedKgMinor,
+              freeAboveCodMinor, zoneFeeOverrides },
+            driverPay: { perDeliveryMinor, failedAttemptMinor, returnMinor,
+              codCommissionBps: Math.round(commissionPct * 100),
+              zonePayOverrides },
+          });
+          toast("حُفظت سياسة التسعير.");
+          loadPricingSection();
+        } catch (err) { toast(err.message, false); }
+      });
+    };
+  } catch (err) { sectionError(el, err, loadPricingSection); }
+}
+
+/* ---------- audit chain verification ---------- */
+function renderAuditSection() {
+  const el = $("auditBody");
+  if (!el) return;
+  el.innerHTML =
+    '<div class="card card-pad">' +
+    '<p class="muted u43">كل حركة مهمة تُسجل في سجل تدقيق مترابط ' +
+    "ببصمات متسلسلة؛ التحقق يعيد حساب السلسلة ويكشف أي عبث أو نقص.</p>" +
+    '<button class="btn secondary" id="auditVerifyBtn">' + icon("shield") +
+    "التحقق من سلامة السجل</button>" +
+    '<div id="auditOut" class="u6"></div></div>';
+  const run = async () => {
+    const out = $("auditOut");
+    out.innerHTML = skeletonRows(2);
+    try {
+      const { verification: v } = await api("GET", mp("/audit/verify"));
+      out.innerHTML =
+        (v.valid
+          ? '<div class="banner info">' + icon("check") +
+            "<div><b>السجل سليم.</b> السلسلة متصلة دون كسر.</div></div>"
+          : '<div class="banner err">' + icon("alert") +
+            "<div><b>السجل مكسور.</b> أول قيد لا يتحقق: <code>" +
+            esc(v.brokenEntryId || "—") +
+            "</code> — تواصل مع مشرف المنصة فورًا.</div></div>") +
+        '<dl class="kv u6">' +
+        "<dt>إجمالي القيود</dt><dd>" + num(v.totalEntries) + "</dd>" +
+        "<dt>قيود موقعة بالبصمة</dt><dd>" + num(v.hashedEntries) + "</dd>" +
+        "<dt>قيود قديمة قبل البصمات</dt><dd>" + num(v.legacyEntries) + "</dd>" +
+        (v.headHash
+          ? "<dt>بصمة آخر قيد</dt><dd><code>" +
+            esc(String(v.headHash).slice(0, 16)) + "…</code></dd>" : "") +
+        "</dl>";
+    } catch (err) { sectionError(out, err, run); }
+  };
+  $("auditVerifyBtn").onclick = (e) => busy(e.currentTarget, run);
+}
+
+/* ---------- MFA (account) ---------- */
+async function loadMfaSection() {
+  const el = $("mfaSection");
+  if (!el) return;
+  const eligible = isManager() || (me && me.role === "platform_admin");
+  if (!eligible) {
+    el.innerHTML =
+      '<div class="card card-pad u58"><h3 class="u41">التحقق بخطوتين</h3>' +
+      '<p class="muted">متاح لمدير المتجر ومشرف المنصة؛ حسابك الحالي ' +
+      "لا يمكنه تفعيله.</p></div>";
+    return;
+  }
+  el.innerHTML = skeletonRows(2);
+  try {
+    const { mfa } = await api("GET", "/auth/mfa");
+    el.innerHTML =
+      '<div class="card card-pad u58"><h3 class="u41">التحقق بخطوتين</h3>' +
+      (mfa.enabled
+        ? '<p><span class="chip done">مفعّل</span></p>' +
+          '<p class="muted u43">عند كل دخول سيُطلب رمز من تطبيق المصادقة. ' +
+          "رموز الاسترداد المتبقية: " + num(mfa.recoveryCodesRemaining) + ".</p>" +
+          '<form id="mfaDisableForm" novalidate>' +
+          '<div class="field"><label for="mfaDisPassword">كلمة المرور</label>' +
+          '<input id="mfaDisPassword" type="password" dir="ltr" autocomplete="current-password"></div>' +
+          '<div class="field"><label for="mfaDisCode">رمز المصادقة أو رمز استرداد</label>' +
+          '<input id="mfaDisCode" dir="ltr" inputmode="numeric" autocomplete="one-time-code"></div>' +
+          '<button class="btn danger-ghost" type="submit" id="mfaDisableBtn">' +
+          "تعطيل التحقق بخطوتين</button></form>"
+        : '<p><span class="chip neutral">غير مفعّل</span></p>' +
+          '<p class="muted u43">طبقة حماية إضافية لحسابك: رمز مؤقت من ' +
+          "تطبيق مصادقة (مثل Google Authenticator) عند كل دخول، " +
+          "مع رموز استرداد لمرة واحدة.</p>" +
+          (mfa.pending
+            ? '<p class="muted u43">بدأت إعدادًا ولم تؤكده؛ البدء من جديد ' +
+              "يستبدل السر السابق.</p>" : "") +
+          '<button class="btn" id="mfaEnrollBtn">' + icon("shield") +
+          "تفعيل التحقق بخطوتين</button>") +
+      "</div>";
+    const enrollBtn = $("mfaEnrollBtn");
+    if (enrollBtn) enrollBtn.onclick = () =>
+      busy(enrollBtn, startMfaEnrollment);
+    const disableForm = $("mfaDisableForm");
+    if (disableForm) disableForm.onsubmit = async (e) => {
+      e.preventDefault();
+      if (!$("mfaDisCode").value.trim()) {
+        return fieldError("mfaDisCode", "أدخل رمز المصادقة أو رمز استرداد.");
+      }
+      if (!await confirmDialog({
+        title: "تعطيل التحقق بخطوتين؟",
+        body: "سيعود الدخول بكلمة المرور أو مفتاح الوصول فقط.",
+        confirmText: "تعطيل", danger: true,
+      })) return;
+      await busy($("mfaDisableBtn"), async () => {
+        try {
+          await api("POST", "/auth/mfa/disable", {
+            password: $("mfaDisPassword").value,
+            code: $("mfaDisCode").value.trim(),
+          });
+          toast("عُطّل التحقق بخطوتين.");
+          loadMfaSection();
+        } catch (err) { toast(err.message, false); }
+      });
+    };
+  } catch (err) { sectionError(el, err, loadMfaSection); }
+}
+async function startMfaEnrollment() {
+  let enrollment;
+  try {
+    enrollment = await api("POST", "/auth/mfa/enroll", {});
+  } catch (err) {
+    toast(err.message, false);
+    return;
+  }
+  const wrap = openModal(
+    "<h2>إعداد التحقق بخطوتين</h2>" +
+    '<p class="muted u46">١ · أضف هذا السر إلى تطبيق المصادقة ' +
+    "(أو افتح رابط الإعداد على جوالك).<br>" +
+    "٢ · أدخل الرمز الذي يعرضه التطبيق لتأكيد التفعيل.</p>" +
+    '<div class="secret-box" dir="ltr">' + esc(enrollment.secret) + "</div>" +
+    '<p class="u6"><a href="' + esc(enrollment.otpauthUrl) +
+    '">فتح رابط الإعداد في تطبيق المصادقة</a></p>' +
+    '<form id="mfaConfirmForm" novalidate>' +
+    '<div class="field"><label for="mfaCode">رمز التأكيد</label>' +
+    '<input class="code-input" id="mfaCode" dir="ltr" inputmode="numeric" ' +
+    'maxlength="10" placeholder="123456" autocomplete="one-time-code"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn lg" type="submit" id="mfaConfirmBtn">تأكيد التفعيل</button>' +
+    '<button class="btn secondary lg" type="button" id="mfaCancelBtn">إلغاء</button>' +
+    "</div></form>");
+  wrap.querySelector("#mfaCancelBtn").onclick = () => {
+    closeModal();
+    loadMfaSection();
+  };
+  wrap.querySelector("#mfaConfirmForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!$("mfaCode").value.trim()) {
+      return fieldError("mfaCode", "أدخل الرمز من تطبيق المصادقة.");
+    }
+    await busy($("mfaConfirmBtn"), async () => {
+      try {
+        const data = await api("POST", "/auth/mfa/confirm",
+          { code: $("mfaCode").value.trim() });
+        closeModal();
+        secretDialog({
+          title: "فُعّل التحقق بخطوتين — رموز الاسترداد",
+          body: "احفظ هذه الرموز الآن في مكان آمن؛ كل رمز يعمل مرة " +
+            "واحدة إن فقدت تطبيق المصادقة، ولن تظهر مجددًا. " +
+            "جلساتك الأخرى أُلغيت.",
+          secret: (data.recoveryCodes || []).join("\n"),
+        });
+        loadMfaSection();
       } catch (err) { toast(err.message, false); }
     });
   };

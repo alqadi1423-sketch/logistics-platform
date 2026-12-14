@@ -183,3 +183,50 @@ function verify(secret, timestamp, rawBody, signatureHeader) {
   إضافة لحد مفتاح API. التجاوز `429` مع `Retry-After`.
 - `GET /metrics` (مخطط، G-18): نص Prometheus؛ Bearer
   `METRICS_TOKEN` عند تعيينه. ليس للمستهلكين — للمشغل فقط.
+
+## الفروع والملصقات وذكاء العمليات (موجة ٤)
+
+نقاط جلسة مستخدم (ليست لمفتاح API)، وكلها معزولة بمتجرها:
+
+- **الفروع** (مدير فقط): `POST/GET /merchants/{id}/branches`،
+  `GET/POST/DELETE /merchants/{id}/branches/{branchId}`. الفرع المرتبط
+  بطلبات لا يُحذف بل يُعطَّل (`active:false`). إنشاء/تعديل الطلب يقبل
+  `branchId` اختياريًا (يُتحقق أنه لمتجرك ونشط)، وقائمة الطلبات
+  والتقرير اليومي يقبلان `?branchId=`؛ تقرير الفرع ينسب النقد المرتبط
+  بطلبات الفرع فقط (التسليمات/التعديلات على مستوى المندوب بلا فرع
+  فتُستبعد بدل تخمينها).
+- **ملصق الطلب**: `GET /merchants/{id}/orders/{orderId}/label`
+  (مدير/موظف) يعيد رقم الطلب وباركود Code 128-B بصيغة SVG واسم العميل
+  وعنوان التسليم واسم الفرع ومبلغ التحصيل. **المسح**:
+  `GET /merchants/{id}/orders/by-order-number/{orderNumber}` يجد الطلب
+  برقمه داخل متجرك فقط (المندوب يرى المسند إليه فقط).
+- **اقتراح تسلسل مسار** (مدير فقط):
+  `POST /merchants/{id}/operations/route-suggestion` بجسم اختياري
+  `{driverId, source: "driver"|"unassigned", orderIds, startLocation,
+  maxStops}`. أقرب جار ثم تحسين 2-opt على إحداثيات التسليم، واعٍ
+  بسعة المندوب ومناطقه؛ الطلبات بلا إحداثيات تُسرد منفصلة. اقتراح
+  فقط — لا يُسند ولا يغيّر شيئًا، والمسافات تقدير خط مستقيم.
+- **مؤشرات شذوذ النقد** (مدير فقط):
+  `GET /merchants/{id}/operations/cash-anomalies?from&to` مع عتبات
+  قابلة للضبط (`minCollections`, `partialRateThreshold`,
+  `shortageCountThreshold`, `shortageMinorThreshold`,
+  `outstandingMinorThreshold`). العتبات الافتراضية مقترح بانتظار
+  اعتماد المالك، والعلم دعوة للمراجعة لا عقوبة.
+- **التسوية اليومية** (مدير فقط):
+  `GET /merchants/{id}/operations/reconciliation?date=YYYY-MM-DD`
+  بتوقيت المتجر: تحصيلات وتسليمات وتعديلات وحركات دين ورسوم توصيل
+  ومستحقات مناديب، مع معادلة فرق صفر صريحة وفحوص سلامة تكشف السجلات
+  غير المتسقة (`balanced:false`).
+- **قيد المحاسبة** (مدير فقط):
+  `GET /merchants/{id}/operations/accounting-journal.csv?date=` أو
+  `?from&to` (و`format=json` للJSON): قيود مدين/دائن متوازنة لكل
+  تحصيل/دين/تسليم/تعديل/مستحق/رسوم، بمجاميع متساوية بالهللات.
+  دليل الحسابات مقترح لمحاسب المتجر.
+- **قفل الفواتير**: إنشاء/إصدار/دفع/إلغاء فاتورة أو إشعار دائن
+  تتقاطع فترته مع فترة مالية مغلقة يرد `409 FINANCIAL_PERIOD_CLOSED`
+  وتُسجَّل المحاولة في سجل التدقيق؛ إعادة فتح الفترة بسبب هي الطريق.
+- **الاحتفاظ**: تطهير الاحتفاظ (تجريبي افتراضيًا) يشمل الآن رموز
+  إعادة التعيين/التحقق المنتهية (`authTokensPurged` وتفصيلها
+  `authTokensByPurpose`، معزولة بمتجرها) وسجلات تسليم Webhook
+  المنتهية بعد مدة الاحتفاظ (`webhookDeliveriesDeleted`)؛ الصفوف
+  المعلقة لا تُحذف أبدًا.

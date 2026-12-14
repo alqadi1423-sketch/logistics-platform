@@ -566,6 +566,47 @@ export class AuthStore {
 
   // ---- cookie sessions + CSRF -----------------------------------------
 
+  /**
+   * Wave 4 retention: purge expired password-reset / email-
+   * verification tokens. Dry-run counts without deleting. When
+   * userIds is given the purge is scoped to those users (a
+   * merchant purge never touches another merchant's tokens, or the
+   * platform admin's); null purges platform-wide. Unexpired tokens
+   * are never touched, used or not.
+   */
+  purgeExpiredOneTimeTokens(input: {
+    dryRun: boolean;
+    nowMs?: number;
+    userIds?: string[] | null;
+  }): { passwordReset: number; emailVerification: number } {
+    const nowMs = input.nowMs ?? Date.now();
+    const userIds = input.userIds ?? null;
+    if (userIds !== null && userIds.length === 0) {
+      return { passwordReset: 0, emailVerification: 0 };
+    }
+    const scope = userIds === null ? null : new Set(userIds);
+    // Static SQL only (SAST rule): expired rows are fetched and the
+    // merchant scope is applied in code, then deleted by hash.
+    const rows = this.db
+      .prepare(
+        "SELECT token_hash, user_id, purpose FROM auth_tokens WHERE expires_at <= ?",
+      )
+      .all(nowMs) as any[];
+    const counts = { passwordReset: 0, emailVerification: 0 };
+    const remove = this.db.prepare(
+      "DELETE FROM auth_tokens WHERE token_hash = ?",
+    );
+    for (const row of rows) {
+      if (scope !== null && !scope.has(row.user_id)) continue;
+      if (row.purpose === "password_reset") counts.passwordReset += 1;
+      else if (row.purpose === "email_verification") {
+        counts.emailVerification += 1;
+      } else continue;
+      if (!input.dryRun) remove.run(row.token_hash);
+    }
+    return counts;
+  }
+
   /** Session plus its CSRF token (double-submit cookie pattern). */
   createSessionWithCsrf(userId: string): { token: string; csrfToken: string } {
     const token = this.createSession(userId);

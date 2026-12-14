@@ -240,6 +240,7 @@ tbody tr.clickable:hover{background:#f9fafb}
 .kv dd{margin:0}
 .secret-box{background:var(--surface-2);border:1px dashed var(--line-strong);
   border-radius:var(--radius);padding:12px 14px;word-break:break-all;
+  white-space:pre-wrap;
   font-family:ui-monospace,Consolas,monospace;font-size:13.5px;direction:ltr;text-align:left}
 
 /* ---------- timeline ---------- */

@@ -20,6 +20,7 @@ import type {
   DriverLocation,
   Invoice,
   Merchant,
+  MerchantBranch,
   Plan,
   Subscription,
   Notification,
@@ -286,6 +287,13 @@ export interface Repository {
   listFinancialPeriodClosesByMerchant(
     merchantId: string,
   ): Promise<FinancialPeriodClose[]>;
+
+  // Wave 4: merchant branches.
+  insertBranch(branch: MerchantBranch): Promise<void>;
+  updateBranch(branch: MerchantBranch): Promise<void>;
+  deleteBranch(id: string): Promise<void>;
+  getBranch(id: string): Promise<MerchantBranch | null>;
+  listBranchesByMerchant(merchantId: string): Promise<MerchantBranch[]>;
 }
 
 function clone<T>(value: T): T {
@@ -372,6 +380,7 @@ export class InMemoryRepository implements Repository {
   paymentRefunds: Map<string, PaymentRefund>;
   featureFlags: Map<string, FeatureFlag>;
   financialPeriodCloses: Map<string, FinancialPeriodClose>;
+  branches: Map<string, MerchantBranch>;
   private transactions = new RepositoryTransactionRunner();
 
   constructor() {
@@ -407,6 +416,7 @@ export class InMemoryRepository implements Repository {
     this.paymentRefunds = new Map();
     this.featureFlags = new Map();
     this.financialPeriodCloses = new Map();
+    this.branches = new Map();
   }
 
   /**
@@ -449,6 +459,7 @@ export class InMemoryRepository implements Repository {
       "paymentRefunds",
       "featureFlags",
       "financialPeriodCloses",
+      "branches",
     ] as const;
     return this.transactions.run(
       {
@@ -1163,6 +1174,28 @@ export class InMemoryRepository implements Repository {
   ): Promise<FinancialPeriodClose[]> {
     return [...this.financialPeriodCloses.values()]
       .filter((close) => close.merchantId === merchantId)
+      .map(clone);
+  }
+
+  // ---- Wave 4: merchant branches ------------------------------------
+  async insertBranch(branch: MerchantBranch): Promise<void> {
+    this.branches.set(branch.id, clone(branch));
+  }
+  async updateBranch(branch: MerchantBranch): Promise<void> {
+    this.branches.set(branch.id, clone(branch));
+  }
+  async deleteBranch(id: string): Promise<void> {
+    this.branches.delete(id);
+  }
+  async getBranch(id: string): Promise<MerchantBranch | null> {
+    const branch = this.branches.get(id);
+    return branch ? clone(branch) : null;
+  }
+  async listBranchesByMerchant(
+    merchantId: string,
+  ): Promise<MerchantBranch[]> {
+    return [...this.branches.values()]
+      .filter((branch) => branch.merchantId === merchantId)
       .map(clone);
   }
 }

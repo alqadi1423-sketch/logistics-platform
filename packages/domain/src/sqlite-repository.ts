@@ -20,6 +20,7 @@ import type {
   DriverLocation,
   Invoice,
   Merchant,
+  MerchantBranch,
   Plan,
   Subscription,
   Notification,
@@ -89,6 +90,7 @@ CREATE TABLE IF NOT EXISTS orders (
   tracking_token TEXT NOT NULL UNIQUE,
   external_ref TEXT,
   order_number INTEGER,
+  branch_id TEXT,
   payload TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_external_ref
@@ -353,6 +355,15 @@ CREATE TABLE IF NOT EXISTS financial_period_closes (
   status TEXT NOT NULL,
   payload TEXT NOT NULL
 );
+-- Wave 4: merchant branches (same payload pattern).
+CREATE TABLE IF NOT EXISTS merchant_branches (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_merchant_branches_merchant
+  ON merchant_branches (merchant_id);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -487,6 +498,28 @@ export class SqliteRepository implements Repository {
     this.db.exec(
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_order_number
        ON orders (merchant_id, order_number) WHERE order_number IS NOT NULL`,
+    );
+    // Wave 4: orders.branch_id is the branch lookup column (payload
+    // stays canonical); absent on pre-Wave-4 orders = no branch.
+    if (!orderColumns.some((c) => c.name === "branch_id")) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN branch_id TEXT");
+      const rows = this.db
+        .prepare("SELECT id, payload FROM orders WHERE branch_id IS NULL")
+        .all() as any[];
+      const update = this.db.prepare(
+        "UPDATE orders SET branch_id = ? WHERE id = ?",
+      );
+      for (const row of rows) {
+        try {
+          update.run(JSON.parse(row.payload).branchId ?? null, row.id);
+        } catch {
+          // Corrupt payload: leave null; payload remains canonical.
+        }
+      }
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_orders_merchant_branch
+       ON orders (merchant_id, branch_id)`,
     );
   }
 
@@ -775,12 +808,13 @@ export class SqliteRepository implements Repository {
       .prepare(
         `INSERT INTO orders
            (id, merchant_id, status, tracking_token, external_ref,
-            order_number, payload)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+            order_number, branch_id, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            merchant_id = excluded.merchant_id,
            status = excluded.status,
            order_number = excluded.order_number,
+           branch_id = excluded.branch_id,
            tracking_token = excluded.tracking_token,
            external_ref = excluded.external_ref,
            payload = excluded.payload`,
@@ -792,6 +826,7 @@ export class SqliteRepository implements Repository {
         order.trackingToken,
         order.externalRef ?? null,
         order.orderNumber ?? null,
+        order.branchId ?? null,
         payloadOf(order),
       );
   }
@@ -1790,6 +1825,46 @@ export class SqliteRepository implements Repository {
         .prepare(
           `SELECT payload FROM financial_period_closes
            WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  // ---- Wave 4: merchant branches ------------------------------------
+  async insertBranch(branch: MerchantBranch): Promise<void> {
+    this.upsertBranch(branch);
+  }
+  async updateBranch(branch: MerchantBranch): Promise<void> {
+    this.upsertBranch(branch);
+  }
+  upsertBranch(branch: MerchantBranch): void {
+    this.db
+      .prepare(
+        `INSERT INTO merchant_branches (id, merchant_id, payload)
+         VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           payload = excluded.payload`,
+      )
+      .run(branch.id, branch.merchantId, payloadOf(branch));
+  }
+  async deleteBranch(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM merchant_branches WHERE id = ?").run(id);
+  }
+  async getBranch(id: string): Promise<MerchantBranch | null> {
+    return parse<MerchantBranch>(
+      this.db
+        .prepare("SELECT payload FROM merchant_branches WHERE id = ?")
+        .get(id),
+    );
+  }
+  async listBranchesByMerchant(
+    merchantId: string,
+  ): Promise<MerchantBranch[]> {
+    return parseAll<MerchantBranch>(
+      this.db
+        .prepare(
+          "SELECT payload FROM merchant_branches WHERE merchant_id = ? ORDER BY seq",
         )
         .all(merchantId),
     );
