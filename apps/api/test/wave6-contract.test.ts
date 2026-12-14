@@ -97,6 +97,11 @@ const STATIC_ALLOWLIST: readonly string[] = [
   "GET /i18n.js",
   "GET /admin.js",
   "GET /style.css",
+  // Wave 10 driver PWA shell assets (static, not API operations).
+  "GET /manifest.webmanifest",
+  "GET /service-worker.js",
+  "GET /driver-icon-192.png",
+  "GET /driver-icon-512.png",
   "HEAD /health",
   "HEAD /ready",
 ];

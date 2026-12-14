@@ -843,3 +843,41 @@ window.I18N.onChange(() => {
   }
 });
 refreshMe();
+
+/* ================= PWA preparation (Wave 10) =================
+   Installable web app shell, not a native app. The service
+   worker caches only static shell assets (see
+   service-worker.js); API/data stay network-only and the offline
+   queue above remains the sync mechanism. Registration is
+   best-effort: unsupported/insecure contexts simply skip it. */
+if ("serviceWorker" in navigator && window.isSecureContext) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/service-worker.js", { scope: "/" })
+      .catch(() => { /* shell caching is an enhancement only */ });
+  });
+}
+let deferredInstallPrompt = null;
+window.addEventListener("beforeinstallprompt", (event) => {
+  // Defer the browser prompt until the driver taps Install.
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  const btn = $("installBtn");
+  if (btn) btn.classList.remove("hidden");
+});
+window.addEventListener("appinstalled", () => {
+  deferredInstallPrompt = null;
+  const btn = $("installBtn");
+  if (btn) btn.classList.add("hidden");
+});
+{
+  const btn = $("installBtn");
+  if (btn) {
+    btn.onclick = async () => {
+      if (!deferredInstallPrompt) return;
+      deferredInstallPrompt.prompt();
+      try { await deferredInstallPrompt.userChoice; } catch {}
+      deferredInstallPrompt = null;
+      btn.classList.add("hidden");
+    };
+  }
+}

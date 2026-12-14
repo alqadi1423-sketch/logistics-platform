@@ -24,6 +24,7 @@ import {
   OrderImportError,
   REASON_CODES_BY_STATUS,
   SqliteRepository,
+  csvRow,
   toCsv,
 } from "../../../packages/domain/src/index.ts";
 import {
@@ -104,7 +105,8 @@ const SECURITY_HEADERS: Record<string, string> = {
   "content-security-policy":
     "default-src 'self'; script-src 'self'; " +
     "style-src 'self'; img-src 'self' data:; " +
-    "connect-src 'self'; font-src 'self'; object-src 'none'; " +
+    "connect-src 'self'; font-src 'self'; worker-src 'self'; " +
+    "manifest-src 'self'; object-src 'none'; " +
     "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
@@ -315,6 +317,74 @@ function sendJson(res: any, status: number, body: unknown): void {
   sendBody(res, status, "application/json; charset=utf-8", JSON.stringify(body));
 }
 
+
+/**
+ * Error-message locale (Wave 10, closing the Wave 7 limit that
+ * server errors and formatting stayed Arabic in English mode).
+ * Server messages are authored in English; Arabic is carried as
+ * messageAr (specific when the domain provides one, otherwise a
+ * per-code fallback below). Resolution: ?lang=ar|en wins, then
+ * Accept-Language (first ar/en entry with q>0), then Arabic —
+ * the merchant dashboard default is unchanged.
+ */
+export type ErrorLocale = "ar" | "en";
+export function resolveErrorLocale(
+  queryLang: unknown,
+  acceptLanguage: unknown,
+): ErrorLocale {
+  if (queryLang === "en" || queryLang === "ar") return queryLang;
+  if (typeof acceptLanguage === "string") {
+    for (const part of acceptLanguage.split(",")) {
+      const [tokenRaw, ...params] = part.split(";");
+      const token = tokenRaw.trim().toLowerCase();
+      let q = 1;
+      for (const param of params) {
+        const match = /^\s*q\s*=\s*([0-9.]+)\s*$/.exec(param);
+        if (match) q = Number(match[1]);
+      }
+      if (!(q > 0)) continue;
+      if (token === "en" || token.startsWith("en-")) return "en";
+      if (token === "ar" || token.startsWith("ar-")) return "ar";
+    }
+  }
+  return "ar";
+}
+
+const ERROR_MESSAGE_AR: Record<string, string> = {
+  VALIDATION: "تحقق من البيانات المدخلة.",
+  NOT_FOUND: "غير موجود.",
+  FORBIDDEN: "ليست لديك صلاحية لهذا الإجراء.",
+  TENANT_ISOLATION: "هذا العنصر يخص متجرًا آخر.",
+  UNAUTHORIZED: "سجّل الدخول أولًا.",
+  CONFLICT: "تعارض مع الحالة الحالية؛ حدّث الصفحة وحاول مجددًا.",
+  RATE_LIMITED: "طلبات كثيرة؛ حاول بعد قليل.",
+  PAYLOAD_TOO_LARGE: "الطلب أكبر من الحد المسموح.",
+  UNSUPPORTED_MEDIA_TYPE: "نوع محتوى غير مدعوم.",
+  METHOD_NOT_ALLOWED: "طريقة غير مسموحة.",
+  INTERNAL: "حدث خطأ داخلي؛ حاول مجددًا.",
+  NOT_READY: "الخادم غير جاهز بعد.",
+  CSRF: "انتهت الجلسة؛ حدّث الصفحة وسجّل الدخول مجددًا.",
+  ACCOUNT_DISABLED: "هذا الحساب معطّل؛ تواصل مع مدير المتجر.",
+  MERCHANT_SUSPENDED: "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+  PLAN_LIMIT_EXCEEDED: "تجاوزت حد باقتك الحالية.",
+  SUBSCRIPTION_INACTIVE: "الاشتراك غير نشط.",
+  EMAIL_NOT_VERIFIED: "أكّد بريدك الإلكتروني أولًا.",
+  CONFIRMATION_CODE_LOCKED: "رمز التأكيد مقفل بعد محاولات فاشلة.",
+  MAX_DELIVERY_ATTEMPTS: "بلغ الطلب حد محاولات التسليم؛ يلزم قرار مدير.",
+  FINANCIAL_PERIOD_CLOSED: "الفترة المالية مغلقة.",
+  INVOICE_PERIOD_OVERLAP: "تتداخل فترة الفاتورة مع فاتورة أخرى.",
+  INVOICE_OVERPAYMENT: "الدفع يتجاوز رصيد الفاتورة.",
+  DRIVER_CASH_LIMIT: "تجاوز المندوب حد النقد المسموح.",
+  DRIVER_ZONE_MISMATCH: "المندوب لا يخدم منطقة هذا الطلب.",
+  DRIVER_AT_CAPACITY: "المندوب عند حد سعته.",
+  SYNC_CONFLICT: "تعارض مزامنة؛ راجعه من سلامة التشغيل.",
+  DUPLICATE_SOURCE_KEY: "حركة نقد مكررة المصدر.",
+  DUPLICATE_INBOX_EVENT: "حدث وارد مكرر.",
+  DISTANCE_PROVIDER_NOT_CONFIGURED: "مزود المسافات غير مهيأ.",
+  DISTANCE_PROVIDER_ERROR: "تعذّر الوصول لمزود المسافات.",
+  URI_TOO_LONG: "رابط الطلب طويل جدًا.",
+};
+
 function sendError(
   res: any,
   status: number,
@@ -322,7 +392,18 @@ function sendError(
   message: string,
   extra: Record<string, unknown> = {},
 ): void {
-  sendJson(res, status, { error: { code, message, ...extra } });
+  // `message` is the English server message by construction;
+  // messageAr is the Arabic counterpart (specific or per-code).
+  // Both are always present so either UI language can render
+  // without another request; `locale` echoes the resolution.
+  const locale: ErrorLocale = res.__locale === "en" ? "en" : "ar";
+  const messageAr =
+    typeof extra.messageAr === "string"
+      ? extra.messageAr
+      : (ERROR_MESSAGE_AR[code] ?? message);
+  sendJson(res, status, {
+    error: { code, message, messageEn: message, messageAr, locale, ...extra },
+  });
 }
 
 function escapeHtml(value: unknown): string {
@@ -493,6 +574,64 @@ function sendCsv(res: any, filename: string, csv: string): void {
   sendBody(res, 200, "text/csv; charset=utf-8", "\uFEFF" + csv, {
     "content-disposition": `attachment; filename="${filename}"`,
   });
+}
+
+
+/**
+ * Streaming CSV download (Wave 10): rows are serialized in
+ * bounded chunks (default 100 rows) and written with backpressure
+ * (await drain), so the serialized document is never built whole
+ * in memory and no Content-Length is set (chunked encoding).
+ * Concatenated chunks are byte-identical to BOM + toCsv(header,
+ * rows) — proven by equivalence tests. Honest bound: the source
+ * rows are still materialized by the repository list call; what
+ * is bounded here is serialization/write memory. No gzip on this
+ * path (streaming and whole-body compression conflict); clients
+ * still get correct CSV either way.
+ */
+export const CSV_STREAM_CHUNK_ROWS = 100;
+export async function sendCsvStream(
+  res: any,
+  filename: string,
+  header: readonly string[],
+  rows: Iterable<readonly (string | number | boolean | null | undefined)[]>,
+  chunkRows: number = CSV_STREAM_CHUNK_ROWS,
+): Promise<void> {
+  const bounded = Math.max(1, Math.min(1000, Math.floor(chunkRows) || 1));
+  res.writeHead(200, {
+    "content-type": "text/csv; charset=utf-8",
+    "content-disposition": `attachment; filename="${filename}"`,
+    "x-content-type-options": "nosniff",
+  });
+  const write = async (chunk: string): Promise<boolean> => {
+    if (res.writableEnded || res.destroyed) return false;
+    if (res.write(chunk)) return true;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        res.off?.("drain", done);
+        res.off?.("close", done);
+        resolve();
+      };
+      res.once("drain", done);
+      res.once("close", done);
+    });
+    return !(res.writableEnded || res.destroyed);
+  };
+  let buffer = "\uFEFF" + csvRow(header);
+  let inChunk = 0;
+  for (const row of rows) {
+    buffer += csvRow(row);
+    inChunk += 1;
+    if (inChunk >= bounded) {
+      if (!(await write(buffer))) return;
+      buffer = "";
+      inChunk = 0;
+    }
+  }
+  if (buffer.length > 0) {
+    if (!(await write(buffer))) return;
+  }
+  res.end();
 }
 
 /** Rejects unknown keys in a nested object / array of objects. */
@@ -922,9 +1061,25 @@ export function createApp(options: AppOptions = {}): any {
   const driverHtml = loadAsset("driver.html")?.body ?? null;
   const trackHtml = loadAsset("track.html")?.body ?? null;
   const adminHtml = loadAsset("admin.html")?.body ?? null;
+  function loadBinaryAsset(
+    name: string,
+  ): { body: Buffer; etag: string } | null {
+    try {
+      const body = readFileSync(join(publicDir, name));
+      const etag =
+        '"' + createHash("sha256").update(body).digest("hex").slice(0, 32) + '"';
+      return { body, etag };
+    } catch {
+      return null;
+    }
+  }
   const staticAssets: Record<
     string,
-    { asset: { body: string; etag: string } | null; contentType: string }
+    {
+      asset: { body: string | Buffer; etag: string } | null;
+      contentType: string;
+      headers?: Record<string, string>;
+    }
   > = {
     "/ui.js": {
       asset: loadAsset("ui.js"),
@@ -953,6 +1108,29 @@ export function createApp(options: AppOptions = {}): any {
     "/style.css": {
       asset: loadAsset("style.css"),
       contentType: "text/css; charset=utf-8",
+    },
+    // Wave 10 driver PWA preparation (installable web app shell;
+    // no native-app claim). The service worker must never be
+    // served stale, hence no-cache + root scope allowance.
+    "/manifest.webmanifest": {
+      asset: loadAsset("manifest.webmanifest"),
+      contentType: "application/manifest+json; charset=utf-8",
+    },
+    "/service-worker.js": {
+      asset: loadAsset("service-worker.js"),
+      contentType: "text/javascript; charset=utf-8",
+      headers: {
+        "service-worker-allowed": "/",
+        "cache-control": "no-cache",
+      },
+    },
+    "/driver-icon-192.png": {
+      asset: loadBinaryAsset("driver-icon-192.png"),
+      contentType: "image/png",
+    },
+    "/driver-icon-512.png": {
+      asset: loadBinaryAsset("driver-icon-512.png"),
+      contentType: "image/png",
     },
   };
 
@@ -2478,38 +2656,37 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
-      // Order export (Phase E): manager only, no tokens/hashes.
+      // Order export (Phase E; Wave 10 streaming): manager only,
+      // no tokens/hashes, chunked bounded serialization.
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/export\/orders\.csv$/,
       auth: true,
       handler: async ({ actorId, params, res }) => {
         const rows = await service.exportOrders(actorId, params.merchantId);
-        sendCsv(
+        await sendCsvStream(
           res,
           "orders.csv",
-          toCsv(
-            [
-              "id", "createdAt", "updatedAt", "status", "customerName",
-              "customerPhone", "pickupAddress", "dropoffAddress",
-              "pickupLat", "pickupLng", "dropoffLat", "dropoffLng",
-              "items", "externalRef", "weightGrams", "codAmountMinor", "driverId",
-              "driverName",
-            ],
-            rows.map((row) => [
-              row.id, row.createdAt, row.updatedAt, row.status,
-              row.customerName, row.customerPhone, row.pickupAddress,
-              row.dropoffAddress, row.pickupLat, row.pickupLng,
-              row.dropoffLat, row.dropoffLng, row.items, row.externalRef,
-              row.weightGrams,
-              row.codAmountMinor, row.driverId, row.driverName,
-            ]),
-          ),
+          [
+            "id", "createdAt", "updatedAt", "status", "customerName",
+            "customerPhone", "pickupAddress", "dropoffAddress",
+            "pickupLat", "pickupLng", "dropoffLat", "dropoffLng",
+            "items", "externalRef", "weightGrams", "codAmountMinor", "driverId",
+            "driverName",
+          ],
+          rows.map((row) => [
+            row.id, row.createdAt, row.updatedAt, row.status,
+            row.customerName, row.customerPhone, row.pickupAddress,
+            row.dropoffAddress, row.pickupLat, row.pickupLng,
+            row.dropoffLat, row.dropoffLng, row.items, row.externalRef,
+            row.weightGrams,
+            row.codAmountMinor, row.driverId, row.driverName,
+          ]),
         );
         return { raw: true };
       },
     },
     {
-      // COD settlement export (Phase E): manager only.
+      // COD settlement export (Phase E; Wave 10 streaming).
       method: "GET",
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/export\/settlements\.csv$/,
@@ -2519,21 +2696,19 @@ export function createApp(options: AppOptions = {}): any {
           actorId,
           params.merchantId,
         );
-        sendCsv(
+        await sendCsvStream(
           res,
           "settlements.csv",
-          toCsv(
-            [
-              "recordType", "id", "at", "driverId", "driverName",
-              "orderId", "expectedMinor", "collectedMinor",
-              "outstandingMinor", "partial", "amountMinor", "note",
-            ],
-            rows.map((row) => [
-              row.recordType, row.id, row.at, row.driverId, row.driverName,
-              row.orderId, row.expectedMinor, row.collectedMinor,
-              row.outstandingMinor, row.partial, row.amountMinor, row.note,
-            ]),
-          ),
+          [
+            "recordType", "id", "at", "driverId", "driverName",
+            "orderId", "expectedMinor", "collectedMinor",
+            "outstandingMinor", "partial", "amountMinor", "note",
+          ],
+          rows.map((row) => [
+            row.recordType, row.id, row.at, row.driverId, row.driverName,
+            row.orderId, row.expectedMinor, row.collectedMinor,
+            row.outstandingMinor, row.partial, row.amountMinor, row.note,
+          ]),
         );
         return { raw: true };
       },
@@ -2785,6 +2960,92 @@ export function createApp(options: AppOptions = {}): any {
             ),
           },
         };
+      },
+    },
+    {
+      // Wave 10: record a non-payment inbound event through the
+      // idempotent consumer inbox (manager only; payload hashed,
+      // never stored; payment types refused — signed webhook only).
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/consumer-inbox\/events$/,
+      auth: true,
+      bodyFields: ["provider", "eventId", "eventType", "payload"],
+      handler: async ({ actorId, params, body }) => {
+        const result = await service.recordConsumerInboxEvent(
+          actorId,
+          params.merchantId,
+          body,
+        );
+        return {
+          status: result.duplicate ? 200 : 201,
+          body: { entry: result.entry, duplicate: result.duplicate },
+        };
+      },
+    },
+    {
+      // Wave 10: merchant analytics (manager only, read-only):
+      // cohorts/retention, duration percentiles, zone heat counts,
+      // driver scorecard with transparent proposal formula.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/analytics$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: {
+          analytics: await service.merchantAnalytics(
+            actorId,
+            params.merchantId,
+            {
+              from: query.get("from") ?? undefined,
+              to: query.get("to") ?? undefined,
+            },
+          ),
+        },
+      }),
+    },
+    {
+      // Wave 10: column-mapping import wizard — preview/dry-run
+      // (never writes) and commit (all-or-nothing import path).
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/import\/preview$/,
+      auth: true,
+      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit"],
+      maxBodyBytes: MAX_IMPORT_BODY_BYTES,
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          preview: await service.previewMappedOrderImport(
+            actorId,
+            params.merchantId,
+            body,
+          ),
+        },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/import\/commit$/,
+      auth: true,
+      bodyFields: ["csvText", "mapping", "defaults", "codAmountUnit", "weightUnit"],
+      maxBodyBytes: MAX_IMPORT_BODY_BYTES,
+      handler: async ({ actorId, params, body }) => {
+        try {
+          const result = await service.commitMappedOrderImport(
+            actorId,
+            params.merchantId,
+            body,
+          );
+          return { status: 201, body: result };
+        } catch (error) {
+          if (error instanceof OrderImportError) {
+            return {
+              status: 400,
+              body: {
+                error: { code: "VALIDATION", message: error.message },
+                errors: error.errors,
+              },
+            };
+          }
+          throw error;
+        }
       },
     },
     {
@@ -3656,7 +3917,45 @@ export function createApp(options: AppOptions = {}): any {
           },
         }) } };
       } },
-    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/reconciliation$/, auth: true, handler: async ({actorId,params,query}) => ({ body: { reconciliation: await service.dailyReconciliation(actorId, params.merchantId, query.get("date") ?? undefined) } }) },
+    // Daily reconciliation; ?format=csv streams the same figures
+    // (summary, checks, per-driver rows) as bounded CSV chunks.
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/reconciliation$/, auth: true, handler: async ({actorId,params,query,res}) => {
+        const reconciliation = await service.dailyReconciliation(actorId, params.merchantId, query.get("date") ?? undefined);
+        if (query.get("format") !== "csv") return { body: { reconciliation } };
+        const r: any = reconciliation;
+        const rows: (string | number | boolean | null)[][] = [
+          ["summary", "date", r.date, r.timezone, r.balanced],
+          ["summary", "openingDriverCashMinor", r.openingDriverCashMinor, null, null],
+          ["summary", "collectionsMinor", r.collectionsMinor, null, null],
+          ["summary", "expectedCollectionsMinor", r.expectedCollectionsMinor, null, null],
+          ["summary", "partialOutstandingCreatedMinor", r.partialOutstandingCreatedMinor, null, null],
+          ["summary", "debtCollectedByDriverMinor", r.debtCollectedByDriverMinor, null, null],
+          ["summary", "debtCollectedDirectMinor", r.debtCollectedDirectMinor, null, null],
+          ["summary", "debtWrittenOffMinor", r.debtWrittenOffMinor, null, null],
+          ["summary", "handoversMinor", r.handoversMinor, null, null],
+          ["summary", "adjustmentsMinor", r.adjustmentsMinor, null, null],
+          ["summary", "closingDriverCashMinor", r.closingDriverCashMinor, null, null],
+          ["summary", "openingCustomerDebtMinor", r.openingCustomerDebtMinor, null, null],
+          ["summary", "closingCustomerDebtMinor", r.closingCustomerDebtMinor, null, null],
+          ["summary", "deliveryFeesMinor", r.deliveryFeesMinor, null, null],
+          ["summary", "driverEarningsMinor", r.driverEarningsMinor, null, null],
+          ["summary", "differenceMinor", r.equation.differenceMinor, null, r.equation.differenceMinor === 0],
+          ...r.checks.map((check: any) => [
+            "check", check.key, check.actualMinor, check.expectedMinor, check.ok,
+          ]),
+          ...r.drivers.map((driver: any) => [
+            "driver", driver.driverId, driver.closingMinor,
+            driver.openingMinor, driver.driverName,
+          ]),
+        ];
+        await sendCsvStream(
+          res,
+          `reconciliation-${r.date}.csv`,
+          ["section", "key", "amountMinor", "expectedMinor", "note"],
+          rows,
+        );
+        return { raw: true };
+      } },
     { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/operations\/accounting-journal\.csv$/, auth: true, handler: async ({actorId,params,query,res}) => {
         const journal = await service.accountingJournal(actorId, params.merchantId, {
           from: query.get("from") ?? undefined,
@@ -3664,7 +3963,22 @@ export function createApp(options: AppOptions = {}): any {
           date: query.get("date") ?? undefined,
         });
         if (query.get("format") === "json") return { body: { journal } };
-        sendCsv(res, "accounting-journal.csv", journal.csv);
+        // Wave 10 streaming: byte-identical to journal.csv.
+        await sendCsvStream(
+          res,
+          "accounting-journal.csv",
+          ["entryId", "date", "accountCode", "accountName", "debitMinor",
+            "creditMinor", "currency", "memo", "sourceType", "sourceId",
+            "driverId", "orderId"],
+          journal.entries.flatMap((entry: any) =>
+            entry.lines.map((line: any) => [
+              entry.entryId, entry.at, line.accountCode, line.accountName,
+              line.debitMinor, line.creditMinor, journal.currency,
+              entry.memo, entry.sourceType, entry.sourceId,
+              line.driverId, line.orderId,
+            ]),
+          ),
+        );
         return { raw: true };
       } },
     // ---- Wave 3: MFA (G-32) -------------------------------------------
@@ -3920,6 +4234,18 @@ export function createApp(options: AppOptions = {}): any {
     // For sendBody compression (Wave 6); see GZIP_MIN_BYTES.
     res.__acceptEncoding = req.headers["accept-encoding"];
     res.__method = req.method;
+    {
+      let queryLang: string | null = null;
+      try {
+        queryLang = new URL(req.url ?? "/", "http://localhost")
+          .searchParams.get("lang");
+      } catch { /* locale falls back to the header */ }
+      res.__locale = resolveErrorLocale(
+        queryLang,
+        req.headers["accept-language"],
+      );
+      res.setHeader("content-language", res.__locale);
+    }
     inFlight += 1;
     res.on("close", () => {
       inFlight -= 1;
@@ -4002,7 +4328,11 @@ export function createApp(options: AppOptions = {}): any {
         // against the other (sendBody decides compression the same
         // way: compressible type, >= threshold, client accepts).
         const willGzip =
-          Buffer.byteLength(body) >= GZIP_MIN_BYTES &&
+          COMPRESSIBLE_TYPES.has(
+            staticAsset.contentType.split(";")[0].trim().toLowerCase(),
+          ) &&
+          (Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body)) >=
+            GZIP_MIN_BYTES &&
           acceptsGzip(req.headers["accept-encoding"]);
         const variantEtag = willGzip
           ? etag.replace(/"$/, '-gzip"')
@@ -4014,6 +4344,11 @@ export function createApp(options: AppOptions = {}): any {
           "cache-control",
           "public, max-age=300, must-revalidate",
         );
+        for (const [name, value] of Object.entries(
+          staticAsset.headers ?? {},
+        )) {
+          res.setHeader(name, value);
+        }
         if (req.headers["if-none-match"] === variantEtag) {
           res.setHeader("vary", "Accept-Encoding");
           res.writeHead(304);

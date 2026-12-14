@@ -4,7 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title data-i18n="driver.docTitle">مهامي اليوم — منصة التوصيل</title>
-<meta name="theme-color" content="#f6f7f9">
+<meta name="theme-color" content="#0f4c5c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/driver-icon-192.png">
 <link rel="stylesheet" href="/style.css">
 <!-- ui.js in head (no defer): applies stored/system theme before paint -->
 <script src="/ui.js"></script>
@@ -58,6 +63,7 @@
         </div>
         <button class="btn secondary sm" type="button" data-lang-toggle data-i18n="common.langToggle" data-i18n-aria="common.langToggleAria">EN</button>
         <button class="icon-btn theme-toggle" type="button" data-theme-toggle data-i18n-aria="common.themeToggle" aria-label="التبديل بين الوضع الفاتح والداكن" aria-pressed="false"></button>
+        <button class="btn secondary sm hidden" id="installBtn" type="button" data-i18n="driver.installApp" data-i18n-aria="driver.installAppAria">ثبّت التطبيق</button>
         <button class="icon-btn" id="refreshBtn" type="button"
           data-i18n-title="driver.refreshTasks" data-i18n-aria="driver.refreshTasks"
           title="تحديث المهام" aria-label="تحديث المهام"></button>

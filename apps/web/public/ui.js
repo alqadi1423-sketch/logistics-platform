@@ -181,25 +181,42 @@ window.UI = (() => {
   });
 
   /* ---------- formatting ---------- */
+  /* Wave 10: formatting follows the page language (driver/track
+     can switch to English; merchant/admin stay Arabic). Language
+     is read live so a toggle re-renders with matching money,
+     numbers, and dates instead of Arabic formatting in en mode. */
+  const uiLang = () =>
+    document.documentElement.lang === "en" ? "en" : "ar";
+  const uiLocale = () => (uiLang() === "en" ? "en-SA" : "ar-SA");
   const money = (minor) =>
-    (Number(minor || 0) / 100).toLocaleString("ar-SA", {
-      minimumFractionDigits: 2, maximumFractionDigits: 2,
-    }) + " ر.س";
-  const num = (n) => Number(n || 0).toLocaleString("ar-SA");
+    uiLang() === "en"
+      ? "SAR " + (Number(minor || 0) / 100).toLocaleString("en-SA", {
+          minimumFractionDigits: 2, maximumFractionDigits: 2,
+        })
+      : (Number(minor || 0) / 100).toLocaleString("ar-SA", {
+          minimumFractionDigits: 2, maximumFractionDigits: 2,
+        }) + " ر.س";
+  const num = (n) => Number(n || 0).toLocaleString(uiLocale());
   function when(iso) {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? String(iso ?? "")
-      : d.toLocaleString("ar-SA", { dateStyle: "medium", timeStyle: "short" });
+      : d.toLocaleString(uiLocale(), { dateStyle: "medium", timeStyle: "short" });
   }
   function dateOnly(iso) {
     const d = new Date(iso);
     return Number.isNaN(d.getTime()) ? String(iso ?? "")
-      : d.toLocaleDateString("ar-SA", { dateStyle: "medium" });
+      : d.toLocaleDateString(uiLocale(), { dateStyle: "medium" });
   }
   function ago(iso) {
     const t = new Date(iso).getTime();
     if (Number.isNaN(t)) return "";
     const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+    if (uiLang() === "en") {
+      if (s < 60) return "now";
+      if (s < 3600) return num(Math.round(s / 60)) + " min ago";
+      if (s < 86400) return num(Math.round(s / 3600)) + " h ago";
+      return num(Math.round(s / 86400)) + " d ago";
+    }
     if (s < 60) return "الآن";
     if (s < 3600) return "قبل " + num(Math.round(s / 60)) + " دقيقة";
     if (s < 86400) return "قبل " + num(Math.round(s / 3600)) + " ساعة";
@@ -235,6 +252,7 @@ window.UI = (() => {
       credentials: "same-origin",
       headers: {
         "content-type": "application/json",
+        "accept-language": uiLang(),
         ...(method !== "GET" ? { "x-csrf-token": csrfToken() } : {}),
         ...(extraHeaders || {}),
       },
@@ -243,8 +261,13 @@ window.UI = (() => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const error = new Error(
-        (data.error && (data.error.messageAr || data.error.message)) ||
-        ("حدث خطأ (" + res.status + ")"));
+        (data.error &&
+          (uiLang() === "en"
+            ? (data.error.messageEn || data.error.message)
+            : (data.error.messageAr || data.error.message))) ||
+        (uiLang() === "en"
+          ? "Something went wrong (" + res.status + ")"
+          : "حدث خطأ (" + res.status + ")"));
       error.status = res.status;
       error.code = data.error && data.error.code;
       error.data = data;

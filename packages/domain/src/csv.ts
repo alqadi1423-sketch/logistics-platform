@@ -124,14 +124,26 @@ function escapeCell(value: string | number | boolean | null | undefined): string
   return text;
 }
 
+export type CsvCell = string | number | boolean | null | undefined;
+
+/**
+ * One CSV record including its CRLF terminator (Wave 10 streaming
+ * export): concatenating csvRow(header) + csvRow(each row) is
+ * byte-identical to toCsv(header, rows), so a chunked export can
+ * serialize bounded batches without building the whole document.
+ */
+export function csvRow(cells: readonly CsvCell[]): string {
+  return cells.map(escapeCell).join(",") + "\r\n";
+}
+
 /** Serializes header + rows to CSV with CRLF line endings. */
 export function toCsv(
   header: readonly string[],
-  rows: readonly (readonly (string | number | boolean | null | undefined)[])[],
+  rows: readonly (readonly CsvCell[])[],
 ): string {
-  const lines = [header.map(escapeCell).join(",")];
+  let out = csvRow(header);
   for (const row of rows) {
-    lines.push(row.map(escapeCell).join(","));
+    out += csvRow(row);
   }
-  return lines.join("\r\n") + "\r\n";
+  return out;
 }

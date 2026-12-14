@@ -1202,7 +1202,10 @@ export type AuditAction =
   | "usage_events_backfilled"
   // Wave 9: geofence arrival + geofence setting change.
   | "geofence_arrival_recorded"
-  | "merchant_settings_updated";
+  | "merchant_settings_updated"
+  // Wave 10: dedicated action for manual webhook replay (was
+  // recorded as webhook_updated with a replay note in Wave 8).
+  | "webhook_delivery_replayed";
 
 /**
  * Append-only audit entry for money movements, return confirmations,

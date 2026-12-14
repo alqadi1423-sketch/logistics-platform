@@ -1436,6 +1436,105 @@ paths:
         "403": { description: Forbidden (role/tenant) }
         "404": { description: Not found }
         "429": { description: Rate limited }
+  /merchants/{merchantId}/consumer-inbox/events:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [integrations]
+      summary: Record a non-payment inbound event through the idempotent consumer inbox (manager only; payload hashed, never stored; payment types refused)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [provider, eventId, eventType]
+              properties:
+                provider: { type: string, maxLength: 40 }
+                eventId: { type: string, maxLength: 160 }
+                eventType: { type: string, maxLength: 80, description: "Dotted lowercase, e.g. store.order_updated; payment/refund/checkout types must use the signed payment webhook" }
+                payload: { description: "Hashed (SHA-256) and discarded; never stored" }
+      responses:
+        "201": { description: "{entry, duplicate: false} — recorded; no automatic side effect applied" }
+        "200": { description: "{entry, duplicate: true} — redelivery of an already-final event; not re-processed" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/analytics:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: from
+        in: query
+        required: false
+        schema: { type: string, format: date-time }
+      - name: to
+        in: query
+        required: false
+        schema: { type: string, format: date-time }
+    get:
+      tags: [reports]
+      summary: Merchant analytics (manager only) — customer cohorts/retention, delivery duration percentiles, zone heat counts, driver scorecard with transparent proposal formula; window default 90 days, max 366
+      responses:
+        "200": { description: "{analytics: {from, to, timezone, cohorts, deliveryDurations, zoneHeat, driverScorecards, scoreFormula}}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/import/preview:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [orders]
+      summary: Column-mapping import preview/dry-run (manager only; never writes; generic header aliases suggested, row-numbered errors)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csvText]
+              properties:
+                csvText: { type: string, description: "CSV text, at most 1MB / 500 data rows" }
+                mapping: { type: object, additionalProperties: { type: string }, description: "Canonical import field -> source CSV header" }
+                defaults: { type: object, additionalProperties: { type: string }, description: "Fallbacks for unmapped/empty canonical fields" }
+                codAmountUnit: { type: string, enum: [minor, major], default: minor }
+                weightUnit: { type: string, enum: [grams, kilograms], default: grams }
+      responses:
+        "200": { description: "{preview: {headers, rowCount, suggestedMapping, mapping, sample, errors, valid}}" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/import/commit:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [orders]
+      summary: Commit a column-mapped order import (manager only; all-or-nothing, same validation/plan/transaction as canonical CSV import)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csvText]
+              properties:
+                csvText: { type: string }
+                mapping: { type: object, additionalProperties: { type: string } }
+                defaults: { type: object, additionalProperties: { type: string } }
+                codAmountUnit: { type: string, enum: [minor, major], default: minor }
+                weightUnit: { type: string, enum: [grams, kilograms], default: grams }
+      responses:
+        "201": { description: "{imported, orderIds}" }
+        "400": { description: "Validation error with row-numbered errors; nothing imported" }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
   /merchants/{merchantId}/distance-provider:
     parameters:
       - $ref: "#/components/parameters/MerchantId"
@@ -2433,7 +2532,7 @@ paths:
         "429": { description: Rate limited }
   /merchants/{merchantId}/operations/reconciliation:
     get:
-      summary: Daily reconciliation with explicit zero-difference equation (manager only, merchant timezone)
+      summary: Daily reconciliation with explicit zero-difference equation (manager only, merchant timezone; format=csv streams bounded CSV chunks)
       parameters:
         - name: merchantId
           in: path
@@ -2442,6 +2541,9 @@ paths:
         - name: date
           in: query
           schema: { type: string, format: date }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, csv] }
       responses:
         "200": { description: "{reconciliation: {equation, checks, balanced, drivers}}" }
         "400": { description: Validation error }

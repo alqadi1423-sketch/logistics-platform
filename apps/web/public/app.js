@@ -2055,6 +2055,162 @@ async function downloadCsv(suffix, filename) {
   } catch (err) { toast(err.message, false); }
 }
 
+/* Wave 10: analytics panel + column-mapping import wizard. */
+const IMPORT_FIELD_AR = {
+  customerName: "اسم العميل", customerPhone: "جوال العميل",
+  pickupAddress: "عنوان الاستلام", dropoffAddress: "عنوان التوصيل",
+  itemDescription: "وصف المنتج", externalRef: "مرجع الطلب",
+  itemQuantity: "الكمية", weightGrams: "الوزن",
+  codAmountMinor: "مبلغ التحصيل", pickupLat: "خط عرض الاستلام",
+  pickupLng: "خط طول الاستلام", dropoffLat: "خط عرض التوصيل",
+  dropoffLng: "خط طول التوصيل", priority: "الأولوية", zoneId: "المنطقة",
+};
+async function openMappedImportWizard(csvText) {
+  let preview;
+  try {
+    preview = (await api("POST", mp("/orders/import/preview"),
+      { csvText })).preview;
+  } catch (err) { toast(err.message, false); return; }
+  const fields = Object.keys(IMPORT_FIELD_AR);
+  const optionsFor = (selected) =>
+    '<option value="">— غير معيّن —</option>' +
+    preview.headers.map((h) =>
+      '<option value="' + esc(h) + '"' +
+      (h === selected ? " selected" : "") + ">" + esc(h) + "</option>",
+    ).join("");
+  const wrap = openModal(
+    "<h2>استيراد بتعيين الأعمدة</h2>" +
+    '<p class="muted u51">ملف من نظام متجر آخر: عيّن كل حقل لعموده، ' +
+    "ثم جرّب جافًا قبل التنفيذ. الاستيراد كله أو لا شيء (" +
+    num(preview.rowCount) + " سطرًا).</p>" +
+    fields.map((field) =>
+      '<div class="field"><label for="map-' + field + '">' +
+      esc(IMPORT_FIELD_AR[field]) + '</label><select id="map-' + field +
+      '">' + optionsFor(preview.mapping[field] || "") + "</select></div>",
+    ).join("") +
+    '<div class="field"><label for="mapDefaultPickup">عنوان استلام افتراضي (إن لم يوجد عمود)</label>' +
+    '<input id="mapDefaultPickup" placeholder="مستودع المتجر"></div>' +
+    '<div class="field"><label for="mapCodUnit">وحدة مبلغ التحصيل</label>' +
+    '<select id="mapCodUnit"><option value="major">ريال (مثل 150.50)</option>' +
+    '<option value="minor">هللة (مثل 15050)</option></select></div>' +
+    '<div class="field"><label for="mapWeightUnit">وحدة الوزن</label>' +
+    '<select id="mapWeightUnit"><option value="grams">غرام</option>' +
+    '<option value="kilograms">كيلوغرام</option></select></div>' +
+    '<div id="mapPreviewOut"></div>' +
+    '<div class="modal-actions">' +
+    '<button class="btn secondary" id="mapDryRun">تجريب جاف</button>' +
+    '<button class="btn" id="mapCommit">تنفيذ الاستيراد</button>' +
+    '<button class="btn secondary" id="mapCancel">إلغاء</button></div>',
+    { wide: true });
+  const collect = () => {
+    const mapping = {};
+    for (const field of fields) {
+      const value = wrap.querySelector("#map-" + field).value;
+      if (value) mapping[field] = value;
+    }
+    const pickup = wrap.querySelector("#mapDefaultPickup").value.trim();
+    return {
+      csvText,
+      mapping,
+      defaults: pickup ? { pickupAddress: pickup } : {},
+      codAmountUnit: wrap.querySelector("#mapCodUnit").value,
+      weightUnit: wrap.querySelector("#mapWeightUnit").value,
+    };
+  };
+  const showErrors = (errors) => {
+    wrap.querySelector("#mapPreviewOut").innerHTML = errors.length
+      ? '<div class="error-box">' + icon("alert") + "<div>" +
+        errors.map((x) => "السطر " + num(x.row) + ": " + esc(x.message))
+          .join("<br>") + "</div></div>"
+      : '<div class="banner info u56">' + icon("check") +
+        "<div>التجريب الجاف سليم؛ جاهز للتنفيذ.</div></div>";
+  };
+  if (preview.errors.length) showErrors(preview.errors);
+  wrap.querySelector("#mapCancel").onclick = closeModal;
+  wrap.querySelector("#mapDryRun").onclick = async () => {
+    try {
+      const result = (await api("POST", mp("/orders/import/preview"),
+        collect())).preview;
+      showErrors(result.errors);
+    } catch (err) { toast(err.message, false); }
+  };
+  wrap.querySelector("#mapCommit").onclick = async () => {
+    try {
+      const result = await api("POST", mp("/orders/import/commit"), collect());
+      closeModal();
+      toast("استُورد " + num(result.imported) + " طلبًا.");
+      await reload(false);
+      renderNav();
+      renderReports();
+    } catch (err) {
+      const errors = err.data && err.data.errors;
+      if (errors && errors.length) showErrors(errors);
+      else toast(err.message, false);
+    }
+  };
+}
+
+async function loadAnalytics() {
+  const out = $("analyticsOut");
+  if (!out) return;
+  out.innerHTML = skeletonRows(3);
+  try {
+    const a = (await api("GET", mp("/analytics"))).analytics;
+    const mins = (v) => v == null ? "—"
+      : num(Math.round(v * 10) / 10) + " دقيقة";
+    const pct = (v) => v == null ? "—" : num(Math.round(v * 100)) + "٪";
+    out.innerHTML =
+      '<div class="stat-grid">' +
+      '<div class="kpi"><span class="k-label">وسيط زمن التوصيل</span>' +
+      '<span class="k-value u50">' + mins(a.deliveryDurations.p50Minutes) +
+      "</span></div>" +
+      '<div class="kpi"><span class="k-label">زمن التوصيل p90</span>' +
+      '<span class="k-value u50">' + mins(a.deliveryDurations.p90Minutes) +
+      "</span></div>" +
+      '<div class="kpi"><span class="k-label">زمن التوصيل p95</span>' +
+      '<span class="k-value u50">' + mins(a.deliveryDurations.p95Minutes) +
+      "</span></div>" +
+      '<div class="kpi"><span class="k-label">تسليمات مقاسة</span>' +
+      '<span class="k-value u50">' + num(a.deliveryDurations.count) +
+      "</span></div></div>" +
+      (a.cohorts.length
+        ? "<h3 class='u65'>احتفاظ العملاء حسب شهر أول طلب</h3>" +
+          "<table><thead><tr><th>الشهر</th><th>عملاء جدد</th>" +
+          "<th>عادوا بعد شهر</th><th>عادوا بعد شهرين</th></tr></thead><tbody>" +
+          a.cohorts.map((c) => "<tr><td>" + esc(c.cohortMonth) +
+            "</td><td>" + num(c.customers) + "</td><td>" +
+            pct(c.retention[1] ? c.retention[1].rate : null) + "</td><td>" +
+            pct(c.retention[2] ? c.retention[2].rate : null) +
+            "</td></tr>").join("") + "</tbody></table>"
+        : "") +
+      (a.zoneHeat.length
+        ? "<h3 class='u65'>الطلبات حسب المنطقة</h3>" +
+          "<table><thead><tr><th>المنطقة</th><th>طلبات</th><th>سُلّم</th>" +
+          "<th>الحصة</th></tr></thead><tbody>" +
+          a.zoneHeat.map((z) => "<tr><td>" + esc(z.zoneName) +
+            "</td><td>" + num(z.orders) + "</td><td>" + num(z.delivered) +
+            "</td><td>" + pct(z.share) + "</td></tr>").join("") +
+          "</tbody></table>"
+        : "") +
+      (a.driverScorecards.length
+        ? "<h3 class='u65'>بطاقة أداء المناديب</h3>" +
+          '<p class="muted u43">النتيجة = ٥٠٪ نسبة التسليم + ٣٠٪ الالتزام ' +
+          "بالموعد + ٢٠٪ تحصيل كامل (أوزان مقترحة).</p>" +
+          "<table><thead><tr><th>المندوب</th><th>النتيجة</th><th>سُلّم</th>" +
+          "<th>نسبة التسليم</th><th>في الموعد</th><th>حصّل</th></tr></thead><tbody>" +
+          a.driverScorecards.map((d) => "<tr><td>" + esc(d.driverName) +
+            "</td><td>" + (d.score == null ? "—" : num(d.score)) +
+            "</td><td>" + num(d.delivered) + "</td><td>" +
+            pct(d.deliveryRate) + "</td><td>" + pct(d.onTimeRate) +
+            '</td><td class="num">' + money(d.codCollectedMinor) +
+            "</td></tr>").join("") + "</tbody></table>"
+        : "");
+  } catch (err) {
+    out.innerHTML = errorState(err.message);
+    wireRetry(out, loadAnalytics);
+  }
+}
+
 /* ================= reports ================= */
 async function renderReports() {
   const root = $("viewRoot");
@@ -2066,7 +2222,9 @@ async function renderReports() {
       ? '<button class="btn secondary" id="exportOrders">' + icon("download") +
         "تصدير الطلبات CSV</button>" +
         '<label class="btn secondary u48">' + icon("upload") +
-        'استيراد طلبات CSV<input type="file" id="importFile" accept=".csv,text/csv" class="hidden"></label>'
+        'استيراد طلبات CSV<input type="file" id="importFile" accept=".csv,text/csv" class="hidden"></label>' +
+        '<label class="btn secondary u48">' + icon("upload") +
+        'استيراد بتعيين أعمدة<input type="file" id="mappedImportFile" accept=".csv,text/csv" class="hidden"></label>'
       : "") + "</div>" +
     '<div class="card card-pad"><div class="toolbar u4">' +
     "<h3>تقرير اليوم</h3><div class='spacer'></div>" +
@@ -2083,6 +2241,13 @@ async function renderReports() {
         '<p class="muted u43">سبعة أيام من التاريخ المختار: ' +
         "نتائج التسليم، أزمنة التوصيل، النقد، وأسباب التعذر.</p>" +
         '<div id="weeklyOut">' + skeletonRows(3) + "</div></div>" +
+        '<div class="card card-pad u6">' +
+        '<div class="toolbar u4"><h3>تحليلات آخر ٩٠ يومًا</h3>' +
+        "<div class='spacer'></div>" +
+        '<button class="btn secondary" id="analyticsBtn">تحديث</button></div>' +
+        '<p class="muted u43">احتفاظ العملاء، توزيع زمن التوصيل، ' +
+        "الطلبات حسب المنطقة، وبطاقة أداء المناديب بصيغة معلنة.</p>" +
+        '<div id="analyticsOut">' + skeletonRows(3) + "</div></div>" +
         '<div class="card card-pad u6">' +
         '<div class="toolbar u4"><h3>كشف أجور مندوب</h3>' +
         "<div class='spacer'></div>" +
@@ -2191,6 +2356,14 @@ async function renderReports() {
     };
     $("weeklyBtn").onclick = loadWeekly;
     loadWeekly();
+    $("analyticsBtn").onclick = loadAnalytics;
+    loadAnalytics();
+    $("mappedImportFile").onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      openMappedImportWizard(await file.text());
+    };
     wirePayStatement();
     $("exportOrders").onclick = () =>
       downloadCsv("/export/orders.csv", "orders.csv");

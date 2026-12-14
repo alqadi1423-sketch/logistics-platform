@@ -105,7 +105,12 @@ test("errors: no path/token reflection, clean shape, 405 with Allow", async (t) 
   const notFound = await call(base, "GET", secretPath);
   assert.equal(notFound.status, 404);
   assert.deepEqual(Object.keys(notFound.data), ["error"]);
-  assert.deepEqual(Object.keys(notFound.data.error).sort(), ["code", "message"]);
+  // Wave 10: bilingual error shape (code/message + messageEn/
+  // messageAr/locale), still no reflection or internals.
+  assert.deepEqual(
+    Object.keys(notFound.data.error).sort(),
+    ["code", "locale", "message", "messageAr", "messageEn"],
+  );
   assert.ok(!JSON.stringify(notFound.data).includes("super-secret-token-value"));
   assert.ok(!/at\s+\w+\s+\(|SELECT|INSERT|sqlite/i.test(notFound.data.error.message));
 
@@ -344,7 +349,10 @@ test("xss: payload is stored as data, dashboard escapes every interpolation", as
   for (const name of ["app.js", "driver.js", "admin.js", "track.js", "ui.js",
     "index.html", "driver.html", "admin.html", "track.html"]) {
     const src = read(name);
-    assert.ok(!/\b(alert|confirm|prompt)\s*\(/.test(src),
+    // Wave 10: beforeinstallprompt's deferredPrompt.prompt() is
+    // the PWA install prompt, not a native dialog; bare
+    // alert/confirm/prompt calls remain banned.
+    assert.ok(!/(?<![\w.])(alert|confirm|prompt)\s*\(/.test(src),
       `native dialog in ${name}`);
     assert.ok(!/\sstyle=/.test(src), `inline style in ${name}`);
   }

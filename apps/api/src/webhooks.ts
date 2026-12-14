@@ -681,9 +681,10 @@ function auditDigest(entry: AuditEntry): string {
 /**
  * Appends to the domain's hash-chained audit log exactly as the
  * domain's recordAudit does (prevHash = previous entry's hash, or a
- * legacy digest anchor). There is no dedicated "webhook_replayed"
- * AuditAction yet, so the entry uses "webhook_updated" with an
- * explicit replay note naming both delivery ids.
+ * legacy digest anchor). Wave 10: the entry carries the dedicated
+ * "webhook_delivery_replayed" AuditAction (Wave 8 recorded it as
+ * webhook_updated with a replay note; old entries stay as written)
+ * plus a note naming both delivery ids.
  */
 async function appendReplayAudit(
   repo: Repository,
@@ -701,7 +702,7 @@ async function appendReplayAudit(
     id: randomUUID(),
     merchantId: input.merchantId,
     actorId: input.actorId,
-    action: "webhook_updated",
+    action: "webhook_delivery_replayed",
     orderId: null,
     driverId: null,
     amountMinor: null,

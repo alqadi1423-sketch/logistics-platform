@@ -554,6 +554,110 @@ export interface DataQualityReport {
 }
 
 
+// ---- Wave 10: generic inbox, analytics, mapped import -----------------
+// Proposal defaults only; no owner decision is invented. Analytics
+// weights/windows and import aliases are proposals (D-053).
+
+/** Non-payment inbound event recorded through the consumer inbox. */
+export interface ConsumerInboxEventInput {
+  provider: string;
+  eventId: string;
+  eventType: string;
+  /** Hashed (SHA-256) and discarded; never stored. */
+  payload?: unknown;
+}
+export interface ConsumerInboxEventResult {
+  entry: ConsumerInboxEntry;
+  duplicate: boolean;
+}
+
+export interface AnalyticsCohort {
+  /** Merchant-local month of the customer's first order, YYYY-MM. */
+  cohortMonth: string;
+  customers: number;
+  /** retention[offset] = share ordering again that many months on. */
+  retention: { monthOffset: number; activeCustomers: number; rate: number }[];
+}
+export interface DeliveryDurationStats {
+  count: number;
+  meanMinutes: number | null;
+  p50Minutes: number | null;
+  p90Minutes: number | null;
+  p95Minutes: number | null;
+  p99Minutes: number | null;
+  /** Nearest-rank percentiles over created->delivered minutes. */
+  method: "nearest-rank";
+}
+export interface ZoneHeatRow {
+  zoneId: string | null;
+  zoneName: string;
+  orders: number;
+  delivered: number;
+  failed: number;
+  returned: number;
+  share: number;
+}
+export interface DriverScorecardRow {
+  driverId: string;
+  driverName: string;
+  delivered: number;
+  failed: number;
+  returned: number;
+  outcomes: number;
+  deliveryRate: number | null;
+  onTimeDelivered: number;
+  onTimeEligible: number;
+  onTimeRate: number | null;
+  collections: number;
+  partialCollections: number;
+  partialRate: number | null;
+  codCollectedMinor: number;
+  meanDeliveryMinutes: number | null;
+  /** 0..100, null with no outcomes; see formula on the report. */
+  score: number | null;
+}
+export interface MerchantAnalytics {
+  merchantId: string;
+  from: string;
+  to: string;
+  timezone: string;
+  generatedAt: string;
+  cohorts: AnalyticsCohort[];
+  deliveryDurations: DeliveryDurationStats;
+  zoneHeat: ZoneHeatRow[];
+  driverScorecards: DriverScorecardRow[];
+  /** Transparent proposal formula; weights renormalize over present parts. */
+  scoreFormula: {
+    weights: { deliveryRate: number; onTimeRate: number; nonPartialRate: number };
+    weightsAreProposal: true;
+    description: string;
+  };
+}
+
+/** Canonical order-import field -> source CSV header name. */
+export type OrderImportMapping = Partial<Record<string, string>>;
+export interface MappedOrderImportInput {
+  csvText: string;
+  mapping?: OrderImportMapping;
+  /** Fallbacks for unmapped/empty canonical fields. */
+  defaults?: Partial<Record<string, string>>;
+  /** How a mapped codAmountMinor column is denominated. */
+  codAmountUnit?: "minor" | "major";
+  /** How a mapped weightGrams column is denominated. */
+  weightUnit?: "grams" | "kilograms";
+}
+export interface MappedOrderImportPreview {
+  headers: string[];
+  rowCount: number;
+  suggestedMapping: OrderImportMapping;
+  mapping: OrderImportMapping;
+  /** First mapped rows in canonical field shape (manager's own data). */
+  sample: Record<string, string>[];
+  /** Dry-run validation errors; empty means commit would validate. */
+  errors: ImportRowError[];
+  valid: boolean;
+}
+
 // ---- Wave 4: operations intelligence ----------------------------------
 // Read-only, manager-only. A route suggestion never assigns or
 // mutates; anomaly flags are prompts to review under proposal
@@ -5397,6 +5501,103 @@ export class LogisticsService {
   }
 
   /**
+   * Record a NON-payment inbound event through the same idempotent
+   * consumer inbox as payment events (Wave 10; Wave 9 wired only
+   * the payment webhook). Manager only. The canonical entry is
+   * committed `received` first, then finalized `processed` in the
+   * same call: processing means "recorded for downstream handling"
+   * — no automatic side effect is claimed or applied. A redelivery
+   * of a final event records a `duplicate` row and returns it
+   * without re-processing; a `received` leftover (crash) resumes.
+   * Only the payload SHA-256 is stored. Payment-family types are
+   * refused here: they must arrive via the signature-verified
+   * payment webhook, never this authenticated recording path.
+   */
+  async recordConsumerInboxEvent(
+    actorId: string,
+    merchantId: string,
+    input: ConsumerInboxEventInput,
+  ): Promise<ConsumerInboxEventResult> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const provider = requireText(input?.provider, "provider", 40);
+    const eventId = requireText(input?.eventId, "eventId", 160);
+    const eventType = requireText(input?.eventType, "eventType", 80);
+    if (!/^[a-z][a-z0-9_-]*(\.[a-z][a-z0-9_-]*)+$/.test(eventType)) {
+      throw new ValidationError(
+        "eventType must be dotted lowercase, e.g. store.order_updated",
+      );
+    }
+    if (/^(payment|refund|checkout)\./.test(eventType)) {
+      throw new ValidationError(
+        "payment events must use the signed payment webhook, not the generic inbox",
+      );
+    }
+    const payloadHash = createHash("sha256")
+      .update(canonicalJson(input.payload ?? { provider, eventId, eventType }))
+      .digest("hex");
+    const at = this.now();
+    const canonical = await this.repo.getConsumerInboxEntryByProviderEvent(
+      provider,
+      eventId,
+    );
+    if (canonical && canonical.status !== "received") {
+      // Final already. Record this redelivery under the CALLING
+      // merchant (never return another merchant's entry).
+      const duplicate: ConsumerInboxEntry = {
+        id: this.idGen(),
+        merchantId,
+        provider,
+        eventId,
+        eventType,
+        payloadHash,
+        status: "duplicate",
+        detail: "redelivery of an already-final event; not re-processed",
+        receivedAt: at,
+        processedAt: at,
+      };
+      await this.repo.transaction(async () => {
+        await this.repo.insertConsumerInboxEntry(duplicate);
+      });
+      return { entry: duplicate, duplicate: true };
+    }
+    if (canonical && canonical.merchantId !== merchantId) {
+      // A received leftover owned by another merchant: do not
+      // resume or disclose it.
+      throw new DomainError(
+        "DUPLICATE_INBOX_EVENT",
+        `Event ${provider}/${eventId} is already being processed`,
+      );
+    }
+    const entry: ConsumerInboxEntry = canonical ?? {
+      id: this.idGen(),
+      merchantId,
+      provider,
+      eventId,
+      eventType,
+      payloadHash,
+      status: "received",
+      detail: null,
+      receivedAt: at,
+      processedAt: null,
+    };
+    if (!canonical) {
+      await this.repo.transaction(async () => {
+        await this.repo.insertConsumerInboxEntry(entry);
+      });
+    }
+    const processed: ConsumerInboxEntry = {
+      ...entry,
+      status: "processed",
+      detail: "recorded; no automatic side effect applied",
+      processedAt: this.now(),
+    };
+    await this.repo.transaction(async () => {
+      await this.repo.updateConsumerInboxEntry(processed);
+    });
+    return { entry: processed, duplicate: false };
+  }
+
+  /**
    * Distance-provider status (Wave 9): manager/staff read of which
    * matrix source route suggestions use. Never returns the provider
    * URL, credentials, or API key.
@@ -7366,6 +7567,267 @@ export class LogisticsService {
     };
   }
 
+  /**
+   * Merchant analytics (Wave 10, manager only, read-only):
+   * customer cohorts/retention by first-order month (merchant
+   * timezone; customer identity = normalized phone, never output),
+   * created->delivered duration percentiles (nearest-rank), zone
+   * heat as counts only (no map), and a driver scorecard whose
+   * formula and proposal weights are returned with the data.
+   * Window [from, to), default last 90 days, max 366 days.
+   * Cohort first orders are searched in full history before `to`;
+   * retention is observed only up to `to` (right-censored months
+   * simply have no row beyond the observable offset).
+   */
+  async merchantAnalytics(
+    actorId: string,
+    merchantId: string,
+    input: { from?: string; to?: string } = {},
+  ): Promise<MerchantAnalytics> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const merchant = await this.requireMerchant(merchantId);
+    const timezone = merchantTimezone(merchant);
+    const to = input.to ? requireTimestamp(input.to, "to") : this.now();
+    const from = input.from
+      ? requireTimestamp(input.from, "from")
+      : new Date(Date.parse(to) - 90 * 24 * 3600 * 1000).toISOString();
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    if (fromMs >= toMs) {
+      throw new ValidationError("from must be before to");
+    }
+    if (toMs - fromMs > 366 * 24 * 3600 * 1000) {
+      throw new ValidationError("analytics window must be at most 366 days");
+    }
+    const inWindow = (iso: string) => {
+      const ms = Date.parse(iso);
+      return ms >= fromMs && ms < toMs;
+    };
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    const drivers = await this.repo.listDriversByMerchant(merchantId);
+    const zones = await this.repo.listZonesByMerchant(merchantId);
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const orderById = new Map(orders.map((o) => [o.id, o]));
+
+    // ---- cohorts -------------------------------------------------
+    const customerKey = (phone: string) => {
+      const digits = phone.replace(/\D/g, "");
+      return digits.length > 9 ? digits.slice(-9) : digits;
+    };
+    const monthOf = (iso: string) => localDateOf(iso, timezone).slice(0, 7);
+    const monthIndex = (month: string) =>
+      Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7)) - 1;
+    const firstMonth = new Map<string, string>();
+    const activeMonths = new Map<string, Set<string>>();
+    for (const order of orders) {
+      if (Date.parse(order.createdAt) >= toMs) continue;
+      const key = customerKey(order.customerPhone);
+      if (!key) continue;
+      const month = monthOf(order.createdAt);
+      if (!firstMonth.has(key) || month < firstMonth.get(key)!) {
+        firstMonth.set(key, month);
+      }
+      if (!activeMonths.has(key)) activeMonths.set(key, new Set());
+      activeMonths.get(key)!.add(month);
+    }
+    const cohortMembers = new Map<string, string[]>();
+    for (const [key, month] of firstMonth) {
+      // Cohort month must overlap the window (a window starting
+      // mid-month still includes that month's cohort).
+      const monthStartMs = zonedMidnightUtcMs(`${month}-01`, timezone);
+      const nextMonth = monthIndex(month) + 1;
+      const nextMonthLabel =
+        `${Math.floor(nextMonth / 12)}-${String((nextMonth % 12) + 1).padStart(2, "0")}-01`;
+      const monthEndMs = zonedMidnightUtcMs(nextMonthLabel, timezone);
+      if (monthEndMs <= fromMs || monthStartMs >= toMs) continue;
+      if (!cohortMembers.has(month)) cohortMembers.set(month, []);
+      cohortMembers.get(month)!.push(key);
+    }
+    const lastObservableMonth = monthOf(new Date(toMs - 1).toISOString());
+    const cohorts: AnalyticsCohort[] = [...cohortMembers.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([cohortMonth, members]) => {
+        const maxOffset = Math.min(
+          11,
+          monthIndex(lastObservableMonth) - monthIndex(cohortMonth),
+        );
+        const retention = [];
+        for (let offset = 0; offset <= maxOffset; offset += 1) {
+          const target = monthIndex(cohortMonth) + offset;
+          const active = members.filter((key) =>
+            [...(activeMonths.get(key) ?? [])].some(
+              (m) => monthIndex(m) === target,
+            ),
+          ).length;
+          retention.push({
+            monthOffset: offset,
+            activeCustomers: active,
+            rate: members.length === 0 ? 0 : active / members.length,
+          });
+        }
+        return { cohortMonth, customers: members.length, retention };
+      });
+
+    // ---- delivery durations --------------------------------------
+    const deliveredAt = new Map<string, string>();
+    for (const event of events) {
+      if (event.toStatus !== "delivered" || !inWindow(event.at)) continue;
+      const prev = deliveredAt.get(event.orderId);
+      if (!prev || event.at < prev) deliveredAt.set(event.orderId, event.at);
+    }
+    const durations: number[] = [];
+    for (const [orderId, at] of deliveredAt) {
+      const order = orderById.get(orderId);
+      if (!order) continue;
+      const minutes = (Date.parse(at) - Date.parse(order.createdAt)) / 60000;
+      if (minutes >= 0) durations.push(minutes);
+    }
+    durations.sort((a, b) => a - b);
+    const percentile = (p: number): number | null => {
+      if (durations.length === 0) return null;
+      const rank = Math.max(1, Math.ceil((p / 100) * durations.length));
+      return durations[rank - 1];
+    };
+    const deliveryDurations: DeliveryDurationStats = {
+      count: durations.length,
+      meanMinutes:
+        durations.length === 0
+          ? null
+          : durations.reduce((s, v) => s + v, 0) / durations.length,
+      p50Minutes: percentile(50),
+      p90Minutes: percentile(90),
+      p95Minutes: percentile(95),
+      p99Minutes: percentile(99),
+      method: "nearest-rank",
+    };
+
+    // ---- zone heat (counts only) ---------------------------------
+    const zoneName = new Map(zones.map((z) => [z.id, z.name]));
+    const heat = new Map<string | null, ZoneHeatRow>();
+    const windowOrders = orders.filter((o) => inWindow(o.createdAt));
+    for (const order of windowOrders) {
+      const zoneId = order.zoneId ?? null;
+      if (!heat.has(zoneId)) {
+        heat.set(zoneId, {
+          zoneId,
+          zoneName: zoneId ? (zoneName.get(zoneId) ?? zoneId) : "(unzoned)",
+          orders: 0, delivered: 0, failed: 0, returned: 0, share: 0,
+        });
+      }
+      const row = heat.get(zoneId)!;
+      row.orders += 1;
+      if (order.status === "delivered") row.delivered += 1;
+      if (order.status === "failed") row.failed += 1;
+      if (order.status === "returned") row.returned += 1;
+    }
+    const zoneHeat = [...heat.values()]
+      .map((row) => ({
+        ...row,
+        share: windowOrders.length === 0 ? 0 : row.orders / windowOrders.length,
+      }))
+      .sort((a, b) => b.orders - a.orders);
+
+    // ---- driver scorecard ----------------------------------------
+    const weights = { deliveryRate: 0.5, onTimeRate: 0.3, nonPartialRate: 0.2 };
+    const driverScorecards: DriverScorecardRow[] = drivers.map((driver) => {
+      const mine = events.filter(
+        (e) => e.actorId === driver.userId && inWindow(e.at),
+      );
+      const deliveredEvents = mine.filter((e) => e.toStatus === "delivered");
+      const delivered = new Set(deliveredEvents.map((e) => e.orderId)).size;
+      const failed = new Set(
+        mine.filter((e) => e.toStatus === "failed").map((e) => e.orderId),
+      ).size;
+      const returned = new Set(
+        mine.filter((e) => e.toStatus === "returned").map((e) => e.orderId),
+      ).size;
+      const outcomes = delivered + failed + returned;
+      let onTimeEligible = 0;
+      let onTimeDelivered = 0;
+      const myDurations: number[] = [];
+      for (const event of deliveredEvents) {
+        const order = orderById.get(event.orderId);
+        if (!order) continue;
+        if (order.slaDueAt) {
+          onTimeEligible += 1;
+          if (Date.parse(event.at) <= Date.parse(order.slaDueAt)) {
+            onTimeDelivered += 1;
+          }
+        }
+        const minutes =
+          (Date.parse(event.at) - Date.parse(order.createdAt)) / 60000;
+        if (minutes >= 0) myDurations.push(minutes);
+      }
+      const myCollections = collections.filter(
+        (c) => c.driverId === driver.id && inWindow(c.at),
+      );
+      const partialCollections = myCollections.filter((c) => c.partial).length;
+      const deliveryRate = outcomes === 0 ? null : delivered / outcomes;
+      const onTimeRate =
+        onTimeEligible === 0 ? null : onTimeDelivered / onTimeEligible;
+      const partialRate =
+        myCollections.length === 0
+          ? null
+          : partialCollections / myCollections.length;
+      const parts: { value: number; weight: number }[] = [];
+      if (deliveryRate !== null) {
+        parts.push({ value: deliveryRate, weight: weights.deliveryRate });
+      }
+      if (onTimeRate !== null) {
+        parts.push({ value: onTimeRate, weight: weights.onTimeRate });
+      }
+      if (partialRate !== null) {
+        parts.push({ value: 1 - partialRate, weight: weights.nonPartialRate });
+      }
+      const weightSum = parts.reduce((s, p) => s + p.weight, 0);
+      return {
+        driverId: driver.id,
+        driverName: driver.name,
+        delivered, failed, returned, outcomes,
+        deliveryRate,
+        onTimeDelivered, onTimeEligible, onTimeRate,
+        collections: myCollections.length,
+        partialCollections, partialRate,
+        codCollectedMinor: myCollections.reduce(
+          (s, c) => s + c.collectedMinor, 0,
+        ),
+        meanDeliveryMinutes:
+          myDurations.length === 0
+            ? null
+            : myDurations.reduce((s, v) => s + v, 0) / myDurations.length,
+        score:
+          outcomes === 0 || weightSum === 0
+            ? null
+            : Math.round(
+                (100 * parts.reduce((s, p) => s + p.value * p.weight, 0)) /
+                  weightSum,
+              ),
+      };
+    }).sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
+
+    return {
+      merchantId,
+      from,
+      to,
+      timezone,
+      generatedAt: this.now(),
+      cohorts,
+      deliveryDurations,
+      zoneHeat,
+      driverScorecards,
+      scoreFormula: {
+        weights,
+        weightsAreProposal: true,
+        description:
+          "score = round(100 * (0.5*deliveryRate + 0.3*onTimeRate + " +
+          "0.2*(1-partialRate)) / sum of weights of present parts); " +
+          "null when the driver has no outcomes in the window",
+      },
+    };
+  }
+
   /** Manager-only order export rows, oldest first, no secrets. */
   async exportOrders(
     actorId: string,
@@ -7507,12 +7969,10 @@ export class LogisticsService {
    * dropoffLat/Lng (each pair together or neither). One item per
    * row. At most MAX_IMPORT_ROWS data rows.
    */
-  async importOrders(
-    actorId: string,
+  private async validateOrderImport(
     merchantId: string,
     csvText: string,
-  ): Promise<{ imported: number; orderIds: string[] }> {
-    const actor = await this.requireMerchantManager(actorId, merchantId);
+  ): Promise<CreateOrderInput[]> {
     let records;
     try {
       records = parseCsv(csvText);
@@ -7683,6 +8143,16 @@ export class LogisticsService {
     if (errors.length > 0) {
       throw new OrderImportError(errors);
     }
+    return inputs;
+  }
+
+  async importOrders(
+    actorId: string,
+    merchantId: string,
+    csvText: string,
+  ): Promise<{ imported: number; orderIds: string[] }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const inputs = await this.validateOrderImport(merchantId, csvText);
     // Whole import must fit the plan's remaining monthly orders.
     await this.enforceOrderCreationAllowed(actor, merchantId, inputs.length);
     // G-05: execution is one transaction. Validation above cannot
@@ -7698,6 +8168,73 @@ export class LogisticsService {
       return ids;
     });
     return { imported: orderIds.length, orderIds };
+  }
+
+  /**
+   * Column-mapping import wizard (Wave 10): preview + dry-run for
+   * order CSVs exported from other store systems, whose headers do
+   * not match the canonical import columns. Generic aliases only
+   * (English/Arabic header names common in store exports) — no
+   * claim of compatibility with any named platform. Manager only.
+   * Preview never writes: it transforms rows to canonical shape,
+   * then runs the exact validateOrderImport rules plus the plan
+   * limit, reporting row-numbered errors.
+   */
+  async previewMappedOrderImport(
+    actorId: string,
+    merchantId: string,
+    input: MappedOrderImportInput,
+  ): Promise<MappedOrderImportPreview> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const prepared = prepareMappedOrderImport(input);
+    const errors: ImportRowError[] = [...prepared.errors];
+    if (errors.length === 0) {
+      try {
+        const inputs = await this.validateOrderImport(
+          merchantId,
+          prepared.canonicalCsv,
+        );
+        await this.enforceOrderCreationAllowed(
+          actor, merchantId, inputs.length,
+        );
+      } catch (error) {
+        if (error instanceof OrderImportError) {
+          errors.push(...error.errors);
+        } else if (error instanceof DomainError) {
+          errors.push({ row: 1, message: error.message });
+        } else {
+          throw error;
+        }
+      }
+    }
+    return {
+      headers: prepared.headers,
+      rowCount: prepared.rows.length,
+      suggestedMapping: prepared.suggestedMapping,
+      mapping: prepared.mapping,
+      sample: prepared.rows.slice(0, 5),
+      errors,
+      valid: errors.length === 0,
+    };
+  }
+
+  /**
+   * Commit a mapped import (Wave 10): transform, then the same
+   * all-or-nothing importOrders path (validation, plan limit, one
+   * transaction). Transform errors abort before anything is read
+   * as an order.
+   */
+  async commitMappedOrderImport(
+    actorId: string,
+    merchantId: string,
+    input: MappedOrderImportInput,
+  ): Promise<{ imported: number; orderIds: string[] }> {
+    await this.requireMerchantManager(actorId, merchantId);
+    const prepared = prepareMappedOrderImport(input);
+    if (prepared.errors.length > 0) {
+      throw new OrderImportError(prepared.errors);
+    }
+    return this.importOrders(actorId, merchantId, prepared.canonicalCsv);
   }
 
   /** Merchant's own manager only (export/import). */
@@ -16692,6 +17229,244 @@ function median(values: number[]): number | null {
   return sorted.length % 2 === 1
     ? sorted[mid]
     : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+
+/** Normalized header for alias matching: case/space/punct-insensitive. */
+function normalizeImportHeader(header: string): string {
+  return header
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, "")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ");
+}
+
+/**
+ * Generic store-export header aliases per canonical import field
+ * (Wave 10, proposal). Deliberately platform-agnostic: these are
+ * common English/Arabic column names, not a compatibility claim
+ * for any named store system.
+ */
+const ORDER_IMPORT_ALIASES: Record<string, readonly string[]> = {
+  customerName: ["customer name", "name", "buyer name", "shipping name",
+    "billing name", "اسم العميل", "الاسم", "اسم المستلم"],
+  customerPhone: ["customer phone", "phone", "mobile", "phone number",
+    "shipping phone", "billing phone", "رقم الجوال", "الجوال", "الهاتف",
+    "رقم الهاتف"],
+  pickupAddress: ["pickup address", "warehouse", "warehouse address",
+    "store address", "عنوان الاستلام", "المستودع", "عنوان المتجر"],
+  dropoffAddress: ["dropoff address", "delivery address",
+    "shipping address", "address", "customer address",
+    "عنوان التوصيل", "العنوان", "عنوان العميل", "عنوان الشحن"],
+  itemDescription: ["item description", "item", "product", "product name",
+    "lineitem name", "description", "المنتج", "اسم المنتج", "الوصف",
+    "وصف المنتج"],
+  externalRef: ["external ref", "order number", "order id", "order no",
+    "reference", "رقم الطلب", "مرجع الطلب"],
+  itemQuantity: ["item quantity", "quantity", "qty", "الكمية"],
+  weightGrams: ["weight grams", "weight", "الوزن"],
+  codAmountMinor: ["cod amount minor", "cod amount", "cod", "total",
+    "order total", "amount", "المبلغ", "الإجمالي", "الدفع عند الاستلام",
+    "المبلغ عند الاستلام"],
+  pickupLat: ["pickup lat", "pickup latitude"],
+  pickupLng: ["pickup lng", "pickup longitude"],
+  dropoffLat: ["dropoff lat", "dropoff latitude", "latitude", "lat"],
+  dropoffLng: ["dropoff lng", "dropoff longitude", "longitude", "lng", "lon"],
+  deliveryWindowStart: ["delivery window start", "window start"],
+  deliveryWindowEnd: ["delivery window end", "window end"],
+  priority: ["priority", "الأولوية"],
+  slaDueAt: ["sla due at", "due at", "deadline"],
+  zoneId: ["zone id", "zone", "المنطقة"],
+};
+
+/** Exact decimal -> integer scaled by 10^digits; null when malformed. */
+function decimalToScaledInt(value: string, digits: number): number | null {
+  const match = new RegExp(`^(-?)(\\d+)(?:\\.(\\d{1,${digits}}))?$`).exec(value);
+  if (!match) return null;
+  const scale = 10 ** digits;
+  const whole = Number(match[2]) * scale;
+  const frac = Number((match[3] ?? "").padEnd(digits, "0") || "0");
+  const total = whole + frac;
+  return match[1] === "-" ? -total : total;
+}
+
+interface PreparedMappedImport {
+  headers: string[];
+  suggestedMapping: OrderImportMapping;
+  mapping: OrderImportMapping;
+  rows: Record<string, string>[];
+  canonicalCsv: string;
+  errors: ImportRowError[];
+}
+
+/**
+ * Transform a foreign-header CSV into canonical import shape
+ * (Wave 10). Mapping/default/unit problems are row-numbered
+ * errors, never silent guesses: an unmapped required field with
+ * no default is an error, a mapped header that does not exist is
+ * an error, and money/weight unit conversion is exact decimal
+ * arithmetic (major->minor x100, kg->g x1000) or an error.
+ */
+function prepareMappedOrderImport(
+  input: MappedOrderImportInput,
+): PreparedMappedImport {
+  const canonicalFields: string[] = [
+    ...ORDER_IMPORT_COLUMNS.required,
+    ...ORDER_IMPORT_COLUMNS.optional,
+  ];
+  const errors: ImportRowError[] = [];
+  if (!input || typeof input.csvText !== "string") {
+    throw new ValidationError("csvText is required");
+  }
+  if (input.csvText.length > 1_000_000) {
+    throw new ValidationError("csvText must be at most 1MB");
+  }
+  const codUnit = input.codAmountUnit ?? "minor";
+  const weightUnit = input.weightUnit ?? "grams";
+  if (!["minor", "major"].includes(codUnit)) {
+    throw new ValidationError("codAmountUnit must be minor or major");
+  }
+  if (!["grams", "kilograms"].includes(weightUnit)) {
+    throw new ValidationError("weightUnit must be grams or kilograms");
+  }
+  let records;
+  try {
+    records = parseCsv(input.csvText);
+  } catch (error) {
+    if (error instanceof CsvParseError) {
+      return {
+        headers: [], suggestedMapping: {}, mapping: {}, rows: [],
+        canonicalCsv: "",
+        errors: [{ row: error.row, message: error.message }],
+      };
+    }
+    throw error;
+  }
+  if (records.length === 0) {
+    return {
+      headers: [], suggestedMapping: {}, mapping: {}, rows: [],
+      canonicalCsv: "",
+      errors: [{ row: 1, message: "CSV is empty; a header row is required" }],
+    };
+  }
+  const headers = records[0].cells.map((cell) => cell.trim());
+  const seenHeaders = new Set<string>();
+  for (const header of headers) {
+    if (seenHeaders.has(header)) {
+      errors.push({ row: 1, message: `Duplicate column: ${header}` });
+    }
+    seenHeaders.add(header);
+  }
+  // Suggested mapping: exact canonical name first, then aliases;
+  // a source header is suggested for at most one field.
+  const suggestedMapping: OrderImportMapping = {};
+  const usedSources = new Set<string>();
+  for (const field of canonicalFields) {
+    const aliases = [normalizeImportHeader(field),
+      ...(ORDER_IMPORT_ALIASES[field] ?? [])];
+    const found = headers.find(
+      (header) =>
+        !usedSources.has(header) &&
+        aliases.includes(normalizeImportHeader(header)),
+    );
+    if (found) {
+      suggestedMapping[field] = found;
+      usedSources.add(found);
+    }
+  }
+  const mapping: OrderImportMapping = { ...suggestedMapping };
+  for (const [field, source] of Object.entries(input.mapping ?? {})) {
+    if (!canonicalFields.includes(field)) {
+      errors.push({ row: 1, message: `Unknown import field: ${field}` });
+      continue;
+    }
+    if (source === null || source === undefined || source === "") {
+      delete mapping[field];
+      continue;
+    }
+    if (typeof source !== "string" || !headers.includes(source)) {
+      errors.push({
+        row: 1,
+        message: `Mapped column for ${field} not in CSV header: ${String(source)}`,
+      });
+      continue;
+    }
+    mapping[field] = source;
+  }
+  const defaults: Record<string, string> = {};
+  for (const [field, value] of Object.entries(input.defaults ?? {})) {
+    if (!canonicalFields.includes(field)) {
+      errors.push({ row: 1, message: `Unknown default field: ${field}` });
+      continue;
+    }
+    if (typeof value !== "string") {
+      errors.push({ row: 1, message: `Default for ${field} must be text` });
+      continue;
+    }
+    defaults[field] = value;
+  }
+  for (const field of ORDER_IMPORT_COLUMNS.required) {
+    if (!mapping[field] && !(defaults[field] ?? "").trim()) {
+      errors.push({
+        row: 1,
+        message: `Required field ${field} is not mapped and has no default`,
+      });
+    }
+  }
+  const rows: Record<string, string>[] = [];
+  for (const record of records.slice(1)) {
+    if (record.cells.length !== headers.length) {
+      errors.push({
+        row: record.row,
+        message: `Expected ${headers.length} fields, got ${record.cells.length}`,
+      });
+      continue;
+    }
+    const row: Record<string, string> = {};
+    for (const field of canonicalFields) {
+      const source = mapping[field];
+      const cell = source
+        ? record.cells[headers.indexOf(source)].trim()
+        : "";
+      row[field] = cell !== "" ? cell : (defaults[field] ?? "");
+    }
+    if (codUnit === "major" && row.codAmountMinor !== "") {
+      const minor = decimalToScaledInt(row.codAmountMinor, 2);
+      if (minor === null) {
+        errors.push({
+          row: record.row,
+          message: `codAmountMinor must be a decimal amount, got: ${row.codAmountMinor}`,
+        });
+      } else {
+        row.codAmountMinor = String(minor);
+      }
+    }
+    if (weightUnit === "kilograms" && row.weightGrams !== "") {
+      const grams = decimalToScaledInt(row.weightGrams, 3);
+      if (grams === null) {
+        errors.push({
+          row: record.row,
+          message: `weightGrams must be a decimal weight, got: ${row.weightGrams}`,
+        });
+      } else {
+        row.weightGrams = String(grams);
+      }
+    }
+    rows.push(row);
+  }
+  // Internal canonical CSV: plain RFC4180 quoting only. toCsv's
+  // spreadsheet formula guard must not rewrite legitimate values
+  // (e.g. a name starting with "=") on this internal round-trip.
+  const quoteCell = (value: string) =>
+    /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
+  const canonicalCsv =
+    [canonicalFields.join(",")]
+      .concat(rows.map((row) =>
+        canonicalFields.map((field) => quoteCell(row[field] ?? "")).join(","),
+      ))
+      .join("\r\n") + "\r\n";
+  return { headers, suggestedMapping, mapping, rows, canonicalCsv, errors };
 }
 
 /** Strict integer cell: empty yields the fallback, junk is an error. */
