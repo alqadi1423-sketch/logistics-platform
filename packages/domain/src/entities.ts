@@ -170,7 +170,43 @@ export interface Subscription {
   updatedAt: string;
 }
 
-export type InvoiceStatus = "draft" | "issued" | "paid" | "void";
+export type InvoiceStatus =
+  | "draft"
+  | "issued"
+  | "partially_paid"
+  | "overdue"
+  | "paid"
+  | "void";
+
+/** One recorded (possibly partial) payment against an invoice (G-29). */
+export interface InvoicePayment {
+  id: string;
+  amountMinor: number;
+  method: string;
+  reference: string | null;
+  note: string | null;
+  recordedBy: string;
+  at: string;
+}
+
+/**
+ * Credit note applied to an invoice (G-29). Append-only: it reduces
+ * the invoice balance without editing lines/totals; voiding a credit
+ * note is a future reversal record, never a delete.
+ */
+export interface CreditNote {
+  id: string;
+  /** Human-facing sequential number, e.g. CN-202612-0001. */
+  number: string;
+  merchantId: string;
+  invoiceId: string;
+  amountMinor: number;
+  reason: string;
+  status: "applied";
+  createdBy: string;
+  createdAt: string;
+  appliedAt: string;
+}
 
 export interface InvoiceLine {
   description: string;
@@ -210,6 +246,16 @@ export interface Invoice {
   paymentMethod: string | null;
   paymentReference: string | null;
   note: string | null;
+  /** Wave 2 (G-29): partial payments; absent on older records = []. */
+  payments?: InvoicePayment[];
+  /** Sum of payments, minor units; absent = paid ? totalMinor : 0. */
+  amountPaidMinor?: number;
+  /** Sum of applied credit notes, minor units; absent = 0. */
+  amountCreditedMinor?: number;
+  /** When dunning first marked the invoice overdue, else null. */
+  overdueAt?: string | null;
+  lastDunningReminderAt?: string | null;
+  dunningReminderCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -257,8 +303,38 @@ export interface Driver {
    * last known point is kept — no track history.
    */
   locationSharing?: boolean;
+  /**
+   * Wave 2 (G-28): max concurrently active orders
+   * (assigned/picked_up/in_transit/failed). Null/absent = unlimited.
+   */
+  maxActiveOrders?: number | null;
+  /**
+   * Zones this driver serves. Empty/absent = serves every zone;
+   * non-empty restricts assignment of zoned orders to listed zones.
+   */
+  zoneIds?: string[];
   createdAt: string;
 }
+
+/** Delivery zone of one merchant (Wave 2, G-28). */
+export interface Zone {
+  id: string;
+  merchantId: string;
+  name: string;
+  description: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type OrderPriority = "low" | "normal" | "high" | "urgent";
+export const ORDER_PRIORITIES: readonly OrderPriority[] = [
+  "low",
+  "normal",
+  "high",
+  "urgent",
+];
+export type AssignmentResponse = "pending" | "accepted" | "rejected";
 
 export interface OrderItem {
   description: string;
@@ -392,6 +468,24 @@ export interface Order {
    */
   retryOverrideApprovedBy?: string | null;
   retryOverrideApprovedAt?: string | null;
+  /**
+   * Human order number, sequential per merchant starting at 1
+   * (Wave 2, G-28), assigned atomically at creation on every path
+   * (dashboard, CSV import, API key). Absent on pre-Wave-2 orders.
+   */
+  orderNumber?: number;
+  /** Scheduled delivery window (ISO-8601 UTC); null/absent = none. */
+  deliveryWindowStart?: string | null;
+  deliveryWindowEnd?: string | null;
+  /** Absent on older records = "normal". */
+  priority?: OrderPriority;
+  /** SLA deadline (ISO-8601 UTC); null/absent = no SLA. */
+  slaDueAt?: string | null;
+  /** Delivery zone; null/absent = unzoned (any driver may take it). */
+  zoneId?: string | null;
+  /** Driver accept/reject state for the current assignment. */
+  assignmentResponse?: AssignmentResponse | null;
+  assignmentRespondedAt?: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
@@ -647,6 +741,13 @@ export interface DebtWriteOff {
 }
 
 export type ReturnStatus = "pending" | "confirmed";
+/** What the merchant did with returned goods (Wave 2). */
+export type ReturnDisposition = "restock" | "damaged" | "dispose";
+export const RETURN_DISPOSITIONS: readonly ReturnDisposition[] = [
+  "restock",
+  "damaged",
+  "dispose",
+];
 
 /**
  * A returned order on its way back to the merchant. Created when the
@@ -663,6 +764,16 @@ export interface OrderReturn {
   /** Canonical reason code (G-10); absent on pre-Wave-1 returns. */
   reasonCode?: OrderReasonCode | null;
   conditionNote: string | null;
+  /**
+   * Condition note as first reported (Wave 2). Confirmation may set
+   * conditionNote to the receipt note (legacy behaviour), but the
+   * original report is preserved here and never overwritten.
+   */
+  originalConditionNote?: string | null;
+  /** Manager's receipt condition note at confirmation. */
+  confirmationConditionNote?: string | null;
+  disposition?: ReturnDisposition | null;
+  dispositionNote?: string | null;
   status: ReturnStatus;
   createdAt: string;
   receivedBackAt: string | null;
@@ -709,7 +820,23 @@ export type AuditAction =
   | "invoice_generated"
   | "invoice_issued"
   | "invoice_paid"
-  | "invoice_voided";
+  | "invoice_voided"
+  // Wave 2 (G-22/G-28/G-29/G-30).
+  | "zone_created"
+  | "zone_updated"
+  | "zone_deleted"
+  | "driver_capacity_updated"
+  | "order_reassigned"
+  | "assignment_accepted"
+  | "assignment_rejected"
+  | "invoice_overdue"
+  | "invoice_dunning_reminder"
+  | "credit_note_issued"
+  | "data_request_created"
+  | "data_request_updated"
+  | "merchant_data_exported"
+  | "audit_exported"
+  | "retention_purge_run";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -725,7 +852,50 @@ export interface AuditEntry {
   driverId: string | null;
   amountMinor: number | null;
   note: string | null;
+  /** Human summary of state before/after (G-22); null when n/a. */
+  beforeSummary?: string | null;
+  afterSummary?: string | null;
+  /**
+   * Hash chain (G-22): hash = SHA-256 over the canonical entry
+   * including prevHash (previous entry's hash, a legacy digest, or
+   * null for the first hashed entry). Absent on pre-Wave-2 entries,
+   * which verification tolerates as legacy.
+   */
+  prevHash?: string | null;
+  hash?: string;
   at: string;
+}
+
+// ---- Data rights (Wave 2, G-30) -------------------------------------
+
+export type DataRequestType = "export" | "delete" | "correct";
+export type DataRequestStatus =
+  | "pending"
+  | "in_review"
+  | "completed"
+  | "rejected";
+
+/**
+ * A data-subject rights request handled by the merchant (manager).
+ * Completion never deletes money/audit/order records: a delete
+ * request anonymizes customer PII on terminal orders only.
+ */
+export interface DataRequest {
+  id: string;
+  merchantId: string;
+  type: DataRequestType;
+  /** Who the data is about, e.g. customer phone or user email. */
+  subjectRef: string;
+  description: string | null;
+  status: DataRequestStatus;
+  requestedBy: string;
+  requestedAt: string;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
+  completedAt: string | null;
+  /** Orders anonymized when a delete request completed. */
+  anonymizedOrders?: number;
 }
 
 // ---- Integrations: merchant API keys and webhooks -------------------
@@ -760,6 +930,7 @@ export interface ApiKey {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  expiresAt?: string | null;
 }
 
 /** API-key view safe to return: no hash, no secret. */

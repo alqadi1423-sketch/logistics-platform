@@ -13,7 +13,8 @@ info:
       (orders:read / orders:write / reports:read)، لمتجره فقط، وعلى
       نقاط محددة فقط موسومة في هذا الملف.
 
-    المال دائمًا بالهللات (أعداد صحيحة، minor units). الأخطاء بشكل
+    مسارات موسومة x-implementation-status: planned مقترحات عقد
+    لم تُنفذ بعد. المال دائمًا بالهللات (أعداد صحيحة، minor units). الأخطاء بشكل
     `{error: {code, message, messageAr?}}`.
 servers:
   - url: http://localhost:3000
@@ -784,159 +785,1001 @@ paths:
                 type: object
                 properties:
                   delivery: { $ref: "#/components/schemas/WebhookDelivery" }
-  /merchants/{merchantId}/webhook-deliveries:
+  /metrics:
+    get:
+      tags: [admin]
+      summary: Prometheus metrics text (METRICS_TOKEN bearer when set)
+      security: []
+      description: Bearer METRICS_TOKEN required when configured; otherwise restrict at proxy.
+      responses:
+        "200": { description: "Prometheus text exposition" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /auth/access-key:
+    get:
+      tags: [auth]
+      summary: Access-key status (expiry; never the secret)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /auth/access-key/revoke:
+    post:
+      tags: [auth]
+      summary: Revoke own access key
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /auth/access-key/reissue:
+    post:
+      tags: [auth]
+      summary: Reissue own access key (shown once)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/users/{userId}/disable:
     parameters:
       - $ref: "#/components/parameters/MerchantId"
-      - name: limit
-        in: query
-        schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
-    get:
-      tags: [integrations]
-      summary: Recent webhook deliveries, newest first (manager)
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Disable user
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
       responses:
-        "200":
-          description: "{deliveries}"
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  deliveries:
-                    type: array
-                    items: { $ref: "#/components/schemas/WebhookDelivery" }
-components:
-  securitySchemes:
-    bearerSession:
-      type: http
-      scheme: bearer
-      description: Session token from POST /login
-    merchantApiKey:
-      type: http
-      scheme: bearer
-      description: |
-        Merchant API key (lk_...) with scopes. Only valid on endpoints
-        that declare the matching scope, and only for its own merchant.
-  parameters:
-    MerchantId:
-      name: merchantId
-      in: path
-      required: true
-      schema: { type: string }
-    OrderId:
-      name: orderId
-      in: path
-      required: true
-      schema: { type: string }
-  schemas:
-    GeoPoint:
-      type: object
-      required: [lat, lng]
-      properties:
-        lat: { type: number, minimum: -90, maximum: 90 }
-        lng: { type: number, minimum: -180, maximum: 180 }
-    CreateOrder:
-      type: object
-      required: [customerName, customerPhone, pickupAddress, dropoffAddress, items]
-      properties:
-        externalRef:
-          type: [string, "null"]
-          maxLength: 120
-          description: Store's own reference; unique per merchant
-        customerName: { type: string, maxLength: 120 }
-        customerPhone: { type: string }
-        pickupAddress: { type: string, maxLength: 500 }
-        dropoffAddress: { type: string, maxLength: 500 }
-        pickupLocation:
-          oneOf:
-            - $ref: "#/components/schemas/GeoPoint"
-            - { type: "null" }
-        dropoffLocation:
-          oneOf:
-            - $ref: "#/components/schemas/GeoPoint"
-            - { type: "null" }
-        items:
-          type: array
-          minItems: 1
-          items:
-            type: object
-            required: [description, quantity]
-            properties:
-              description: { type: string, maxLength: 300 }
-              quantity: { type: integer, minimum: 1 }
-        weightGrams: { type: [integer, "null"], minimum: 1 }
-        codAmountMinor:
-          type: integer
-          minimum: 0
-          description: Cash on delivery, halalas
-    Order:
-      type: object
-      properties:
-        id: { type: string }
-        merchantId: { type: string }
-        externalRef: { type: [string, "null"] }
-        customerName: { type: string }
-        customerPhone: { type: string }
-        pickupAddress: { type: string }
-        dropoffAddress: { type: string }
-        status:
-          type: string
-          enum: [new, assigned, picked_up, in_transit, delivered, failed, returned, cancelled]
-        driverId: { type: [string, "null"] }
-        codAmountMinor: { type: integer }
-        trackingToken: { type: string }
-        createdAt: { type: string, format: date-time }
-        updatedAt: { type: string, format: date-time }
-    ApiKey:
-      type: object
-      properties:
-        id: { type: string }
-        merchantId: { type: string }
-        name: { type: string }
-        prefix:
-          type: string
-          description: Non-secret head of the secret, e.g. lk_a1b2c3d4
-        scopes:
-          type: array
-          items:
-            type: string
-            enum: [orders:read, orders:write, reports:read]
-        createdBy: { type: string }
-        createdAt: { type: string, format: date-time }
-        lastUsedAt: { type: [string, "null"], format: date-time }
-        revokedAt: { type: [string, "null"], format: date-time }
-    WebhookEvent:
-      type: string
-      enum: [order.created, order.status_changed, order.delivered, order.failed, cod.handed_over]
-    Webhook:
-      type: object
-      properties:
-        id: { type: string }
-        merchantId: { type: string }
-        url: { type: string, format: uri }
-        events:
-          type: array
-          items: { $ref: "#/components/schemas/WebhookEvent" }
-        enabled: { type: boolean }
-        disabledReason: { type: [string, "null"] }
-        consecutiveFailures: { type: integer }
-        createdAt: { type: string, format: date-time }
-        updatedAt: { type: string, format: date-time }
-    WebhookDelivery:
-      type: object
-      properties:
-        id: { type: string }
-        merchantId: { type: string }
-        endpointId: { type: string }
-        event:
-          type: string
-          description: Subscribed event, or webhook.test for test pings
-        payload: { type: object }
-        status:
-          type: string
-          enum: [pending, delivered, failed]
-        attempts: { type: integer }
-        lastError: { type: [string, "null"] }
-        lastStatusCode: { type: [integer, "null"] }
-        nextAttemptAt: { type: [string, "null"], format: date-time }
-        createdAt: { type: string, format: date-time }
-        deliveredAt: { type: [string, "null"], format: date-time }
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/users/{userId}/enable:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Enable user
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/users/{userId}/role:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Change user role
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/users/{userId}/access-key/revoke:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Revoke user access key (manager)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/users/{userId}/access-key/reissue:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Reissue user access key (manager, shown once)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/drivers/{driverId}/active:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Activate/deactivate driver
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/stuck:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [orders]
+      summary: Stuck orders needing attention
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/edit:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Edit order fields (audited change record)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/changes:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [orders]
+      summary: Order change history
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/approve-retry:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Approve delivery retry after failure
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/confirmation-code/reset:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Reset customer confirmation code
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/tracking-token/rotate:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Rotate tracking token (old link dies)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/proof-photo:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [orders]
+      summary: Proof-of-delivery photo (authorized; binary)
+      responses:
+        "200": { description: "Image bytes (jpeg/png/webp)" }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/handovers:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [drivers]
+      summary: COD handovers list
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/handovers/{handoverId}/acknowledge:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: handoverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Driver acknowledges handover
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/handovers/{handoverId}/dispute:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: handoverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Driver disputes handover amount
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/handovers/{handoverId}/resolve-dispute:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: handoverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Resolve handover dispute (manager)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/handovers/{handoverId}/reverse:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: handoverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Reverse handover (correction, audited)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/drivers/{driverId}/cash-adjustments:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Record cash adjustment (difference/correction)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/cash-adjustments:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [drivers]
+      summary: Cash adjustments list
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/customer-debts:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [orders]
+      summary: Open customer COD debts
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/customer-debt:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    get:
+      tags: [orders]
+      summary: Customer debt for one order
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/debt-collections:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Collect customer debt (partial allowed)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/orders/{orderId}/debt-write-off:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - $ref: "#/components/parameters/OrderId"
+    post:
+      tags: [orders]
+      summary: Write off customer debt (manager)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/notifications:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [reports]
+      summary: Notification outbox (manager; secrets scrubbed after send)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/audit:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [reports]
+      summary: Audit entries for merchant (manager)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/drivers/{driverId}/location:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [drivers]
+      summary: Driver last shared location (manager)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/subscription:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [admin]
+      summary: Current subscription + plan limits
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/settings:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [admin]
+      summary: Merchant settings/profile
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      tags: [admin]
+      summary: Update merchant settings/profile
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/invoices:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [admin]
+      summary: Merchant invoices list
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/invoices/{invoiceRef}:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: invoiceRef
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [admin]
+      summary: One invoice by id or number
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/webhooks/{webhookId}/rotate-secret:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: webhookId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [integrations]
+      summary: Rotate webhook signing secret (new secret shown once)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/drivers/{driverId}/capacity:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+      - name: driverId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [drivers]
+      summary: Set driver daily capacity
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants:
+    get:
+      tags: [admin]
+      summary: All merchants (platform admin)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    get:
+      tags: [admin]
+      summary: One merchant detail (platform admin)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/suspend:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Suspend merchant
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/reactivate:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Reactivate merchant
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/extend-trial:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Extend trial
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/change-plan:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Change subscription plan
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/cancel-subscription:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Cancel subscription
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/reactivate-subscription:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Reactivate subscription
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/merchants/{merchantId}/generate-invoice:
+    parameters:
+      - $ref: "#/components/parameters/MerchantId"
+    post:
+      tags: [admin]
+      summary: Generate invoice for current period
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/plans:
+    get:
+      tags: [admin]
+      summary: Plan catalogue (admin)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+    post:
+      tags: [admin]
+      summary: Create plan
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/plans/{planId}:
+    parameters:
+      - name: planId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Update plan
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices:
+    get:
+      tags: [admin]
+      summary: All invoices (admin)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices/{invoiceId}/issue:
+    parameters:
+      - name: invoiceId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Issue draft invoice
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices/{invoiceId}/pay:
+    parameters:
+      - name: invoiceId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Mark invoice paid (manual payment)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/invoices/{invoiceId}/void:
+    parameters:
+      - name: invoiceId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [admin]
+      summary: Void invoice
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/subscriptions/sweep:
+    post:
+      tags: [admin]
+      summary: Sweep expired trials/periods
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/totals:
+    get:
+      tags: [admin]
+      summary: Platform totals
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/audit:
+    get:
+      tags: [admin]
+      summary: Platform audit entries (admin)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "404": { description: Not found }
+        "429": { description: Rate limited }
+  /admin/retention-purge:
+    post:
+      tags: [admin]
+      summary: Run retention purge (dry-run by default)
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "429": { description: Rate limited }
+  /merchants/{merchantId}/retention-purge:
+    post:
+      tags: [merchants]
+      summary: Run merchant retention purge (dry-run by default)
+      parameters:
+        - name: merchantId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: OK }
+        "400": { description: Validation error }
+        "401": { description: Unauthorized }
+        "403": { description: Forbidden (role/tenant) }
+        "429": { description: Rate limited }

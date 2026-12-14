@@ -1,6 +1,12 @@
+import type { SmtpConfig } from "./email.ts";
+
 /**
- * Environment configuration with fail-fast validation (Phase B).
- * Every variable is documented in .env.example. Invalid values
+ * Environment configuration with fail-fast validation (Phase B,
+ * extended Wave 2: G-16/G-17/G-18/G-19/G-25/G-26).
+ * Variables are documented in .env.example and docs/NOTIFICATIONS.md
+ * / docs/DEPLOYMENT.md. Secret values (tokens, SMTP password,
+ * encryption keys) are validated without ever being echoed into
+ * error messages, and must never be logged by callers. Invalid values
  * abort startup with all problems listed at once, instead of
  * silently falling back to a surprising default.
  */
@@ -9,7 +15,12 @@ export interface AppConfig {
   nodeEnv: "development" | "test" | "production";
   port: number;
   databasePath: string;
-  /** Optional; postgres:// is recognized but not yet implemented. */
+  /**
+   * Optional; postgres:// is recognized but REFUSED: the schema/RLS
+   * SQL exists (db/postgres/001_schema.sql, G-16/G-24) but there is
+   * no PostgreSQL driver/repository yet (zero-dependency rule), so
+   * startup fails loudly instead of silently using SQLite.
+   */
   databaseUrl: string | null;
   trustProxy: boolean;
   enableHsts: boolean;
@@ -29,7 +40,30 @@ export interface AppConfig {
    * provider is chosen. Default: log outside production, none in
    * production. See docs/NOTIFICATIONS.md.
    */
-  notificationProvider: "log" | "none";
+  notificationProvider: "log" | "none" | "http";
+  /** Generic HTTPS notification endpoint (NOTIFICATION_HTTP_URL). */
+  notificationHttpUrl: string | null;
+  /** Bearer token for that endpoint (secret; never log). */
+  notificationHttpToken: string | null;
+  notificationHttpTimeoutMs: number;
+  /** Dev-only http:// notification endpoint; refused in production. */
+  notificationAllowHttp: boolean;
+  /** SMTP sender config (G-17); null = no email provider configured. */
+  smtp: SmtpConfig | null;
+  /** Expose GET /metrics (integrator wires the route). Default true. */
+  metricsEnabled: boolean;
+  /** Optional bearer token required for /metrics (secret; never log). */
+  metricsToken: string | null;
+  /** AES-256-GCM key, 32-byte base64 (secret; never log). */
+  backupEncryptionKey: string | null;
+  /** Offsite backup hook command, execFile without shell (G-19). */
+  backupOffsiteCommand: string | null;
+  /** AES-256-GCM key for webhook secrets at rest (secret; never log). */
+  webhookSecretEncryptionKey: string | null;
+  /** Per-merchant request cap per minute (G-25 multi-dimension limits). */
+  rateLimitPerMerchantPerMinute: number;
+  /** Per-user request cap per minute (G-25). */
+  rateLimitPerUserPerMinute: number;
   /** Seconds between outbox drain passes when a provider is on. */
   notificationIntervalSeconds: number;
   /** Public base URL for tracking links in notifications; "" = relative. */
@@ -103,6 +137,24 @@ function parseIntInRange(
   return value;
 }
 
+/** Validates a 32-byte base64 secret key without echoing its value. */
+function parseEncryptionKeyVar(
+  env: Record<string, string | undefined>,
+  name: string,
+  problems: string[],
+): string | null {
+  const raw = env[name]?.trim();
+  if (!raw) return null;
+  if (Buffer.from(raw, "base64").length !== 32) {
+    problems.push(
+      `${name} must be a 32-byte key, base64-encoded ` +
+        "(generate: node -e \"console.log(require('crypto').randomBytes(32).toString('base64'))\")",
+    );
+    return null;
+  }
+  return raw;
+}
+
 export function loadConfig(
   env: Record<string, string | undefined> = process.env,
 ): AppConfig {
@@ -129,8 +181,12 @@ export function loadConfig(
   if (databaseUrl !== null) {
     if (/^postgres(ql)?:\/\//.test(databaseUrl)) {
       problems.push(
-        "DATABASE_URL postgres:// is not implemented yet (Phase C); " +
-          "use DATABASE_PATH with SQLite for now — see docs/DATABASE.md",
+        "DATABASE_URL postgres:// is not implemented yet: the PostgreSQL " +
+          "schema + RLS policies exist (db/postgres/001_schema.sql) but " +
+          "there is no PostgreSQL driver/repository in this build " +
+          "(zero-dependency rule; adding one is an owner decision). " +
+          "Unset DATABASE_URL and use DATABASE_PATH with SQLite — " +
+          "see docs/DATABASE.md",
       );
     } else if (!databaseUrl.startsWith("sqlite:")) {
       problems.push(
@@ -171,14 +227,64 @@ export function loadConfig(
   const providerRaw = (env.NOTIFICATION_PROVIDER ?? "").trim().toLowerCase();
   let notificationProvider: AppConfig["notificationProvider"] =
     nodeEnv === "production" ? "none" : "log";
-  if (providerRaw === "log" || providerRaw === "none") {
+  if (providerRaw === "log" || providerRaw === "none" || providerRaw === "http") {
     notificationProvider = providerRaw;
   } else if (providerRaw !== "") {
     problems.push(
-      `NOTIFICATION_PROVIDER must be log|none, got "${env.NOTIFICATION_PROVIDER}" ` +
-        "(a real WhatsApp/SMS provider is not implemented yet — docs/NOTIFICATIONS.md)",
+      `NOTIFICATION_PROVIDER must be log|none|http, got "${env.NOTIFICATION_PROVIDER}" ` +
+        "(http = generic HTTPS endpoint, docs/NOTIFICATIONS.md)",
     );
   }
+  const notificationAllowHttp = parseBool(
+    env,
+    "NOTIFICATION_ALLOW_HTTP",
+    false,
+    problems,
+  );
+  if (notificationAllowHttp && nodeEnv === "production") {
+    problems.push(
+      "NOTIFICATION_ALLOW_HTTP must never be enabled in production " +
+        "(notification payloads carry confirmation codes; https only)",
+    );
+  }
+  const notificationHttpUrl = env.NOTIFICATION_HTTP_URL?.trim()
+    ? env.NOTIFICATION_HTTP_URL.trim()
+    : null;
+  if (notificationProvider === "http" && notificationHttpUrl === null) {
+    problems.push(
+      "NOTIFICATION_HTTP_URL is required when NOTIFICATION_PROVIDER=http",
+    );
+  }
+  if (notificationHttpUrl !== null) {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(notificationHttpUrl);
+    } catch {
+      problems.push("NOTIFICATION_HTTP_URL must be a valid URL");
+    }
+    if (parsed) {
+      const httpsOk = parsed.protocol === "https:";
+      const httpOk = parsed.protocol === "http:" && notificationAllowHttp;
+      if (!httpsOk && !httpOk) {
+        problems.push(
+          "NOTIFICATION_HTTP_URL must be https:// " +
+            "(http:// only with NOTIFICATION_ALLOW_HTTP=1 outside production)",
+        );
+      }
+      if (parsed.username || parsed.password) {
+        problems.push(
+          "NOTIFICATION_HTTP_URL must not contain credentials; " +
+            "use NOTIFICATION_HTTP_TOKEN instead",
+        );
+      }
+    }
+  }
+  const notificationHttpToken = env.NOTIFICATION_HTTP_TOKEN?.trim()
+    ? env.NOTIFICATION_HTTP_TOKEN.trim()
+    : null;
+  const notificationHttpTimeoutMs =
+    parseIntInRange(env, "NOTIFICATION_HTTP_TIMEOUT_SECONDS", 10, 1, 60, problems) *
+    1000;
   const notificationIntervalSeconds = parseIntInRange(
     env,
     "NOTIFICATION_INTERVAL_SECONDS",
@@ -222,6 +328,78 @@ export function loadConfig(
     problems,
   );
 
+  // SMTP (G-17): configured iff SMTP_HOST is set; partial config is
+  // an error, never a silent fallback. Password never echoed.
+  let smtp: SmtpConfig | null = null;
+  const smtpHost = env.SMTP_HOST?.trim() ? env.SMTP_HOST.trim() : null;
+  const smtpFrom = env.SMTP_FROM?.trim() ? env.SMTP_FROM.trim() : null;
+  const smtpUser = env.SMTP_USER?.trim() ? env.SMTP_USER.trim() : null;
+  const smtpPass = env.SMTP_PASS ? env.SMTP_PASS : null;
+  if (smtpHost !== null || smtpFrom !== null || smtpUser !== null) {
+    if (smtpHost === null) problems.push("SMTP_HOST is required to enable email");
+    if (smtpFrom === null || !smtpFrom.includes("@")) {
+      problems.push("SMTP_FROM must be an email address (required with SMTP_HOST)");
+    }
+    if ((smtpUser === null) !== (smtpPass === null)) {
+      problems.push("SMTP_USER and SMTP_PASS must be set together");
+    }
+    const smtpSecure = parseBool(env, "SMTP_SECURE", false, problems);
+    const smtpPort = parseIntInRange(
+      env,
+      "SMTP_PORT",
+      smtpSecure ? 465 : 587,
+      1,
+      65535,
+      problems,
+    );
+    if (smtpHost !== null && smtpFrom !== null && smtpFrom.includes("@")) {
+      smtp = {
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpSecure,
+        starttls: parseBool(env, "SMTP_STARTTLS", !smtpSecure, problems),
+        user: smtpUser,
+        pass: smtpPass,
+        from: smtpFrom,
+        timeoutMs:
+          parseIntInRange(env, "SMTP_TIMEOUT_SECONDS", 15, 1, 120, problems) *
+          1000,
+      };
+    }
+  }
+
+  const metricsEnabled = parseBool(env, "METRICS_ENABLED", true, problems);
+  const metricsToken = env.METRICS_TOKEN?.trim() ? env.METRICS_TOKEN.trim() : null;
+  const backupEncryptionKey = parseEncryptionKeyVar(
+    env,
+    "BACKUP_ENCRYPTION_KEY",
+    problems,
+  );
+  const backupOffsiteCommand = env.BACKUP_OFFSITE_COMMAND?.trim()
+    ? env.BACKUP_OFFSITE_COMMAND.trim()
+    : null;
+  const webhookSecretEncryptionKey = parseEncryptionKeyVar(
+    env,
+    "WEBHOOK_SECRET_ENCRYPTION_KEY",
+    problems,
+  );
+  const rateLimitPerMerchantPerMinute = parseIntInRange(
+    env,
+    "RATE_LIMIT_PER_MERCHANT_PER_MINUTE",
+    600,
+    1,
+    100_000,
+    problems,
+  );
+  const rateLimitPerUserPerMinute = parseIntInRange(
+    env,
+    "RATE_LIMIT_PER_USER_PER_MINUTE",
+    300,
+    1,
+    100_000,
+    problems,
+  );
+
   if (problems.length > 0) {
     throw new ConfigError(problems);
   }
@@ -246,5 +424,17 @@ export function loadConfig(
     requireEmailVerificationForOrders,
     webhookAllowHttp,
     webhookIntervalSeconds,
+    notificationHttpUrl,
+    notificationHttpToken,
+    notificationHttpTimeoutMs,
+    notificationAllowHttp,
+    smtp,
+    metricsEnabled,
+    metricsToken,
+    backupEncryptionKey,
+    backupOffsiteCommand,
+    webhookSecretEncryptionKey,
+    rateLimitPerMerchantPerMinute,
+    rateLimitPerUserPerMinute,
   };
 }

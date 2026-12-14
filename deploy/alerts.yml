@@ -1,0 +1,54 @@
+# Prometheus alert rules (G-18, SPEC §9.4). Load into Prometheus
+# rule_files; route via Alertmanager to the owner's channel.
+# Thresholds are pilot proposals — tune after real traffic, do not
+# promise them to customers. Metrics come from GET /metrics
+# (apps/api/src/metrics.ts); scrape config is operator-side.
+groups:
+  - name: logistics-platform
+    rules:
+      - alert: AppDown
+        expr: up{job="logistics-platform"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "App not scrapable / down for 2m (check /ready, container, Caddy)"
+      - alert: High5xxRate
+        expr: |
+          sum(rate(http_errors_total[5m]))
+            / clamp_min(sum(rate(http_requests_total[5m])), 0.01) > 0.05
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "5xx rate above 5% for 5m"
+      - alert: SlowP95
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) > 0.5
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "HTTP p95 above 500ms for 10m (SPEC §9.1 proposed budget)"
+      - alert: OutboxBacklog
+        expr: outbox_pending > 100
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Outbox {{ $labels.queue }} pending > 100 for 10m (provider down?)"
+      - alert: OutboxStale
+        expr: outbox_oldest_age_seconds > 900
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Oldest {{ $labels.queue }} outbox row older than 15m — customers not notified"
+      - alert: BackupStale
+        expr: time() - backup_last_success_timestamp_seconds > 129600
+        for: 1h
+        labels: { severity: critical }
+        annotations:
+          summary: "No successful backup bundle in 36h (RPO proposal 24h, SPEC §9.5)"
+      - alert: WorkerErrors
+        expr: sum by (kind) (rate(app_errors_total[10m])) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Worker/app errors ({{ $labels.kind }}) sustained for 10m"

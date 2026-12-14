@@ -93,6 +93,12 @@ CREATE INDEX IF NOT EXISTS idx_auth_tokens_user
 -- plaintext (only its hash lives in auth_tokens): when an email
 -- provider is wired (Phase C/D) it mints/delivers through its own
 -- secure channel and marks rows sent.
+CREATE TABLE IF NOT EXISTS auth_login_lockout (
+  user_id TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  window_started_at INTEGER NOT NULL,
+  locked_until INTEGER
+);
 CREATE TABLE IF NOT EXISTS auth_email_outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL,
@@ -343,7 +349,28 @@ export class AuthStore {
         `Password must be ${PASSWORD_MIN_LENGTH}-${PASSWORD_MAX_LENGTH} characters`,
       );
     }
+    const common = new Set(["password123","1234567890","qwertyuiop","letmein123","admin12345","changeme123"]);
+    if (common.has(password.toLowerCase()) || new Set(password).size < 4) {
+      throw new Error("Password is too common or repetitive");
+    }
     return password;
+  }
+
+  /** Wave 2 (S-014): account lockout after repeated failures. */
+  loginLockStatus(userId: string, now: number = Date.now()): { locked: boolean; lockedUntil: string | null; failures: number } {
+    const row:any=this.db.prepare("SELECT failures, locked_until FROM auth_login_lockout WHERE user_id=?").get(userId);
+    if(!row) return {locked:false,lockedUntil:null,failures:0};
+    const until=row.locked_until===null?null:Number(row.locked_until);
+    return {locked: until!==null && until>now, lockedUntil: until?new Date(until).toISOString():null, failures:Number(row.failures)};
+  }
+  clearLoginLockout(userId:string):void{this.db.prepare("DELETE FROM auth_login_lockout WHERE user_id=?").run(userId);}
+  private recordLoginFailure(userId:string):void{
+    const now=Date.now(); const windowMs=15*60*1000;
+    const row:any=this.db.prepare("SELECT failures, window_started_at FROM auth_login_lockout WHERE user_id=?").get(userId);
+    let failures=1; let started=now;
+    if(row && now-Number(row.window_started_at)<=windowMs){failures=Number(row.failures)+1;started=Number(row.window_started_at);}
+    const lockedUntil=failures>=8?now+15*60*1000:null;
+    this.db.prepare(`INSERT INTO auth_login_lockout(user_id,failures,window_started_at,locked_until) VALUES(?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET failures=excluded.failures,window_started_at=excluded.window_started_at,locked_until=excluded.locked_until`).run(userId,failures,started,lockedUntil);
   }
 
   async setPassword(userId: string, password: unknown): Promise<void> {
@@ -394,6 +421,7 @@ export class AuthStore {
     ) {
       return false;
     }
+    if (userId && this.loginLockStatus(userId).locked) return false;
     const row: any = userId
       ? this.db
           .prepare(
@@ -427,7 +455,9 @@ export class AuthStore {
     const matches =
       derived.length === expected.length &&
       timingSafeEqual(derived, expected);
-    return row !== undefined && matches;
+    const ok = row !== undefined && matches;
+    if (userId) { if (ok) this.clearLoginLockout(userId); else if (row) this.recordLoginFailure(userId); }
+    return ok;
   }
 
   // ---- one-time tokens: password reset / email verification ---------

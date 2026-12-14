@@ -3,6 +3,7 @@ export * from "./csv.ts";
 export * from "./geo.ts";
 export * from "./errors.ts";
 export * from "./order.ts";
+export * from "./pagination.ts";
 export * from "./repository.ts";
 export * from "./services.ts";
 export * from "./sqlite-repository.ts";

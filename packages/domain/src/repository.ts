@@ -5,6 +5,8 @@ import type {
   CashAdjustment,
   CodCollection,
   CodHandover,
+  CreditNote,
+  DataRequest,
   DebtCollection,
   DebtWriteOff,
   Driver,
@@ -24,6 +26,7 @@ import type {
   ProofOfDelivery,
   Role,
   User,
+  Zone,
 } from "./entities.ts";
 
 /**
@@ -196,6 +199,33 @@ export interface Repository {
   listPendingWebhookDeliveries(limit: number): Promise<WebhookDelivery[]>;
   /** Drops still-pending deliveries of a deleted endpoint. */
   deletePendingWebhookDeliveries(endpointId: string): Promise<void>;
+
+  // Wave 2 (G-28): delivery zones.
+  insertZone(zone: Zone): Promise<void>;
+  updateZone(zone: Zone): Promise<void>;
+  deleteZone(id: string): Promise<void>;
+  getZone(id: string): Promise<Zone | null>;
+  listZonesByMerchant(merchantId: string): Promise<Zone[]>;
+
+  // Wave 2 (G-29): credit notes (append-only).
+  insertCreditNote(note: CreditNote): Promise<void>;
+  getCreditNote(id: string): Promise<CreditNote | null>;
+  listCreditNotesByMerchant(merchantId: string): Promise<CreditNote[]>;
+  listCreditNotes(): Promise<CreditNote[]>;
+
+  // Wave 2 (G-30): data-subject requests.
+  insertDataRequest(request: DataRequest): Promise<void>;
+  updateDataRequest(request: DataRequest): Promise<void>;
+  getDataRequest(id: string): Promise<DataRequest | null>;
+  listDataRequestsByMerchant(merchantId: string): Promise<DataRequest[]>;
+
+  // Wave 2 (G-30) retention purge support. Deleting money, audit,
+  // or order records is deliberately NOT representable here.
+  deleteNotification(id: string): Promise<void>;
+  listNotifications(): Promise<Notification[]>;
+  deleteWebhookDelivery(id: string): Promise<void>;
+  listWebhookDeliveries(): Promise<WebhookDelivery[]>;
+  listDriverLocations(merchantId?: string): Promise<DriverLocation[]>;
 }
 
 function clone<T>(value: T): T {
@@ -272,6 +302,9 @@ export class InMemoryRepository implements Repository {
   debtCollections: DebtCollection[];
   debtWriteOffs: DebtWriteOff[];
   orderChanges: OrderChange[];
+  zones: Map<string, Zone>;
+  creditNotes: Map<string, CreditNote>;
+  dataRequests: Map<string, DataRequest>;
   private transactions = new RepositoryTransactionRunner();
 
   constructor() {
@@ -297,6 +330,9 @@ export class InMemoryRepository implements Repository {
     this.debtCollections = [];
     this.debtWriteOffs = [];
     this.orderChanges = [];
+    this.zones = new Map();
+    this.creditNotes = new Map();
+    this.dataRequests = new Map();
   }
 
   /**
@@ -329,6 +365,9 @@ export class InMemoryRepository implements Repository {
       "debtCollections",
       "debtWriteOffs",
       "orderChanges",
+      "zones",
+      "creditNotes",
+      "dataRequests",
     ] as const;
     return this.transactions.run(
       {
@@ -850,5 +889,77 @@ export class InMemoryRepository implements Repository {
         this.webhookDeliveries.delete(id);
       }
     }
+  }
+
+  // ---- Wave 2 -------------------------------------------------------
+  async insertZone(zone: Zone): Promise<void> {
+    this.zones.set(zone.id, clone(zone));
+  }
+  async updateZone(zone: Zone): Promise<void> {
+    this.zones.set(zone.id, clone(zone));
+  }
+  async deleteZone(id: string): Promise<void> {
+    this.zones.delete(id);
+  }
+  async getZone(id: string): Promise<Zone | null> {
+    const zone = this.zones.get(id);
+    return zone ? clone(zone) : null;
+  }
+  async listZonesByMerchant(merchantId: string): Promise<Zone[]> {
+    return [...this.zones.values()]
+      .filter((zone) => zone.merchantId === merchantId)
+      .map(clone);
+  }
+  async insertCreditNote(note: CreditNote): Promise<void> {
+    this.creditNotes.set(note.id, clone(note));
+  }
+  async getCreditNote(id: string): Promise<CreditNote | null> {
+    const note = this.creditNotes.get(id);
+    return note ? clone(note) : null;
+  }
+  async listCreditNotesByMerchant(merchantId: string): Promise<CreditNote[]> {
+    return [...this.creditNotes.values()]
+      .filter((note) => note.merchantId === merchantId)
+      .map(clone);
+  }
+  async listCreditNotes(): Promise<CreditNote[]> {
+    return [...this.creditNotes.values()].map(clone);
+  }
+  async insertDataRequest(request: DataRequest): Promise<void> {
+    this.dataRequests.set(request.id, clone(request));
+  }
+  async updateDataRequest(request: DataRequest): Promise<void> {
+    this.dataRequests.set(request.id, clone(request));
+  }
+  async getDataRequest(id: string): Promise<DataRequest | null> {
+    const request = this.dataRequests.get(id);
+    return request ? clone(request) : null;
+  }
+  async listDataRequestsByMerchant(
+    merchantId: string,
+  ): Promise<DataRequest[]> {
+    return [...this.dataRequests.values()]
+      .filter((request) => request.merchantId === merchantId)
+      .map(clone);
+  }
+  async deleteNotification(id: string): Promise<void> {
+    this.notifications.delete(id);
+  }
+  async listNotifications(): Promise<Notification[]> {
+    return [...this.notifications.values()].map(clone);
+  }
+  async deleteWebhookDelivery(id: string): Promise<void> {
+    this.webhookDeliveries.delete(id);
+  }
+  async listWebhookDeliveries(): Promise<WebhookDelivery[]> {
+    return [...this.webhookDeliveries.values()].map(clone);
+  }
+  async listDriverLocations(merchantId?: string): Promise<DriverLocation[]> {
+    return [...this.driverLocations.values()]
+      .filter(
+        (location) =>
+          merchantId === undefined || location.merchantId === merchantId,
+      )
+      .map(clone);
   }
 }

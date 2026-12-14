@@ -5,6 +5,8 @@ import type {
   CashAdjustment,
   CodCollection,
   CodHandover,
+  CreditNote,
+  DataRequest,
   DebtCollection,
   DebtWriteOff,
   Driver,
@@ -24,6 +26,7 @@ import type {
   ProofOfDelivery,
   Role,
   User,
+  Zone,
 } from "./entities.ts";
 import {
   RepositoryTransactionRunner,
@@ -78,6 +81,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status TEXT NOT NULL,
   tracking_token TEXT NOT NULL UNIQUE,
   external_ref TEXT,
+  order_number INTEGER,
   payload TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_external_ref
@@ -256,6 +260,32 @@ CREATE TABLE IF NOT EXISTS order_changes (
 );
 CREATE INDEX IF NOT EXISTS idx_order_changes_order
   ON order_changes (merchant_id, order_id);
+CREATE TABLE IF NOT EXISTS zones (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_zones_merchant ON zones (merchant_id);
+CREATE TABLE IF NOT EXISTS credit_notes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  number TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_credit_notes_merchant
+  ON credit_notes (merchant_id);
+CREATE TABLE IF NOT EXISTS data_requests (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_data_requests_merchant
+  ON data_requests (merchant_id, status);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -367,6 +397,29 @@ export class SqliteRepository implements Repository {
     this.db.exec(
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_external_ref
        ON orders (merchant_id, external_ref) WHERE external_ref IS NOT NULL`,
+    );
+    // Wave 2 (G-28): orders.order_number is the per-merchant human
+    // sequence (payload stays canonical); unique per merchant when
+    // present so a duplicate assignment fails at the database too.
+    if (!orderColumns.some((c) => c.name === "order_number")) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN order_number INTEGER");
+      const rows = this.db
+        .prepare("SELECT id, payload FROM orders WHERE order_number IS NULL")
+        .all() as any[];
+      const update = this.db.prepare(
+        "UPDATE orders SET order_number = ? WHERE id = ?",
+      );
+      for (const row of rows) {
+        try {
+          update.run(JSON.parse(row.payload).orderNumber ?? null, row.id);
+        } catch {
+          // Corrupt payload: leave null; payload remains canonical.
+        }
+      }
+    }
+    this.db.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_order_number
+       ON orders (merchant_id, order_number) WHERE order_number IS NOT NULL`,
     );
   }
 
@@ -654,11 +707,13 @@ export class SqliteRepository implements Repository {
     this.db
       .prepare(
         `INSERT INTO orders
-           (id, merchant_id, status, tracking_token, external_ref, payload)
-         VALUES (?, ?, ?, ?, ?, ?)
+           (id, merchant_id, status, tracking_token, external_ref,
+            order_number, payload)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            merchant_id = excluded.merchant_id,
            status = excluded.status,
+           order_number = excluded.order_number,
            tracking_token = excluded.tracking_token,
            external_ref = excluded.external_ref,
            payload = excluded.payload`,
@@ -669,6 +724,7 @@ export class SqliteRepository implements Repository {
         order.status,
         order.trackingToken,
         order.externalRef ?? null,
+        order.orderNumber ?? null,
         payloadOf(order),
       );
   }
@@ -1309,5 +1365,129 @@ export class SqliteRepository implements Repository {
          WHERE endpoint_id = ? AND status = 'pending'`,
       )
       .run(endpointId);
+  }
+
+  // ---- Wave 2 -------------------------------------------------------
+  async insertZone(zone: Zone): Promise<void> {
+    this.upsertZone(zone);
+  }
+  async updateZone(zone: Zone): Promise<void> {
+    this.upsertZone(zone);
+  }
+  upsertZone(zone: Zone): void {
+    this.db
+      .prepare(
+        `INSERT INTO zones (id, merchant_id, payload) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           payload = excluded.payload`,
+      )
+      .run(zone.id, zone.merchantId, payloadOf(zone));
+  }
+  async deleteZone(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM zones WHERE id = ?").run(id);
+  }
+  async getZone(id: string): Promise<Zone | null> {
+    return parse<Zone>(
+      this.db.prepare("SELECT payload FROM zones WHERE id = ?").get(id),
+    );
+  }
+  async listZonesByMerchant(merchantId: string): Promise<Zone[]> {
+    return parseAll<Zone>(
+      this.db
+        .prepare("SELECT payload FROM zones WHERE merchant_id = ? ORDER BY seq")
+        .all(merchantId),
+    );
+  }
+  async insertCreditNote(note: CreditNote): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO credit_notes (id, merchant_id, invoice_id, number, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(note.id, note.merchantId, note.invoiceId, note.number, payloadOf(note));
+  }
+  async getCreditNote(id: string): Promise<CreditNote | null> {
+    return parse<CreditNote>(
+      this.db.prepare("SELECT payload FROM credit_notes WHERE id = ?").get(id),
+    );
+  }
+  async listCreditNotesByMerchant(merchantId: string): Promise<CreditNote[]> {
+    return parseAll<CreditNote>(
+      this.db
+        .prepare(
+          "SELECT payload FROM credit_notes WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async listCreditNotes(): Promise<CreditNote[]> {
+    return parseAll<CreditNote>(
+      this.db.prepare("SELECT payload FROM credit_notes ORDER BY seq").all(),
+    );
+  }
+  async insertDataRequest(request: DataRequest): Promise<void> {
+    this.upsertDataRequest(request);
+  }
+  async updateDataRequest(request: DataRequest): Promise<void> {
+    this.upsertDataRequest(request);
+  }
+  upsertDataRequest(request: DataRequest): void {
+    this.db
+      .prepare(
+        `INSERT INTO data_requests (id, merchant_id, status, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           merchant_id = excluded.merchant_id,
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(request.id, request.merchantId, request.status, payloadOf(request));
+  }
+  async getDataRequest(id: string): Promise<DataRequest | null> {
+    return parse<DataRequest>(
+      this.db.prepare("SELECT payload FROM data_requests WHERE id = ?").get(id),
+    );
+  }
+  async listDataRequestsByMerchant(
+    merchantId: string,
+  ): Promise<DataRequest[]> {
+    return parseAll<DataRequest>(
+      this.db
+        .prepare(
+          "SELECT payload FROM data_requests WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async deleteNotification(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM notifications WHERE id = ?").run(id);
+  }
+  async listNotifications(): Promise<Notification[]> {
+    return parseAll<Notification>(
+      this.db.prepare("SELECT payload FROM notifications ORDER BY seq").all(),
+    );
+  }
+  async deleteWebhookDelivery(id: string): Promise<void> {
+    this.db.prepare("DELETE FROM webhook_deliveries WHERE id = ?").run(id);
+  }
+  async listWebhookDeliveries(): Promise<WebhookDelivery[]> {
+    return parseAll<WebhookDelivery>(
+      this.db
+        .prepare("SELECT payload FROM webhook_deliveries ORDER BY seq")
+        .all(),
+    );
+  }
+  async listDriverLocations(merchantId?: string): Promise<DriverLocation[]> {
+    if (merchantId === undefined) {
+      return parseAll<DriverLocation>(
+        this.db.prepare("SELECT payload FROM driver_locations").all(),
+      );
+    }
+    return parseAll<DriverLocation>(
+      this.db
+        .prepare("SELECT payload FROM driver_locations WHERE merchant_id = ?")
+        .all(merchantId),
+    );
   }
 }

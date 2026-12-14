@@ -10,11 +10,13 @@ import type {
  * The domain outbox stays channel-agnostic: every order status
  * change enqueues a Notification with a templateKey. This module
  * renders Arabic message text from the template and hands it to a
- * provider. The only provider today is log-only (development); a
- * real WhatsApp/SMS provider is an owner decision with per-message
- * cost — see docs/NOTIFICATIONS.md. Until then the worker is off in
- * production so outbox rows (which carry the confirmation code)
- * accumulate instead of being marked sent and scrubbed.
+ * provider. Providers: log-only (development), none (worker off,
+ * outbox accumulates), and a generic HTTPS endpoint (G-17) the
+ * operator points at their WhatsApp/SMS gateway — channel choice
+ * and per-message cost remain an owner decision, see
+ * docs/NOTIFICATIONS.md. Production default stays "none" so outbox
+ * rows (which carry the confirmation code) are never marked sent
+ * without a real channel.
  */
 
 export interface NotificationMessage {
@@ -231,4 +233,125 @@ export function createNotificationWorker(
       }
     },
   };
+}
+
+/**
+ * Generic HTTPS notification provider (G-17): POSTs the rendered
+ * message as JSON to an operator-configured endpoint (a WhatsApp/
+ * SMS gateway adapter, an internal relay, ...). The endpoint is
+ * operator configuration, not merchant input, but the same SSRF
+ * hygiene applies: https only (http only when explicitly allowed
+ * outside production), no credentials in the URL, redirects not
+ * followed, bearer token from env sent as a header and never
+ * logged. Non-2xx throws (status only, response body not echoed —
+ * it may contain provider-side detail); the outbox dispatcher
+ * retries with backoff.
+ *
+ * Payload: {notificationId, merchantId, orderId, recipientType,
+ * recipientPhone, templateKey, text}. `text` may contain the
+ * customer confirmation code — the endpoint must be trusted.
+ * Idempotency-Key = notificationId so a retry after a timeout can
+ * be deduplicated by the receiver.
+ */
+export interface HttpNotificationProviderOptions {
+  endpoint: string;
+  bearerToken?: string | null;
+  timeoutMs?: number;
+  allowHttp?: boolean;
+  fetchImpl?: typeof fetch;
+}
+
+export class HttpNotificationProvider implements NotificationProvider {
+  readonly name = "http";
+  private endpoint: URL;
+  private bearerToken: string | null;
+  private timeoutMs: number;
+  private fetchImpl: typeof fetch;
+
+  constructor(options: HttpNotificationProviderOptions) {
+    let url: URL;
+    try {
+      url = new URL(options.endpoint);
+    } catch {
+      throw new Error("Notification HTTP endpoint must be a valid URL");
+    }
+    if (
+      url.protocol !== "https:" &&
+      !(options.allowHttp === true && url.protocol === "http:")
+    ) {
+      throw new Error(
+        "Notification HTTP endpoint must be https:// " +
+          "(http:// only with allowHttp outside production)",
+      );
+    }
+    if (url.username || url.password) {
+      throw new Error(
+        "Notification HTTP endpoint must not contain credentials; use a bearer token",
+      );
+    }
+    this.endpoint = url;
+    this.bearerToken = options.bearerToken ?? null;
+    this.timeoutMs = options.timeoutMs ?? 10_000;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+  }
+
+  async send(message: NotificationMessage): Promise<void> {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "user-agent": "logistics-platform-notifications/1",
+      "idempotency-key": message.notificationId,
+    };
+    if (this.bearerToken) {
+      headers.authorization = `Bearer ${this.bearerToken}`;
+    }
+    const response = await this.fetchImpl(this.endpoint, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(this.timeoutMs),
+      headers,
+      body: JSON.stringify(message),
+    });
+    await response.arrayBuffer().catch(() => undefined);
+    if (response.status < 200 || response.status >= 300) {
+      throw new Error(
+        `Notification endpoint returned HTTP ${response.status}`,
+      );
+    }
+  }
+}
+
+/**
+ * Provider selection from config (log|none|http). Returns null for
+ * "none" — the worker stays off and outbox rows accumulate unsent
+ * rather than being marked delivered.
+ */
+export function createNotificationProvider(config: {
+  notificationProvider: "log" | "none" | "http";
+  notificationHttpUrl?: string | null;
+  notificationHttpToken?: string | null;
+  notificationHttpTimeoutMs?: number;
+  notificationAllowHttp?: boolean;
+  logger?: (line: string) => void;
+  fetchImpl?: typeof fetch;
+}): NotificationProvider | null {
+  switch (config.notificationProvider) {
+    case "none":
+      return null;
+    case "log":
+      return new LogNotificationProvider(config.logger);
+    case "http": {
+      if (!config.notificationHttpUrl) {
+        throw new Error(
+          "NOTIFICATION_HTTP_URL is required when NOTIFICATION_PROVIDER=http",
+        );
+      }
+      return new HttpNotificationProvider({
+        endpoint: config.notificationHttpUrl,
+        bearerToken: config.notificationHttpToken ?? null,
+        timeoutMs: config.notificationHttpTimeoutMs,
+        allowHttp: config.notificationAllowHttp,
+        fetchImpl: config.fetchImpl,
+      });
+    }
+  }
 }

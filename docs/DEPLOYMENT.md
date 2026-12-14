@@ -165,8 +165,72 @@ curl -s https://النطاق/ready
 ## ما لم يتم بعد بصراحة
 
 - لا خادم ولا نطاق ولا نشر فعلي ولا شهادة حقيقية.
-- لا مزود بريد، ولا PostgreSQL حي (docs/DATABASE.md)، ولا مراقبة
-  خارجية، ولا نشر آلي عند الدمج.
+- مزودا HTTPS/SMTP جاهزان كوديًا بلا حساب/قناة مختارة؛ لا PostgreSQL
+  حي (مخطط وRLS فقط، docs/DATABASE.md)، ولا مراقبة خارجية مشغلة،
+  ولا نشر آلي عند الدمج (CI يختبر ويبني فقط).
 - اختبار حمل مستدام وقياس سعة على بيئة منشورة.
 - معيار خروج المرحلة ج (نشر دون خطوات يدوية ورجوع مجرّب على
   الإنتاج) لا يتحقق إلا بعد قرارات الخادم والنطاق وتنفيذ أول نشر.
+
+
+## موجة ٢: مراقبة وتنبيه ونسخ حزمة وCI (G-18/G-19/G-20)
+
+### مقاييس وتنبيهات (G-18)
+
+- سجل Prometheus بلا اعتماديات (`apps/api/src/metrics.ts`):
+  `http_requests_total{method,route,status}`، هستوغرام
+  `http_request_duration_seconds`، `http_errors_total`،
+  `app_errors_total{kind}`، `outbox_pending{queue}`،
+  `outbox_oldest_age_seconds{queue}`،
+  `backup_last_success_timestamp_seconds`. تسميات من مجموعات
+  مغلقة فقط (قالب مسار لا معرّفات) — `normalizeRoute` يطوي
+  المعرّفات والرموز.
+- نقطة `GET /metrics` خطوة دمج في الخادم: عيّن `METRICS_TOKEN`
+  (Bearer) أو قيّدها عند الوكيل؛ `METRICS_ENABLED=0` يعطلها.
+- قواعد تنبيه جاهزة في `deploy/alerts.yml` (توقف، 5xx، p95،
+  تراكم/قدم Outbox، قدم نسخ، أخطاء عمال) — عتبات مقترحة للتجريبي
+  تُضبط بعد حركة حقيقية. يلزم Prometheus/Alertmanager أو خدمة
+  مكافئة عند المشغل (قرار/كلفة) لتوجيه التنبيه لقناة المالك.
+
+**Runbook مختصر:** `AppDown` → افحص `/ready` وحاويات compose
+وسجلات Caddy. `OutboxStale` → المزود/القناة متوقفة: افحص
+`NOTIFICATION_PROVIDER` ونقطة HTTPS وحدود كلفة المزود، الصندوق
+يحتفظ بالرسائل فلا فقدان لكن رموز التأكيد تتأخر. `BackupStale`
+→ شغّل `node scripts/backup.mjs` يدويًا وافحص القرص وخطاف
+الخارجي. `High5xxRate/SlowP95` → سجلات JSON بحسب المسار، ثم
+قرص/ذاكرة، ثم رجوع للإصدار السابق إن بدأ مع نشر.
+
+### نسخ حزمة مشفرة وخارج خادم واستعادة (G-19)
+
+- `node scripts/backup.mjs` ينتج افتراضيًا حزمة
+  `logistics-bundle-<stamp>/`: ‏`database.db` ‏(VACUUM INTO) +
+  `proofs/` + `manifest.json` ببصمة SHA-256 لكل ملف.
+  `--no-bundle` للملف المفرد القديم. الاحتفاظ `BACKUP_KEEP`
+  يطبق على كل نوع.
+- `BACKUP_ENCRYPTION_KEY` (٣٢ بايت base64): تشفير AES-256-GCM
+  لكل ملف (`.enc`). احفظ المفتاح **منفصلًا** عن النسخ؛ فقدانه =
+  فقدان النسخ المشفرة بلا استرجاع.
+- `BACKUP_OFFSITE_COMMAND`: خطاف نقل خارج الخادم يُنفذ بـ
+  execFile **بلا shell** ومسار الحزمة آخر وسيط — فضّل سكربت
+  غلاف (`/usr/local/bin/backup-offsite.sh`) يرفع لتخزين كائنات.
+- الاستعادة والتحقق: `node scripts/restore.mjs --verify <bundle>`
+  و`node scripts/restore.mjs <bundle> <targetDir> [--force]`.
+  التحقق من البيان (وفك التشفير) يسبق أي كتابة؛ حزمة فاسدة لا
+  تستعيد شيئًا. **تدريب شهري موثق:** استعد أحدث حزمة لمجلد خدش،
+  أقلع عليها، سجّل دخولًا، افحص طلبًا وصورة إثبات معروفة، وسجّل
+  التاريخ والنتيجة (SPEC §9.5).
+- جاهزية Pilot بفحص واحد: `node scripts/pilot-readiness.mjs`
+  (و`--strict` يجعل التحذيرات فشلًا، `--url` يفحص `/ready`).
+  لا يفحص قرارات المالك (مدينة/عميل/تسعير/قانوني).
+
+### CI ونشر (G-20)
+
+- `.github/workflows/test.yml`: فحص صياغة كل المصادر، تحليل
+  OpenAPI/alerts/compose، `npm test` كاملة، وبناء صورة Docker
+  وإقلاعها وفحص `/health`+`/ready` وحمل دخاني بعتبات
+  (p95 ≤ 500ms وخطأ ≤ 1% عبر `pilot-readiness --load-stats`).
+- النشر يبقى يدويًا موثقًا أعلاه حتى يوجد خادم ونطاق وسر نشر؛
+  CI لا ينشر شيئًا. قبل كل نشر: نسخة حزمة فورية + وسم الصورة
+  الحالية للرجوع كما في قسم الرجوع.
+- PostgreSQL: ملف تعريف `postgres` في compose للتجربة والتحقق
+  من المخطط فقط؛ التطبيق لا يتصل به بعد (docs/DATABASE.md).

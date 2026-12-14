@@ -27,11 +27,17 @@ import {
   type ProofPhotoContentType,
 } from "./proof-photo.ts";
 import {
+  createNotificationProvider,
   createNotificationWorker,
-  LogNotificationProvider,
   type NotificationProvider,
   type NotificationWorker,
 } from "./notifications.ts";
+import { createMetricsRegistry, normalizeRoute } from "./metrics.ts";
+import { createEmailSender, type EmailSender } from "./email.ts";
+import {
+  encryptWebhookSecret,
+  rotateWebhookSecret,
+} from "./webhooks.ts";
 import {
   AuthStore,
   RESET_TOKEN_TTL_MS,
@@ -49,6 +55,7 @@ import {
 import {
   DEFAULT_RATE_LIMITS,
   RateLimiter,
+  rateLimitKey,
   type RateLimitRule,
 } from "./rate-limit.ts";
 
@@ -508,7 +515,11 @@ export interface AppOptions {
    * "log"/"none". Default from config; without config, "none" so
    * tests never drain the outbox implicitly.
    */
-  notificationProvider?: NotificationProvider | "log" | "none";
+  notificationProvider?: NotificationProvider | "log" | "none" | "http";
+  emailSender?: EmailSender | null;
+  metricsEnabled?: boolean;
+  metricsToken?: string | null;
+  webhookSecretEncryptionKey?: string | null;
   publicBaseUrl?: string;
   notificationRetryBaseMs?: number;
   /** Self-service signup on/off (Phase F; config SIGNUP_ENABLED). */
@@ -569,6 +580,10 @@ export function createApp(options: AppOptions = {}): any {
   const logger = options.logger ?? null;
   const rateLimiter = new RateLimiter({
     ...DEFAULT_RATE_LIMITS,
+    ...(config ? {
+      merchant: { limit: config.rateLimitPerMerchantPerMinute, windowMs: 60000 },
+      user: { limit: config.rateLimitPerUserPerMinute, windowMs: 60000 },
+    } : {}),
     ...(options.rateLimits ?? {}),
   });
   auth.cleanupExpiredSessions();
@@ -658,11 +673,25 @@ export function createApp(options: AppOptions = {}): any {
   const providerOption =
     options.notificationProvider ?? config?.notificationProvider ?? "none";
   const notificationProvider: NotificationProvider | null =
-    providerOption === "none"
-      ? null
-      : providerOption === "log"
-        ? new LogNotificationProvider(logger ?? undefined)
-        : providerOption;
+    typeof providerOption === "object"
+      ? providerOption
+      : createNotificationProvider({
+          notificationProvider: providerOption,
+          notificationHttpUrl: config?.notificationHttpUrl ?? null,
+          notificationHttpToken: config?.notificationHttpToken ?? null,
+          notificationHttpTimeoutMs: config?.notificationHttpTimeoutMs,
+          notificationAllowHttp: config?.notificationAllowHttp ?? false,
+          logger: logger ?? undefined,
+        });
+  const emailSender: EmailSender | null =
+    options.emailSender ?? (config?.smtp ? createEmailSender(config.smtp) : null);
+  const metrics = createMetricsRegistry();
+  const metricsEnabled = options.metricsEnabled ?? config?.metricsEnabled ?? true;
+  const metricsToken = options.metricsToken ?? config?.metricsToken ?? null;
+  const webhookSecretKey =
+    options.webhookSecretEncryptionKey ??
+    config?.webhookSecretEncryptionKey ??
+    null;
   const notificationWorker: NotificationWorker | null =
     notificationProvider === null
       ? null
@@ -683,6 +712,7 @@ export function createApp(options: AppOptions = {}): any {
     allowHttp: webhookAllowHttp,
     resolver: options.webhookResolver,
     fetchImpl: options.webhookFetch,
+    secretEncryptionKey: webhookSecretKey,
   });
   const webhookWorker: WebhookWorker = createWebhookWorker({
     service,
@@ -842,12 +872,27 @@ export function createApp(options: AppOptions = {}): any {
   }
 
   /** Verification token + outbox row; dev token only in dev mode. */
+  async function sendAuthEmail(user: any, purpose: string, token: string): Promise<void> {
+    if (!emailSender || !user?.email) return;
+    const base = (options.publicBaseUrl ?? config?.publicBaseUrl ?? "").replace(/\/+$/, "");
+    const isReset = purpose === "password_reset";
+    try {
+      await emailSender.send({
+        to: user.email,
+        subject: isReset ? "استعادة كلمة المرور" : "تأكيد البريد الإلكتروني",
+        text: `${isReset ? "لاستعادة كلمة المرور" : "لتأكيد بريدك"} استخدم الرمز التالي:\n${token}\n${base ? `أو افتح: ${base}/?authToken=${encodeURIComponent(token)}&purpose=${purpose}` : ""}\nإن لم تطلب هذا فتجاهل الرسالة.`,
+      });
+    } catch {
+      logger?.(JSON.stringify({ ts: new Date().toISOString(), kind: "auth_email_failed", purpose }));
+    }
+  }
   function issueVerification(userId: string): Record<string, unknown> {
     const token = auth.createOneTimeToken(
       userId,
       "email_verification",
       VERIFY_TOKEN_TTL_MS,
     );
+    void repo.getUser(userId).then((u) => sendAuthEmail(u, "email_verification", token));
     return devAuthTokens ? { devToken: token } : {};
   }
 
@@ -1109,6 +1154,7 @@ export function createApp(options: AppOptions = {}): any {
             "password_reset",
             RESET_TOKEN_TTL_MS,
           );
+          await sendAuthEmail(user, "password_reset", token);
           if (devAuthTokens) dev = { devToken: token };
         }
         return { status: 202, body: { ok: true, ...dev } };
@@ -1143,6 +1189,7 @@ export function createApp(options: AppOptions = {}): any {
         // Reset revokes all sessions and the access key (G-12).
         auth.revokeAllSessions(userId);
         auth.revokeAccessKey(userId);
+        auth.clearLoginLockout(userId);
         return { body: { ok: true } };
       },
     },
@@ -1373,13 +1420,15 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers$/,
       auth: true,
       secretIssuing: true,
-      bodyFields: ["name", "email", "phone", "vehicle", "password"],
+      bodyFields: ["name", "email", "phone", "vehicle", "password", "maxActiveOrders", "zoneIds"],
       handler: async ({ actorId, params, body }) => {
         const driver = await service.createDriver(actorId, params.merchantId, {
           name: body.name,
           email: body.email,
           phone: body.phone,
           vehicle: body.vehicle ?? null,
+          maxActiveOrders: body.maxActiveOrders ?? null,
+          zoneIds: body.zoneIds ?? [],
         });
         await maybeSetPassword(driver.userId, body.password);
         const accessKey = auth.issueAccessKey(driver.userId);
@@ -1429,7 +1478,7 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
       apiKeyScope: "orders:write",
-      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor"],
+      bodyFields: ["externalRef", "customerName", "customerPhone", "pickupAddress", "dropoffAddress", "pickupLocation", "dropoffLocation", "items", "weightGrams", "codAmountMinor", "zoneId", "deliveryWindowStart", "deliveryWindowEnd", "priority", "slaDueAt"],
       handler: async ({ actorId, apiKey, params, body }) => {
         rejectUnknownKeys(body.items, ["description", "quantity"], "items");
         rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
@@ -1445,6 +1494,11 @@ export function createApp(options: AppOptions = {}): any {
           items: body.items,
           weightGrams: body.weightGrams ?? null,
           codAmountMinor: body.codAmountMinor ?? 0,
+          zoneId: body.zoneId ?? null,
+          deliveryWindowStart: body.deliveryWindowStart ?? null,
+          deliveryWindowEnd: body.deliveryWindowEnd ?? null,
+          priority: body.priority ?? "normal",
+          slaDueAt: body.slaDueAt ?? null,
         };
         const order = apiKey
           ? await service.apiCreateOrder(apiKey, input)
@@ -1465,11 +1519,21 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders$/,
       auth: true,
       apiKeyScope: "orders:read",
-      handler: async ({ actorId, apiKey, params }) => {
+      handler: async ({ actorId, apiKey, params, query }) => {
+        const includeToken = await viewerSeesTrackingToken(actorId, apiKey);
+        if (!apiKey && (query.has("limit") || query.has("cursor"))) {
+          const page = await service.listOrdersPage(actorId, params.merchantId, {
+            limit: query.has("limit") ? Number(query.get("limit")) : undefined,
+            cursor: query.get("cursor") ?? undefined,
+            status: (query.get("status") as any) ?? undefined,
+            driverId: query.get("driverId") ?? undefined,
+            zoneId: query.get("zoneId") ?? undefined,
+          });
+          return { body: { orders: page.items.map((o) => publicOrder(o, includeToken)), nextCursor: page.nextCursor, total: page.total } };
+        }
         const orders = apiKey
           ? await service.apiListOrders(apiKey)
           : await service.listOrders(actorId, params.merchantId);
-        const includeToken = await viewerSeesTrackingToken(actorId, apiKey);
         return {
           body: { orders: orders.map((o) => publicOrder(o, includeToken)) },
         };
@@ -1957,6 +2021,7 @@ export function createApp(options: AppOptions = {}): any {
               amountMinor: body.amountMinor,
               reason: body.reason,
               note: body.note ?? null,
+              amountMinor: body.amountMinor,
             },
           ),
         },
@@ -2599,12 +2664,12 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys$/,
       auth: true,
       secretIssuing: true,
-      bodyFields: ["name", "scopes"],
+      bodyFields: ["name", "scopes", "expiresInDays"],
       handler: async ({ actorId, params, body }) => {
         const { apiKey, secret } = await service.createApiKey(
           actorId,
           params.merchantId,
-          { name: body.name, scopes: body.scopes },
+          { name: body.name, scopes: body.scopes, expiresInDays: body.expiresInDays ?? null },
         );
         return { status: 201, body: { apiKey, secret } };
       },
@@ -2650,6 +2715,9 @@ export function createApp(options: AppOptions = {}): any {
           { url: body.url, events: body.events },
           { allowHttp: webhookAllowHttp },
         );
+        if (webhookSecretKey) {
+          await service.replaceWebhookSecret(actorId, params.merchantId, webhook.id, encryptWebhookSecret(secret, webhookSecretKey, webhook.id));
+        }
         return { status: 201, body: { webhook, secret } };
       },
     },
@@ -2955,7 +3023,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/pay$/,
       auth: true,
-      bodyFields: ["method", "reference", "note"],
+      bodyFields: ["method", "reference", "note", "amountMinor"],
       handler: async ({ actorId, params, body }) => ({
         body: {
           invoice: await service.recordInvoicePayment(
@@ -3009,6 +3077,44 @@ export function createApp(options: AppOptions = {}): any {
         },
       }),
     },
+    // ---- Wave 2 routes -------------------------------------------------
+    { method: "GET", pattern: /^\/metrics$/, auth: false, handler: async ({ req, res }) => {
+        if (!metricsEnabled) throw new HttpError(404, "NOT_FOUND", "Metrics disabled");
+        if (metricsToken) {
+          const header = String(req.headers.authorization ?? "");
+          if (header !== `Bearer ${metricsToken}`) throw new HttpError(401, "UNAUTHORIZED", "Metrics token required");
+        }
+        const body = metrics.render();
+        res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8", "content-length": Buffer.byteLength(body) });
+        res.end(body);
+        return { raw: true };
+      } },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones$/, auth: true, bodyFields: ["name","description"], handler: async ({actorId,params,body}) => ({ status: 201, body: { zone: await service.createZone(actorId, params.merchantId, body) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones$/, auth: true, handler: async ({actorId,params,query}) => query.has("limit")||query.has("cursor") ? { body: await service.listZonesPage(actorId, params.merchantId, { limit: query.has("limit")?Number(query.get("limit")):undefined, cursor: query.get("cursor") ?? undefined }) } : { body: { zones: await service.listZones(actorId, params.merchantId) } } },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones\/(?<zoneId>[^/]+)$/, auth: true, bodyFields: ["name","description","active"], handler: async ({actorId,params,body}) => ({ body: { zone: await service.updateZone(actorId, params.merchantId, params.zoneId, body) } }) },
+    { method: "DELETE", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/zones\/(?<zoneId>[^/]+)$/, auth: true, handler: async ({actorId,params}) => { await service.deleteZone(actorId, params.merchantId, params.zoneId); return { body: { ok: true } }; } },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/capacity$/, auth: true, bodyFields: ["maxActiveOrders","zoneIds"], handler: async ({actorId,params,body}) => ({ body: { driver: await service.updateDriverCapacity(actorId, params.merchantId, params.driverId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/bulk-assign$/, auth: true, bodyFields: ["assignments","reassign"], handler: async ({actorId,params,body}) => ({ body: { results: await service.bulkAssignOrders(actorId, params.merchantId, body.assignments, { reassign: body.reassign === true }) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/reassign$/, auth: true, bodyFields: ["driverId"], handler: async ({actorId,params,body}) => ({ body: { order: publicOrder(await service.reassignOrder(actorId, params.merchantId, params.orderId, body.driverId), true) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys\/(?<keyId>[^/]+)\/rotate$/, auth: true, secretIssuing: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: await service.rotateApiKey(actorId, params.merchantId, params.keyId) }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/webhooks\/(?<webhookId>[^/]+)\/rotate-secret$/, auth: true, secretIssuing: true, bodyFields: [], handler: async ({actorId,params}) => {
+        const { secret, storedSecret } = rotateWebhookSecret(webhookSecretKey, params.webhookId);
+        const webhook = await service.replaceWebhookSecret(actorId, params.merchantId, params.webhookId, storedSecret);
+        return { body: { webhook, secret } };
+      } },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit\/verify$/, auth: true, handler: async ({actorId,params}) => ({ body: { verification: await service.verifyAuditChain(actorId, params.merchantId) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit\/export$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.exportAuditLog(actorId, params.merchantId) }) },
+    { method: "GET", pattern: /^\/admin\/audit\/verify$/, auth: true, handler: async ({actorId}) => ({ body: { verification: await service.verifyAuditChain(actorId) } }) },
+    { method: "GET", pattern: /^\/admin\/audit\/export$/, auth: true, handler: async ({actorId}) => ({ body: await service.exportAuditLog(actorId) }) },
+    { method: "POST", pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/credit-notes$/, auth: true, bodyFields: ["amountMinor","reason"], handler: async ({actorId,params,body}) => ({ status: 201, body: await service.applyCreditNote(actorId, params.invoiceId, body) }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/credit-notes$/, auth: true, handler: async ({actorId,params}) => ({ body: { creditNotes: await service.listCreditNotes(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/admin\/invoices\/dunning-sweep$/, auth: true, bodyFields: ["reminderIntervalDays"], handler: async ({actorId,body}) => ({ body: await service.sweepInvoiceDunning(actorId, { reminderIntervalDays: body.reminderIntervalDays }) }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-requests$/, auth: true, bodyFields: ["type","subjectRef","description"], handler: async ({actorId,params,body}) => ({ status: 201, body: { dataRequest: await service.createDataRequest(actorId, params.merchantId, body) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-requests$/, auth: true, handler: async ({actorId,params}) => ({ body: { dataRequests: await service.listDataRequests(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-requests\/(?<requestId>[^/]+)\/status$/, auth: true, bodyFields: ["status","note"], handler: async ({actorId,params,body}) => ({ body: await service.updateDataRequestStatus(actorId, params.merchantId, params.requestId, body) }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-export$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.exportMerchantData(actorId, params.merchantId) }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,params,body}) => ({ body: await service.runRetentionPurge(actorId, params.merchantId, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
+    { method: "POST", pattern: /^\/admin\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,body}) => ({ body: await service.runRetentionPurge(actorId, undefined, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
     {
       method: "GET",
       pattern: /^\/track\/(?<token>[^/]+)$/,
@@ -3046,6 +3152,7 @@ export function createApp(options: AppOptions = {}): any {
     applySecurityHeaders(req, res, trustProxy);
     let logPath = "/";
     res.on("finish", () => {
+      metrics.observeHttp({ method: req.method ?? "GET", route: normalizeRoute(logPath), status: res.statusCode, durationMs: Date.now() - startedAt });
       if (logger) {
         logger(
           JSON.stringify({
@@ -3341,6 +3448,18 @@ export function createApp(options: AppOptions = {}): any {
           if (!route.bodyFields.includes(key)) {
             throw new HttpError(400, "VALIDATION", `Unknown field: ${key}`);
           }
+        }
+      }
+      if (route.auth && (actorId || apiKey)) {
+        const checks: Array<{bucket:string;key:string}> = [];
+        if (actorId) checks.push({ bucket: "user", key: rateLimitKey.user(actorId) });
+        const merchantIdForLimit = params.merchantId ?? apiKey?.merchantId;
+        if (merchantIdForLimit) checks.push({ bucket: "merchant", key: rateLimitKey.merchant(merchantIdForLimit) });
+        const limited = rateLimiter.checkMany(checks);
+        if (!limited.allowed) {
+          res.setHeader("retry-after", String(limited.retryAfterSeconds));
+          sendError(res, 429, "RATE_LIMITED", "Too many requests; try again later");
+          return;
         }
       }
       const execute = () =>

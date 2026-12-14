@@ -98,6 +98,10 @@ services:
       BACKUP_DIR: /backups
       BACKUP_KEEP: ${BACKUP_KEEP:-14}
       BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      PROOFS_DIR: /data/proofs
+      # Optional (G-19): set in .env to encrypt bundles / ship offsite.
+      BACKUP_ENCRYPTION_KEY: ${BACKUP_ENCRYPTION_KEY:-}
+      BACKUP_OFFSITE_COMMAND: ${BACKUP_OFFSITE_COMMAND:-}
     volumes:
       - app-data:/data
       - app-backups:/backups
@@ -112,8 +116,44 @@ services:
         max-size: "10m"
         max-file: "5"
 
+  # PostgreSQL schema/RLS trial (G-16/G-24) — NOT connected to the
+  # app yet (no driver; DATABASE_URL postgres:// is refused). Start
+  # explicitly to run the db/postgres/README.md checklist:
+  #   docker compose --profile postgres up -d postgres
+  # Schema applies on first init of the pg-data volume only.
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: "no"
+    environment:
+      POSTGRES_DB: logistics
+      POSTGRES_USER: logistics_migrator_login
+      # Local trial only; set a real secret in .env for anything else.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-trial-only}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db/postgres/001_schema.sql:/docker-entrypoint-initdb.d/001_schema.sql:ro
+    expose:
+      - "5432"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
 volumes:
   app-data:
+  pg-data:
   app-backups:
   caddy-data:
   caddy-config:

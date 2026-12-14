@@ -1,6 +1,14 @@
-import { createHmac } from "node:crypto";
+import { createHmac, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptedSecret,
+  type EncryptionKey,
+} from "./crypto-box.ts";
 import type {
   LogisticsService,
   WebhookDelivery,
@@ -27,10 +35,18 @@ import type {
  * Redirects are not followed (a 3xx is a delivery failure), so a
  * public URL cannot bounce the request somewhere internal.
  *
- * Known limit: DNS is resolved for the check and again by fetch
- * (TOCTOU / rebinding window). Pinning the connection to the
- * checked IP needs a custom agent; until then the check plus
- * no-redirect plus https-only is the documented mitigation.
+ * DNS pinning (G-26): delivery resolves + validates the hostname
+ * once, then connects through a lookup override that can only
+ * return the validated addresses — the TLS SNI/certificate name
+ * stays the original hostname, so there is no second resolution
+ * for a rebinding attack to poison. (When a fetchImpl is injected
+ * for tests, pinning is bypassed and only the pre-check runs.)
+ *
+ * Secrets at rest (G-26): endpoint.secret may be stored encrypted
+ * (crypto-box v1 format) when WEBHOOK_SECRET_ENCRYPTION_KEY is
+ * configured; resolveWebhookSecret() decrypts for signing and
+ * passes legacy plaintext through so existing rows keep working
+ * until rotated. See rotateWebhookSecret().
  */
 
 export type WebhookResolver = (hostname: string) => Promise<string[]>;
@@ -108,6 +124,18 @@ export async function assertWebhookUrlAllowed(
   rawUrl: string,
   options: { allowHttp?: boolean; resolver?: WebhookResolver } = {},
 ): Promise<URL> {
+  const { url: validated } = await resolveWebhookUrl(rawUrl, options);
+  return validated;
+}
+
+/**
+ * Like assertWebhookUrlAllowed, but also returns the validated
+ * addresses so delivery can pin the connection to exactly them.
+ */
+export async function resolveWebhookUrl(
+  rawUrl: string,
+  options: { allowHttp?: boolean; resolver?: WebhookResolver } = {},
+): Promise<{ url: URL; addresses: string[] }> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -147,7 +175,7 @@ export async function assertWebhookUrlAllowed(
         "Webhook url must point to a public IP address",
       );
     }
-    return url;
+    return { url, addresses: [hostname] };
   }
   const resolver = options.resolver ?? defaultWebhookResolver;
   let addresses: string[];
@@ -168,7 +196,97 @@ export async function assertWebhookUrlAllowed(
       "Webhook url must resolve only to public IP addresses",
     );
   }
-  return url;
+  return { url, addresses };
+}
+
+/**
+ * Node dns.lookup-compatible override that only ever returns the
+ * pre-validated addresses (G-26 pinning). Any hostname asked for
+ * gets the pinned set — the connection cannot be rebound to an
+ * unchecked address between validation and connect.
+ */
+export function createPinnedLookup(addresses: string[]) {
+  if (addresses.length === 0) {
+    throw new WebhookUrlError("No validated addresses to pin");
+  }
+  const records = addresses.map((address) => ({
+    address,
+    family: isIP(address) === 6 ? 6 : 4,
+  }));
+  return (
+    _hostname: string,
+    options: { all?: boolean; family?: number } | number,
+    callback?: (
+      err: Error | null,
+      address?: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => void,
+  ): void => {
+    const opts = typeof options === "number" ? { family: options } : options ?? {};
+    const cb = (typeof options === "function" ? options : callback) as NonNullable<typeof callback>;
+    const usable = opts.family
+      ? records.filter((r) => r.family === opts.family)
+      : records;
+    if (usable.length === 0) {
+      cb(new Error("No pinned address for requested family"));
+      return;
+    }
+    if (opts.all) {
+      cb(null, usable);
+    } else {
+      cb(null, usable[0].address, usable[0].family);
+    }
+  };
+}
+
+/** Generates a fresh webhook signing secret (shown once to merchant). */
+export function generateWebhookSecret(): string {
+  return `whsec_${randomBytes(32).toString("base64url")}`;
+}
+
+/** Encrypts a secret for storage; plaintext passthrough without a key. */
+export function encryptWebhookSecret(
+  secret: string,
+  key: EncryptionKey | null | undefined,
+  endpointId?: string,
+): string {
+  if (!key) return secret;
+  return encryptSecret(secret, key, endpointId);
+}
+
+/**
+ * Resolves a stored secret to plaintext for signing. Encrypted
+ * (v1) values require the key; legacy plaintext passes through so
+ * pre-G-26 rows keep delivering until rotated.
+ */
+export function resolveWebhookSecret(
+  stored: string,
+  key: EncryptionKey | null | undefined,
+  endpointId?: string,
+): string {
+  if (!isEncryptedSecret(stored)) return stored;
+  if (!key) {
+    throw new Error(
+      "Webhook secret is stored encrypted but WEBHOOK_SECRET_ENCRYPTION_KEY is not configured",
+    );
+  }
+  return decryptSecret(stored, key, endpointId);
+}
+
+/**
+ * Secret rotation helper for the integrator's rotate route:
+ * returns the new plaintext secret (show once, never store) and
+ * the value to persist (encrypted when a key is configured). The
+ * old secret stops verifying as soon as the stored value swaps —
+ * merchants must update their receiver; there is no overlap window
+ * in this helper (documented in docs/API.md).
+ */
+export function rotateWebhookSecret(
+  key: EncryptionKey | null | undefined,
+  endpointId?: string,
+): { secret: string; storedSecret: string } {
+  const secret = generateWebhookSecret();
+  return { secret, storedSecret: encryptWebhookSecret(secret, key, endpointId) };
 }
 
 /** HMAC-SHA256 signature header value for a delivery body. */
@@ -186,53 +304,104 @@ export function signWebhookBody(
 export interface WebhookSenderOptions {
   allowHttp?: boolean;
   resolver?: WebhookResolver;
-  /** Injected in tests; defaults to global fetch. */
+  /** Injected in tests; defaults to the DNS-pinned https request. */
   fetchImpl?: typeof fetch;
   /** Per-delivery timeout (default 10s). */
   timeoutMs?: number;
   now?: () => number;
+  /** Decrypts endpoint.secret when stored encrypted (G-26). */
+  secretEncryptionKey?: EncryptionKey | null;
 }
 
 /**
- * The production sender: SSRF-checks the endpoint URL, then POSTs
- * the signed JSON body without following redirects. Returns the
- * receiver's status code; throws on network/SSRF failure (the
- * domain dispatcher records the message and retries with backoff).
+ * POSTs through a connection pinned to the validated addresses.
+ * hostname stays the original name (Host header + TLS SNI/cert
+ * verification); only address resolution is overridden.
+ */
+function pinnedPost(
+  url: URL,
+  addresses: string[],
+  headers: Record<string, string>,
+  body: string,
+  timeoutMs: number,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const isHttps = url.protocol === "https:";
+    const requestImpl = isHttps ? httpsRequest : httpRequest;
+    const req = requestImpl(
+      {
+        protocol: url.protocol,
+        hostname: url.hostname.replace(/^\[|\]$/g, ""),
+        port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method: "POST",
+        headers: { ...headers, "content-length": Buffer.byteLength(body) },
+        lookup: createPinnedLookup(addresses) as never,
+        // SNI + certificate name = original hostname, not pinned IP.
+        servername: isIP(url.hostname.replace(/^\[|\]$/g, ""))
+          ? undefined
+          : url.hostname,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume(); // drain; body content is never used or logged
+        res.on("end", () => resolve(res.statusCode ?? 0));
+        res.on("error", reject);
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`Webhook delivery timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+    req.end(body);
+  });
+}
+
+/**
+ * The production sender: SSRF-checks + resolves the endpoint URL,
+ * then POSTs the signed JSON body pinned to the validated IPs,
+ * without following redirects. Returns the receiver's status
+ * code; throws on network/SSRF failure (the domain dispatcher
+ * records the message and retries with backoff).
  */
 export function createWebhookSender(
   options: WebhookSenderOptions = {},
 ): WebhookSender {
-  const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const now = options.now ?? Date.now;
   return async (delivery: WebhookDelivery, endpoint: WebhookEndpoint) => {
-    const url = await assertWebhookUrlAllowed(endpoint.url, {
+    const { url, addresses } = await resolveWebhookUrl(endpoint.url, {
       allowHttp: options.allowHttp,
       resolver: options.resolver,
     });
     const rawBody = JSON.stringify(delivery.payload);
     const timestamp = Math.floor(now() / 1000);
-    const response = await fetchImpl(url, {
-      method: "POST",
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: {
-        "content-type": "application/json",
-        "user-agent": "logistics-platform-webhooks/1",
-        "x-webhook-id": delivery.id,
-        "x-webhook-event": delivery.event,
-        "x-webhook-timestamp": String(timestamp),
-        "x-webhook-signature": signWebhookBody(
-          endpoint.secret,
-          timestamp,
-          rawBody,
-        ),
-      },
-      body: rawBody,
-    });
-    // Drain the body so the socket can be reused/closed cleanly.
-    await response.arrayBuffer().catch(() => undefined);
-    return response.status;
+    const secret = resolveWebhookSecret(
+      endpoint.secret,
+      options.secretEncryptionKey,
+      endpoint.id,
+    );
+    const headers = {
+      "content-type": "application/json",
+      "user-agent": "logistics-platform-webhooks/1",
+      "x-webhook-id": delivery.id,
+      "x-webhook-event": delivery.event,
+      "x-webhook-timestamp": String(timestamp),
+      "x-webhook-signature": signWebhookBody(secret, timestamp, rawBody),
+    };
+    if (options.fetchImpl) {
+      // Test injection path: pre-check above still ran; no pinning.
+      const response = await options.fetchImpl(url, {
+        method: "POST",
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers,
+        body: rawBody,
+      });
+      await response.arrayBuffer().catch(() => undefined);
+      return response.status;
+    }
+    return pinnedPost(url, addresses, headers, rawBody, timeoutMs);
   };
 }
 
