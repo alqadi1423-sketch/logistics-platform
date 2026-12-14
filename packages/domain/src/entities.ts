@@ -1,5 +1,10 @@
 import type { GeoPoint } from "./geo.ts";
 import type { OrderStatus } from "./order.ts";
+import type {
+  DeliveryFeePolicy,
+  DriverPayPolicy,
+} from "./pricing.ts";
+
 
 export type { GeoPoint };
 
@@ -19,6 +24,15 @@ export interface MerchantProfile {
   city: string | null;
   /** Logo image URL placeholder; upload/storage is a later decision. */
   logoUrl: string | null;
+  /**
+   * Tax identity (Wave 3, G-31 preparation). All null until the
+   * merchant supplies them; VAT/ZATCA treatment itself is an
+   * owner/legal decision (Q-013) — these fields only let invoices
+   * snapshot buyer identity once that decision lands.
+   */
+  legalName?: string | null;
+  vatNumber?: string | null;
+  commercialRegistrationNumber?: string | null;
 }
 
 /** Merchant notification toggles (Phase F); all default to true. */
@@ -90,6 +104,10 @@ export function merchantProfile(merchant: Merchant): MerchantProfile {
     phone: merchant.profile?.phone ?? null,
     city: merchant.profile?.city ?? null,
     logoUrl: merchant.profile?.logoUrl ?? null,
+    legalName: merchant.profile?.legalName ?? null,
+    vatNumber: merchant.profile?.vatNumber ?? null,
+    commercialRegistrationNumber:
+      merchant.profile?.commercialRegistrationNumber ?? null,
   };
 }
 
@@ -252,6 +270,16 @@ export interface Invoice {
   amountPaidMinor?: number;
   /** Sum of applied credit notes, minor units; absent = 0. */
   amountCreditedMinor?: number;
+  /** Sum of succeeded refunds, minor units (Wave 3); absent = 0. */
+  amountRefundedMinor?: number;
+  /**
+   * Tax snapshot at creation (Wave 3, G-31 preparation): seller is
+   * the platform, buyer is the merchant. Nulls until identities are
+   * configured. `qrPayload` is the base64 TLV payload encoded by
+   * tax.ts — structure per the commonly documented ZATCA Phase-1
+   * QR format, UNVERIFIED against the official source (Q-013).
+   */
+  tax?: InvoiceTaxSnapshot | null;
   /** When dunning first marked the invoice overdue, else null. */
   overdueAt?: string | null;
   lastDunningReminderAt?: string | null;
@@ -483,6 +511,14 @@ export interface Order {
   slaDueAt?: string | null;
   /** Delivery zone; null/absent = unzoned (any driver may take it). */
   zoneId?: string | null;
+  /**
+   * Delivery-fee quote snapshot at creation (Wave 3, G-33): frozen
+   * even if the merchant later changes pricing policy. Null/absent
+   * when pricing was disabled or on pre-Wave-3 orders. The fee is
+   * merchant revenue recorded for statements; it is NOT added to
+   * the COD amount the driver collects (policy proposal, Q-015).
+   */
+  deliveryFee?: DeliveryFeeSnapshot | null;
   /** Driver accept/reject state for the current assignment. */
   assignmentResponse?: AssignmentResponse | null;
   assignmentRespondedAt?: string | null;
@@ -836,7 +872,19 @@ export type AuditAction =
   | "data_request_updated"
   | "merchant_data_exported"
   | "audit_exported"
-  | "retention_purge_run";
+  | "retention_purge_run"
+  // Wave 3 (G-31/G-33 + remaining partials).
+  | "pricing_policy_updated"
+  | "driver_pay_recorded"
+  | "checkout_session_created"
+  | "payment_succeeded"
+  | "payment_failed"
+  | "refund_requested"
+  | "refund_succeeded"
+  | "refund_failed"
+  | "feature_flag_updated"
+  | "financial_period_closed"
+  | "financial_period_reopened";
 
 /**
  * Append-only audit entry for money movements, return confirmations,
@@ -1015,4 +1063,246 @@ export interface WebhookDelivery {
   nextAttemptAt: string | null;
   createdAt: string;
   deliveredAt: string | null;
+}
+
+// ---- Wave 3: pricing & driver pay (G-33) ------------------------------
+
+/**
+ * Merchant pricing policy (Wave 3, G-33). One per merchant.
+ * Defaults are DISABLED and zero: whether delivery fees / driver
+ * pay live inside the platform at all is owner decision Q-015, so
+ * nothing charges or earns until a manager explicitly enables a
+ * policy with non-zero rules. `version` increments on every update
+ * and is snapshotted onto orders/earnings so historical amounts
+ * stay explainable after policy changes.
+ */
+export interface MerchantPricingPolicy {
+  id: string;
+  merchantId: string;
+  enabled: boolean;
+  currency: string;
+  deliveryFee: DeliveryFeePolicy;
+  driverPay: DriverPayPolicy;
+  version: number;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Frozen delivery-fee quote on an order (see Order.deliveryFee). */
+export interface DeliveryFeeSnapshot {
+  amountMinor: number;
+  baseMinor: number;
+  weightMinor: number;
+  freeApplied: boolean;
+  zoneOverrideApplied: boolean;
+  currency: string;
+  policyVersion: number;
+  quotedAt: string;
+}
+
+export type DriverEarningKind = "delivery" | "failed_attempt" | "return";
+
+/**
+ * Append-only driver earning (Wave 3, G-33): created in the same
+ * transaction as the outcome it pays for (delivered / failed /
+ * returned), only when the merchant policy is enabled and the
+ * computed amount is positive. Never edited; a correction is a
+ * future reversal record. Statements are sums over these rows, so
+ * they are exactly reproducible.
+ */
+export interface DriverEarning {
+  id: string;
+  merchantId: string;
+  driverId: string;
+  orderId: string;
+  kind: DriverEarningKind;
+  /** Total earning for this outcome, minor units. */
+  amountMinor: number;
+  /** Fixed component (per-delivery / attempt / return fee). */
+  baseMinor: number;
+  /** COD commission component (delivery kind only, else 0). */
+  commissionMinor: number;
+  /** COD collected the commission was computed on (delivery only). */
+  collectedMinor: number;
+  currency: string;
+  policyVersion: number;
+  at: string;
+}
+
+// ---- Wave 3: payments preparation (G-31) ------------------------------
+
+export type CheckoutSessionStatus =
+  | "open"
+  | "completed"
+  | "expired"
+  | "cancelled"
+  /** No gateway configured: session recorded, nothing charged. */
+  | "requires_provider";
+
+/**
+ * A checkout session for paying one subscription invoice through a
+ * payment provider (Wave 3, G-31). With no gateway chosen (Q-013)
+ * sessions are created as `requires_provider` with no redirect URL:
+ * the model, expiry, and idempotency exist, but no money moves and
+ * no success is ever faked. A real provider adapter fills
+ * providerSessionId/redirectUrl and flips status to `open`.
+ */
+export interface CheckoutSession {
+  id: string;
+  merchantId: string;
+  invoiceId: string;
+  /** Provider key, e.g. "generic" until a gateway is chosen. */
+  provider: string;
+  providerSessionId: string | null;
+  status: CheckoutSessionStatus;
+  amountMinor: number;
+  currency: string;
+  successUrl: string | null;
+  cancelUrl: string | null;
+  redirectUrl: string | null;
+  /** Caller-supplied deduplication key, unique per merchant. */
+  idempotencyKey: string | null;
+  createdBy: string;
+  createdAt: string;
+  expiresAt: string;
+  completedAt: string | null;
+}
+
+export type PaymentEventType =
+  | "checkout.completed"
+  | "payment.succeeded"
+  | "payment.failed"
+  | "refund.succeeded"
+  | "refund.failed";
+
+export type PaymentEventOutcome =
+  | "applied"
+  | "duplicate"
+  | "rejected"
+  | "ignored";
+
+/**
+ * One inbound provider webhook event, recorded before application
+ * (Wave 3, G-31). (provider, providerEventId) is unique: a replay
+ * returns the stored outcome and never applies twice. The raw
+ * payload is stored for audit; it must never contain card data —
+ * the generic schema accepts ids/amounts/status only.
+ */
+export interface PaymentEventRecord {
+  id: string;
+  provider: string;
+  providerEventId: string;
+  type: PaymentEventType;
+  merchantId: string | null;
+  invoiceId: string | null;
+  checkoutSessionId: string | null;
+  amountMinor: number | null;
+  currency: string | null;
+  outcome: PaymentEventOutcome;
+  detail: string | null;
+  payload: Record<string, unknown>;
+  receivedAt: string;
+  appliedAt: string | null;
+}
+
+export type PaymentRefundStatus =
+  | "requested"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+/**
+ * Refund against amounts actually paid on an invoice (Wave 3).
+ * Requested by a platform admin; only a verified provider
+ * `refund.succeeded` event (or a future gateway adapter) moves it
+ * to succeeded, which reopens the invoice balance by that amount.
+ * Manual cash refunds stay a recorded invoice payment reversal
+ * decision for the owner — never silently netted here.
+ */
+export interface PaymentRefund {
+  id: string;
+  merchantId: string;
+  invoiceId: string;
+  amountMinor: number;
+  currency: string;
+  reason: string;
+  status: PaymentRefundStatus;
+  provider: string;
+  providerRefundId: string | null;
+  requestedBy: string;
+  requestedAt: string;
+  resolvedAt: string | null;
+  failureReason: string | null;
+}
+
+// ---- Wave 3: tax preparation (G-31) -----------------------------------
+
+/**
+ * Tax identity snapshot frozen onto an invoice at creation.
+ * `qrPayload` is base64 TLV (tags: seller name, seller VAT number,
+ * timestamp, invoice total incl. VAT, VAT amount) following the
+ * commonly documented ZATCA Phase-1 QR structure. It is a
+ * PREPARATION artifact: unverified against the official ZATCA
+ * specification and not a compliant e-invoice until Q-013 closes
+ * with legal/accounting review. Null when seller identity or VAT
+ * rate is not configured.
+ */
+export interface InvoiceTaxSnapshot {
+  sellerName: string | null;
+  sellerVatNumber: string | null;
+  buyerName: string | null;
+  buyerVatNumber: string | null;
+  buyerCommercialRegistrationNumber: string | null;
+  /** Supply/issue timestamp the QR encodes (ISO-8601 UTC). */
+  supplyAt: string;
+  /** "standard" | "simplified" — proposal until Q-013 decides. */
+  invoiceType: "standard" | "simplified";
+  qrPayload: string | null;
+  qrVerifiedAgainstOfficialSource: false;
+}
+
+// ---- Wave 3: feature flags & financial period close -------------------
+
+/**
+ * Platform feature flag (S-095). Evaluation is deterministic:
+ * explicit merchant allowlist wins, then percentage rollout by
+ * stable hash of (key, merchantId). Flags gate optional surfaces;
+ * they never gate money/tenant-safety rules.
+ */
+export interface FeatureFlag {
+  id: string;
+  key: string;
+  description: string;
+  enabled: boolean;
+  /** 0-100 deterministic rollout when enabled. */
+  rolloutPercent: number;
+  /** Merchants explicitly included regardless of rollout. */
+  merchantIds: string[];
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type FinancialPeriodCloseStatus = "closed" | "reopened";
+
+/**
+ * Financial period close (S-052): a manager locks money mutations
+ * whose timestamp falls inside [periodStart, periodEnd) for the
+ * merchant (COD handover, cash adjustment, debt collection/write-off,
+ * delivery collection). Reopening is an explicit audited act with a
+ * reason; the close record itself is never deleted.
+ */
+export interface FinancialPeriodClose {
+  id: string;
+  merchantId: string;
+  periodStart: string;
+  periodEnd: string;
+  status: FinancialPeriodCloseStatus;
+  note: string | null;
+  closedBy: string;
+  closedAt: string;
+  reopenedBy: string | null;
+  reopenedAt: string | null;
+  reopenReason: string | null;
 }

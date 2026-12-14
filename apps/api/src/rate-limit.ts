@@ -196,6 +196,9 @@ export const DEFAULT_RATE_LIMITS: Record<string, RateLimitRule> = {
   metrics: { limit: 60, windowMs: 60 * 1000 },
   // Proof-photo downloads (bandwidth + privacy surface).
   proofPhoto: { limit: 120, windowMs: 60 * 1000 },
+  // Wave 3: MFA code guessing + payment webhook floods (G-32/G-31).
+  mfa: { limit: 10, windowMs: 5 * 60 * 1000 },
+  paymentWebhook: { limit: 120, windowMs: 60 * 1000 },
 };
 
 /**

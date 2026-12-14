@@ -94,3 +94,25 @@
 كلفة وخصوصية) ومزود بريد فعلي لروابط التأكيد/الاستعادة —
 كلاهما اعتماد نشر، لا كود مفقود في المنطق. يمكن إيقاف التسجيل
 الذاتي كليًا بـ `SIGNUP_ENABLED=0` (دعوات فقط).
+
+## موجة 3: دفع وضريبة ورسوم وأجر (تحضير فقط)
+
+- **جلسات دفع**: `POST /merchants/:id/invoices/:invoiceId/checkout-sessions`
+  برصيد الفاتورة الحالي وidempotency. بلا بوابة مضبوطة
+  (`PAYMENT_PROVIDER`+`PAYMENT_WEBHOOK_SECRET`) الحالة
+  `requires_provider` بلا رابط — لا نجاح مزيّف أبدًا.
+- **Webhook دفع عام**: `POST /payments/webhook` بتوقيع
+  `x-payment-signature: t=<unix>,v1=<hmac-sha256(secret, "t.rawBody")>`
+  وتسامح 5 دقائق. الأحداث idempotent بـ`id`؛
+  `checkout.completed` لا يدفع؛ `payment.succeeded` بمبلغ/عملة
+  مطابقين تمامًا فقط؛ الاسترداد (`POST /admin/invoices/:id/refunds`)
+  لا يتحرك إلا بحدث `refund.succeeded` موقّع ويعيد فتح الرصيد.
+- **ضريبة**: لقطة بائع/مشتري على الفاتورة وQR TLV ببنية ZATCA
+  مرحلة أولى الشائعة موسومًا **غير موثّق من المصدر الرسمي**؛
+  `VAT_RATE_BPS=0` مقترح حتى Q-013. تقرير:
+  `GET /admin/tax-report?from&to` (إشعارات دائنة بلا تقسيم VAT معلن).
+- **رسوم/أجر**: سياسة متجر معطلة وصفر افتراضيًا (Q-015) عبر
+  `GET/POST /merchants/:id/pricing-policy`؛ رسم يجمّد على الطلب
+  ولا يُحصّل مع COD؛ أجر مندوب سجلات إلحاقية وكشف
+  `GET /merchants/:id/drivers/:driverId/pay-statement?from&to`.
+  لا صرف أجر ولا تحويل مال.

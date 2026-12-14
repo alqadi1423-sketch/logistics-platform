@@ -95,6 +95,21 @@ export interface AppConfig {
   webhookAllowHttp: boolean;
   /** Seconds between webhook delivery drain passes. */
   webhookIntervalSeconds: number;
+  /** AES-256-GCM key for MFA TOTP secrets at rest (G-32; secret). */
+  mfaSecretEncryptionKey: string | null;
+  /** Issuer label shown in authenticator apps (MFA_ISSUER). */
+  mfaIssuer: string;
+  /**
+   * Generic payment provider preparation (G-31): provider key +
+   * webhook signing secret. Both null until a gateway is chosen
+   * (Q-013); checkout sessions then stay requires_provider and the
+   * webhook endpoint refuses. Secret never logged.
+   */
+  paymentProvider: string | null;
+  paymentWebhookSecret: string | null;
+  /** Platform seller identity for invoice tax snapshots (G-31). */
+  sellerName: string | null;
+  sellerVatNumber: string | null;
 }
 
 export class ConfigError extends Error {
@@ -383,6 +398,36 @@ export function loadConfig(
     "WEBHOOK_SECRET_ENCRYPTION_KEY",
     problems,
   );
+  const mfaSecretEncryptionKey = parseEncryptionKeyVar(
+    env,
+    "MFA_SECRET_ENCRYPTION_KEY",
+    problems,
+  );
+  const mfaIssuer = env.MFA_ISSUER?.trim() ? env.MFA_ISSUER.trim() : "Logistics Platform";
+  if (mfaIssuer.length > 64) problems.push("MFA_ISSUER must be at most 64 characters");
+  const paymentProvider = env.PAYMENT_PROVIDER?.trim()
+    ? env.PAYMENT_PROVIDER.trim()
+    : null;
+  const paymentWebhookSecret = env.PAYMENT_WEBHOOK_SECRET
+    ? env.PAYMENT_WEBHOOK_SECRET
+    : null;
+  if ((paymentProvider === null) !== (paymentWebhookSecret === null)) {
+    problems.push(
+      "PAYMENT_PROVIDER and PAYMENT_WEBHOOK_SECRET must be set together",
+    );
+  }
+  if (paymentWebhookSecret !== null && paymentWebhookSecret.length < 16) {
+    problems.push("PAYMENT_WEBHOOK_SECRET must be at least 16 characters");
+  }
+  const sellerName = env.SELLER_NAME?.trim() ? env.SELLER_NAME.trim() : null;
+  const sellerVatNumber = env.SELLER_VAT_NUMBER?.trim()
+    ? env.SELLER_VAT_NUMBER.trim()
+    : null;
+  if (sellerVatNumber !== null && !/^3\d{13}3$/.test(sellerVatNumber)) {
+    problems.push(
+      "SELLER_VAT_NUMBER must be 15 digits starting and ending with 3",
+    );
+  }
   const rateLimitPerMerchantPerMinute = parseIntInRange(
     env,
     "RATE_LIMIT_PER_MERCHANT_PER_MINUTE",
@@ -436,5 +481,11 @@ export function loadConfig(
     webhookSecretEncryptionKey,
     rateLimitPerMerchantPerMinute,
     rateLimitPerUserPerMinute,
+    mfaSecretEncryptionKey,
+    mfaIssuer,
+    paymentProvider,
+    paymentWebhookSecret,
+    sellerName,
+    sellerVatNumber,
   };
 }

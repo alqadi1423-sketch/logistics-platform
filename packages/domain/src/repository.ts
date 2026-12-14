@@ -6,7 +6,14 @@ import type {
   CodCollection,
   CodHandover,
   CreditNote,
+  CheckoutSession,
   DataRequest,
+  DriverEarning,
+  FeatureFlag,
+  FinancialPeriodClose,
+  MerchantPricingPolicy,
+  PaymentEventRecord,
+  PaymentRefund,
   DebtCollection,
   DebtWriteOff,
   Driver,
@@ -226,6 +233,59 @@ export interface Repository {
   deleteWebhookDelivery(id: string): Promise<void>;
   listWebhookDeliveries(): Promise<WebhookDelivery[]>;
   listDriverLocations(merchantId?: string): Promise<DriverLocation[]>;
+
+  // Wave 3 (G-33): pricing policy + append-only driver earnings.
+  upsertPricingPolicy(policy: MerchantPricingPolicy): Promise<void>;
+  getPricingPolicyByMerchant(
+    merchantId: string,
+  ): Promise<MerchantPricingPolicy | null>;
+  insertDriverEarning(earning: DriverEarning): Promise<void>;
+  listDriverEarningsByMerchant(
+    merchantId: string,
+  ): Promise<DriverEarning[]>;
+
+  // Wave 3 (G-31): checkout sessions, payment events, refunds.
+  insertCheckoutSession(session: CheckoutSession): Promise<void>;
+  updateCheckoutSession(session: CheckoutSession): Promise<void>;
+  getCheckoutSession(id: string): Promise<CheckoutSession | null>;
+  getCheckoutSessionByIdempotencyKey(
+    merchantId: string,
+    idempotencyKey: string,
+  ): Promise<CheckoutSession | null>;
+  listCheckoutSessionsByMerchant(
+    merchantId: string,
+  ): Promise<CheckoutSession[]>;
+  insertPaymentEvent(event: PaymentEventRecord): Promise<void>;
+  updatePaymentEvent(event: PaymentEventRecord): Promise<void>;
+  getPaymentEventByProviderId(
+    provider: string,
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | null>;
+  listPaymentEvents(): Promise<PaymentEventRecord[]>;
+  insertPaymentRefund(refund: PaymentRefund): Promise<void>;
+  updatePaymentRefund(refund: PaymentRefund): Promise<void>;
+  getPaymentRefund(id: string): Promise<PaymentRefund | null>;
+  listPaymentRefundsByMerchant(
+    merchantId: string,
+  ): Promise<PaymentRefund[]>;
+  listPaymentRefunds(): Promise<PaymentRefund[]>;
+
+  // Wave 3: feature flags (platform) + financial period closes.
+  upsertFeatureFlag(flag: FeatureFlag): Promise<void>;
+  getFeatureFlagByKey(key: string): Promise<FeatureFlag | null>;
+  listFeatureFlags(): Promise<FeatureFlag[]>;
+  insertFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void>;
+  updateFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void>;
+  getFinancialPeriodClose(
+    id: string,
+  ): Promise<FinancialPeriodClose | null>;
+  listFinancialPeriodClosesByMerchant(
+    merchantId: string,
+  ): Promise<FinancialPeriodClose[]>;
 }
 
 function clone<T>(value: T): T {
@@ -305,6 +365,13 @@ export class InMemoryRepository implements Repository {
   zones: Map<string, Zone>;
   creditNotes: Map<string, CreditNote>;
   dataRequests: Map<string, DataRequest>;
+  pricingPolicies: Map<string, MerchantPricingPolicy>;
+  driverEarnings: DriverEarning[];
+  checkoutSessions: Map<string, CheckoutSession>;
+  paymentEvents: Map<string, PaymentEventRecord>;
+  paymentRefunds: Map<string, PaymentRefund>;
+  featureFlags: Map<string, FeatureFlag>;
+  financialPeriodCloses: Map<string, FinancialPeriodClose>;
   private transactions = new RepositoryTransactionRunner();
 
   constructor() {
@@ -333,6 +400,13 @@ export class InMemoryRepository implements Repository {
     this.zones = new Map();
     this.creditNotes = new Map();
     this.dataRequests = new Map();
+    this.pricingPolicies = new Map();
+    this.driverEarnings = [];
+    this.checkoutSessions = new Map();
+    this.paymentEvents = new Map();
+    this.paymentRefunds = new Map();
+    this.featureFlags = new Map();
+    this.financialPeriodCloses = new Map();
   }
 
   /**
@@ -368,6 +442,13 @@ export class InMemoryRepository implements Repository {
       "zones",
       "creditNotes",
       "dataRequests",
+      "pricingPolicies",
+      "driverEarnings",
+      "checkoutSessions",
+      "paymentEvents",
+      "paymentRefunds",
+      "featureFlags",
+      "financialPeriodCloses",
     ] as const;
     return this.transactions.run(
       {
@@ -960,6 +1041,128 @@ export class InMemoryRepository implements Repository {
         (location) =>
           merchantId === undefined || location.merchantId === merchantId,
       )
+      .map(clone);
+  }
+
+  // ---- Wave 3 -------------------------------------------------------
+  async upsertPricingPolicy(policy: MerchantPricingPolicy): Promise<void> {
+    this.pricingPolicies.set(policy.merchantId, clone(policy));
+  }
+  async getPricingPolicyByMerchant(
+    merchantId: string,
+  ): Promise<MerchantPricingPolicy | null> {
+    const policy = this.pricingPolicies.get(merchantId);
+    return policy ? clone(policy) : null;
+  }
+  async insertDriverEarning(earning: DriverEarning): Promise<void> {
+    this.driverEarnings.push(clone(earning));
+  }
+  async listDriverEarningsByMerchant(
+    merchantId: string,
+  ): Promise<DriverEarning[]> {
+    return this.driverEarnings
+      .filter((earning) => earning.merchantId === merchantId)
+      .map(clone);
+  }
+  async insertCheckoutSession(session: CheckoutSession): Promise<void> {
+    this.checkoutSessions.set(session.id, clone(session));
+  }
+  async updateCheckoutSession(session: CheckoutSession): Promise<void> {
+    this.checkoutSessions.set(session.id, clone(session));
+  }
+  async getCheckoutSession(id: string): Promise<CheckoutSession | null> {
+    const session = this.checkoutSessions.get(id);
+    return session ? clone(session) : null;
+  }
+  async getCheckoutSessionByIdempotencyKey(
+    merchantId: string,
+    idempotencyKey: string,
+  ): Promise<CheckoutSession | null> {
+    const session = [...this.checkoutSessions.values()].find(
+      (candidate) =>
+        candidate.merchantId === merchantId &&
+        candidate.idempotencyKey === idempotencyKey,
+    );
+    return session ? clone(session) : null;
+  }
+  async listCheckoutSessionsByMerchant(
+    merchantId: string,
+  ): Promise<CheckoutSession[]> {
+    return [...this.checkoutSessions.values()]
+      .filter((session) => session.merchantId === merchantId)
+      .map(clone);
+  }
+  async insertPaymentEvent(event: PaymentEventRecord): Promise<void> {
+    this.paymentEvents.set(event.id, clone(event));
+  }
+  async updatePaymentEvent(event: PaymentEventRecord): Promise<void> {
+    this.paymentEvents.set(event.id, clone(event));
+  }
+  async getPaymentEventByProviderId(
+    provider: string,
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | null> {
+    const event = [...this.paymentEvents.values()].find(
+      (candidate) =>
+        candidate.provider === provider &&
+        candidate.providerEventId === providerEventId,
+    );
+    return event ? clone(event) : null;
+  }
+  async listPaymentEvents(): Promise<PaymentEventRecord[]> {
+    return [...this.paymentEvents.values()].map(clone);
+  }
+  async insertPaymentRefund(refund: PaymentRefund): Promise<void> {
+    this.paymentRefunds.set(refund.id, clone(refund));
+  }
+  async updatePaymentRefund(refund: PaymentRefund): Promise<void> {
+    this.paymentRefunds.set(refund.id, clone(refund));
+  }
+  async getPaymentRefund(id: string): Promise<PaymentRefund | null> {
+    const refund = this.paymentRefunds.get(id);
+    return refund ? clone(refund) : null;
+  }
+  async listPaymentRefundsByMerchant(
+    merchantId: string,
+  ): Promise<PaymentRefund[]> {
+    return [...this.paymentRefunds.values()]
+      .filter((refund) => refund.merchantId === merchantId)
+      .map(clone);
+  }
+  async listPaymentRefunds(): Promise<PaymentRefund[]> {
+    return [...this.paymentRefunds.values()].map(clone);
+  }
+  async upsertFeatureFlag(flag: FeatureFlag): Promise<void> {
+    this.featureFlags.set(flag.key, clone(flag));
+  }
+  async getFeatureFlagByKey(key: string): Promise<FeatureFlag | null> {
+    const flag = this.featureFlags.get(key);
+    return flag ? clone(flag) : null;
+  }
+  async listFeatureFlags(): Promise<FeatureFlag[]> {
+    return [...this.featureFlags.values()].map(clone);
+  }
+  async insertFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void> {
+    this.financialPeriodCloses.set(close.id, clone(close));
+  }
+  async updateFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void> {
+    this.financialPeriodCloses.set(close.id, clone(close));
+  }
+  async getFinancialPeriodClose(
+    id: string,
+  ): Promise<FinancialPeriodClose | null> {
+    const close = this.financialPeriodCloses.get(id);
+    return close ? clone(close) : null;
+  }
+  async listFinancialPeriodClosesByMerchant(
+    merchantId: string,
+  ): Promise<FinancialPeriodClose[]> {
+    return [...this.financialPeriodCloses.values()]
+      .filter((close) => close.merchantId === merchantId)
       .map(clone);
   }
 }

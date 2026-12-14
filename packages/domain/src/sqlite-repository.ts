@@ -3,6 +3,13 @@ import type {
   ApiKey,
   AuditEntry,
   CashAdjustment,
+  CheckoutSession,
+  DriverEarning,
+  FeatureFlag,
+  FinancialPeriodClose,
+  MerchantPricingPolicy,
+  PaymentEventRecord,
+  PaymentRefund,
   CodCollection,
   CodHandover,
   CreditNote,
@@ -286,6 +293,66 @@ CREATE TABLE IF NOT EXISTS data_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_data_requests_merchant
   ON data_requests (merchant_id, status);
+
+-- Wave 3 tables (G-31/G-33, S-052/S-095). Same payload pattern;
+-- uniqueness that money safety depends on is a real constraint:
+-- one pricing policy per merchant, one checkout session per
+-- (merchant, idempotency key), one payment event per
+-- (provider, provider event id), one flag per key.
+CREATE TABLE IF NOT EXISTS pricing_policies (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS driver_earnings (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_driver_earnings_merchant_driver
+  ON driver_earnings (merchant_id, driver_id);
+CREATE TABLE IF NOT EXISTS checkout_sessions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  idempotency_key TEXT,
+  payload TEXT NOT NULL,
+  UNIQUE (merchant_id, idempotency_key)
+);
+CREATE TABLE IF NOT EXISTS payment_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL,
+  provider_event_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE (provider, provider_event_id)
+);
+CREATE TABLE IF NOT EXISTS payment_refunds (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feature_flags (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  key TEXT NOT NULL UNIQUE,
+  payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS financial_period_closes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -1487,6 +1554,243 @@ export class SqliteRepository implements Repository {
     return parseAll<DriverLocation>(
       this.db
         .prepare("SELECT payload FROM driver_locations WHERE merchant_id = ?")
+        .all(merchantId),
+    );
+  }
+
+  // ---- Wave 3 -------------------------------------------------------
+  async upsertPricingPolicy(policy: MerchantPricingPolicy): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO pricing_policies (id, merchant_id, payload)
+         VALUES (?, ?, ?)
+         ON CONFLICT(merchant_id) DO UPDATE SET payload = excluded.payload`,
+      )
+      .run(policy.id, policy.merchantId, payloadOf(policy));
+  }
+  async getPricingPolicyByMerchant(
+    merchantId: string,
+  ): Promise<MerchantPricingPolicy | null> {
+    return parse<MerchantPricingPolicy>(
+      this.db
+        .prepare("SELECT payload FROM pricing_policies WHERE merchant_id = ?")
+        .get(merchantId),
+    );
+  }
+  async insertDriverEarning(earning: DriverEarning): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO driver_earnings
+           (id, merchant_id, driver_id, order_id, payload)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .run(
+        earning.id,
+        earning.merchantId,
+        earning.driverId,
+        earning.orderId,
+        payloadOf(earning),
+      );
+  }
+  async listDriverEarningsByMerchant(
+    merchantId: string,
+  ): Promise<DriverEarning[]> {
+    return parseAll<DriverEarning>(
+      this.db
+        .prepare(
+          "SELECT payload FROM driver_earnings WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async insertCheckoutSession(session: CheckoutSession): Promise<void> {
+    this.upsertCheckoutSession(session);
+  }
+  async updateCheckoutSession(session: CheckoutSession): Promise<void> {
+    this.upsertCheckoutSession(session);
+  }
+  upsertCheckoutSession(session: CheckoutSession): void {
+    this.db
+      .prepare(
+        `INSERT INTO checkout_sessions
+           (id, merchant_id, invoice_id, idempotency_key, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload`,
+      )
+      .run(
+        session.id,
+        session.merchantId,
+        session.invoiceId,
+        session.idempotencyKey,
+        payloadOf(session),
+      );
+  }
+  async getCheckoutSession(id: string): Promise<CheckoutSession | null> {
+    return parse<CheckoutSession>(
+      this.db
+        .prepare("SELECT payload FROM checkout_sessions WHERE id = ?")
+        .get(id),
+    );
+  }
+  async getCheckoutSessionByIdempotencyKey(
+    merchantId: string,
+    idempotencyKey: string,
+  ): Promise<CheckoutSession | null> {
+    return parse<CheckoutSession>(
+      this.db
+        .prepare(
+          `SELECT payload FROM checkout_sessions
+           WHERE merchant_id = ? AND idempotency_key = ?`,
+        )
+        .get(merchantId, idempotencyKey),
+    );
+  }
+  async listCheckoutSessionsByMerchant(
+    merchantId: string,
+  ): Promise<CheckoutSession[]> {
+    return parseAll<CheckoutSession>(
+      this.db
+        .prepare(
+          "SELECT payload FROM checkout_sessions WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async insertPaymentEvent(event: PaymentEventRecord): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO payment_events
+           (id, provider, provider_event_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(event.id, event.provider, event.providerEventId, payloadOf(event));
+  }
+  async updatePaymentEvent(event: PaymentEventRecord): Promise<void> {
+    this.db
+      .prepare("UPDATE payment_events SET payload = ? WHERE id = ?")
+      .run(payloadOf(event), event.id);
+  }
+  async getPaymentEventByProviderId(
+    provider: string,
+    providerEventId: string,
+  ): Promise<PaymentEventRecord | null> {
+    return parse<PaymentEventRecord>(
+      this.db
+        .prepare(
+          `SELECT payload FROM payment_events
+           WHERE provider = ? AND provider_event_id = ?`,
+        )
+        .get(provider, providerEventId),
+    );
+  }
+  async listPaymentEvents(): Promise<PaymentEventRecord[]> {
+    return parseAll<PaymentEventRecord>(
+      this.db.prepare("SELECT payload FROM payment_events ORDER BY seq").all(),
+    );
+  }
+  async insertPaymentRefund(refund: PaymentRefund): Promise<void> {
+    this.upsertPaymentRefund(refund);
+  }
+  async updatePaymentRefund(refund: PaymentRefund): Promise<void> {
+    this.upsertPaymentRefund(refund);
+  }
+  upsertPaymentRefund(refund: PaymentRefund): void {
+    this.db
+      .prepare(
+        `INSERT INTO payment_refunds
+           (id, merchant_id, invoice_id, status, payload)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(
+        refund.id,
+        refund.merchantId,
+        refund.invoiceId,
+        refund.status,
+        payloadOf(refund),
+      );
+  }
+  async getPaymentRefund(id: string): Promise<PaymentRefund | null> {
+    return parse<PaymentRefund>(
+      this.db.prepare("SELECT payload FROM payment_refunds WHERE id = ?").get(id),
+    );
+  }
+  async listPaymentRefundsByMerchant(
+    merchantId: string,
+  ): Promise<PaymentRefund[]> {
+    return parseAll<PaymentRefund>(
+      this.db
+        .prepare(
+          "SELECT payload FROM payment_refunds WHERE merchant_id = ? ORDER BY seq",
+        )
+        .all(merchantId),
+    );
+  }
+  async listPaymentRefunds(): Promise<PaymentRefund[]> {
+    return parseAll<PaymentRefund>(
+      this.db.prepare("SELECT payload FROM payment_refunds ORDER BY seq").all(),
+    );
+  }
+  async upsertFeatureFlag(flag: FeatureFlag): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO feature_flags (id, key, payload) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET payload = excluded.payload`,
+      )
+      .run(flag.id, flag.key, payloadOf(flag));
+  }
+  async getFeatureFlagByKey(key: string): Promise<FeatureFlag | null> {
+    return parse<FeatureFlag>(
+      this.db.prepare("SELECT payload FROM feature_flags WHERE key = ?").get(key),
+    );
+  }
+  async listFeatureFlags(): Promise<FeatureFlag[]> {
+    return parseAll<FeatureFlag>(
+      this.db.prepare("SELECT payload FROM feature_flags ORDER BY seq").all(),
+    );
+  }
+  async insertFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void> {
+    this.upsertFinancialPeriodClose(close);
+  }
+  async updateFinancialPeriodClose(
+    close: FinancialPeriodClose,
+  ): Promise<void> {
+    this.upsertFinancialPeriodClose(close);
+  }
+  upsertFinancialPeriodClose(close: FinancialPeriodClose): void {
+    this.db
+      .prepare(
+        `INSERT INTO financial_period_closes
+           (id, merchant_id, status, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           status = excluded.status,
+           payload = excluded.payload`,
+      )
+      .run(close.id, close.merchantId, close.status, payloadOf(close));
+  }
+  async getFinancialPeriodClose(
+    id: string,
+  ): Promise<FinancialPeriodClose | null> {
+    return parse<FinancialPeriodClose>(
+      this.db
+        .prepare("SELECT payload FROM financial_period_closes WHERE id = ?")
+        .get(id),
+    );
+  }
+  async listFinancialPeriodClosesByMerchant(
+    merchantId: string,
+  ): Promise<FinancialPeriodClose[]> {
+    return parseAll<FinancialPeriodClose>(
+      this.db
+        .prepare(
+          `SELECT payload FROM financial_period_closes
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
         .all(merchantId),
     );
   }

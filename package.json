@@ -12,7 +12,8 @@
     "backup": "node apps/api/src/backup.ts",
     "backup:retention": "node scripts/backup.mjs",
     "load:smoke": "node scripts/load-smoke.mjs",
-    "onboard": "node scripts/onboard-merchant.mjs"
+    "onboard": "node scripts/onboard-merchant.mjs",
+    "security:check": "node scripts/security-check.mjs"
   },
   "type": "module",
   "version": "0.1.0"

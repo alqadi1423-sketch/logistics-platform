@@ -14,6 +14,15 @@ import type {
   AuditEntry,
   CashAdjustment,
   CashAdjustmentKind,
+  CheckoutSession,
+  DriverEarning,
+  DriverEarningKind,
+  FeatureFlag,
+  FinancialPeriodClose,
+  MerchantPricingPolicy,
+  PaymentEventRecord,
+  PaymentEventType,
+  PaymentRefund,
   CodCollection,
   CodHandover,
   CreditNote,
@@ -84,6 +93,20 @@ import {
   type Page,
   type PageOptions,
 } from "./pagination.ts";
+import {
+  DEFAULT_DELIVERY_FEE_POLICY,
+  DEFAULT_DRIVER_PAY_POLICY,
+  driverDeliveryPay,
+  driverOutcomePay,
+  quoteDeliveryFee,
+  validateDeliveryFeePolicy,
+  validateDriverPayPolicy,
+} from "./pricing.ts";
+import {
+  encodeZatcaQrPayload,
+  isPlausibleSaudiVatNumber,
+  vatAmountMinor,
+} from "./tax.ts";
 import {
   allocateHandovers,
   type SettlementSummary,
@@ -170,6 +193,77 @@ export interface ServiceOptions {
    * measured optimum.
    */
   maxDeliveryAttempts?: number;
+  /**
+   * Platform seller identity for invoice tax snapshots (Wave 3,
+   * G-31 preparation). Null until the legal entity is decided
+   * (Q-002/Q-013); invoices then snapshot nulls and no QR payload.
+   */
+  sellerName?: string | null;
+  sellerVatNumber?: string | null;
+  /**
+   * Configured payment provider key (Wave 3, G-31). Null = no
+   * gateway chosen (Q-013): checkout sessions are recorded as
+   * requires_provider and no money moves.
+   */
+  paymentProvider?: string | null;
+}
+
+export interface DriverPayStatement {
+  merchantId: string;
+  driverId: string;
+  driverName: string;
+  from: string;
+  to: string;
+  currency: string;
+  lines: DriverEarning[];
+  deliveries: number;
+  failedAttempts: number;
+  returns: number;
+  codCollectedMinor: number;
+  deliveryPayMinor: number;
+  failedAttemptPayMinor: number;
+  returnPayMinor: number;
+  commissionMinor: number;
+  totalPayMinor: number;
+}
+
+export interface PaymentEventInput {
+  provider: string;
+  providerEventId: string;
+  type: PaymentEventType;
+  checkoutSessionId?: string | null;
+  providerSessionId?: string | null;
+  refundId?: string | null;
+  providerRefundId?: string | null;
+  amountMinor?: number;
+  currency?: string;
+  failureReason?: string | null;
+  payload?: Record<string, unknown>;
+}
+
+export interface PaymentEventResult {
+  event: PaymentEventRecord;
+  duplicate: boolean;
+}
+
+export interface TaxReport {
+  from: string;
+  to: string;
+  invoiceCount: number;
+  subtotalMinor: number;
+  vatMinor: number;
+  totalMinor: number;
+  paidMinor: number;
+  creditedMinor: number;
+  refundedMinor: number;
+  byVatRateBps: {
+    vatRateBps: number;
+    invoices: number;
+    subtotalMinor: number;
+    vatMinor: number;
+  }[];
+  creditNoteVatSplitKnown: false;
+  zatcaVerifiedAgainstOfficialSource: false;
 }
 
 export const DEFAULT_MAX_DELIVERY_ATTEMPTS = 3;
@@ -726,6 +820,9 @@ export class LogisticsService {
   vatRateBps: number;
   requireVerifiedEmailForOrders: boolean;
   maxDeliveryAttempts: number;
+  sellerName: string | null;
+  sellerVatNumber: string | null;
+  paymentProvider: string | null;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
@@ -760,6 +857,9 @@ export class LogisticsService {
       options.maxDeliveryAttempts <= 10
         ? options.maxDeliveryAttempts
         : DEFAULT_MAX_DELIVERY_ATTEMPTS;
+    this.sellerName = options.sellerName?.trim() || null;
+    this.sellerVatNumber = options.sellerVatNumber?.trim() || null;
+    this.paymentProvider = options.paymentProvider?.trim() || null;
     // Serialize mutating operations within this process so concurrent
     // calls cannot interleave check-then-write sequences (bootstrap
     // twice, double delivery, parallel handovers exceeding cash).
@@ -835,6 +935,19 @@ export class LogisticsService {
       "exportMerchantData",
       "exportAuditLog",
       "runRetentionPurge",
+      // Wave 3 mutations.
+      "updatePricingPolicy",
+      "createCheckoutSession",
+      "cancelCheckoutSession",
+      "requestRefund",
+      "cancelRefund",
+      "applyPaymentEvent",
+      "upsertFeatureFlag",
+      "closeFinancialPeriod",
+      "reopenFinancialPeriod",
+      "merchantChangePlan",
+      "merchantCancelSubscription",
+      "merchantReactivateSubscription",
     ] as const;
     const queueOnly = [
       // deliverOrder manages its own transactions (G-08): a failed
@@ -1529,10 +1642,16 @@ export class LogisticsService {
         siblings.length,
         ...siblings.map((sibling) => sibling.orderNumber ?? 0),
       ) + 1;
+    const deliveryFee = await this.quoteOrderDeliveryFee(
+      merchantId,
+      fields,
+      at,
+    );
     const order: Order = {
       id: this.idGen(),
       merchantId,
       ...fields,
+      deliveryFee,
       orderNumber,
       assignmentResponse: null,
       assignmentRespondedAt: null,
@@ -2253,6 +2372,15 @@ export class LogisticsService {
         order.updatedAt,
         reasonCode,
       );
+      await this.recordDriverEarning(order, "return", 0, order.updatedAt);
+    }
+    if (to === "failed") {
+      await this.recordDriverEarning(
+        order,
+        "failed_attempt",
+        0,
+        order.updatedAt,
+      );
     }
     return order;
   }
@@ -2741,6 +2869,13 @@ export class LogisticsService {
         at,
       });
 
+      await this.assertFinancialPeriodOpen(merchantId, at);
+      await this.recordDriverEarning(
+        order,
+        "delivery",
+        cod.collectedMinor,
+        at,
+      );
       const from = order.status;
       order.status = "delivered";
       order.updatedAt = at;
@@ -3375,6 +3510,7 @@ export class LogisticsService {
         "Only a merchant manager can record COD handovers",
       );
     }
+    await this.assertFinancialPeriodOpen(merchantId, this.now());
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
     if (
       !Number.isInteger(input.amountMinor) ||
@@ -3664,6 +3800,7 @@ export class LogisticsService {
   ): Promise<CashAdjustment> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
     const driver = await this.requireDriverInMerchant(merchantId, driverId);
+    await this.assertFinancialPeriodOpen(merchantId, this.now());
     return this.recordCashAdjustmentInternal(actor, merchantId, driver, input);
   }
 
@@ -4016,6 +4153,7 @@ export class LogisticsService {
     },
   ): Promise<DebtCollection> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
+    await this.assertFinancialPeriodOpen(merchantId, this.now());
     await this.requireOrderInMerchant(merchantId, orderId);
     if (input.collectedBy !== "driver" && input.collectedBy !== "manager") {
       throw new ValidationError(
@@ -4087,6 +4225,7 @@ export class LogisticsService {
     input: { amountMinor: number; reason: string },
   ): Promise<DebtWriteOff> {
     const actor = await this.requireMerchantManager(actorId, merchantId);
+    await this.assertFinancialPeriodOpen(merchantId, this.now());
     await this.requireOrderInMerchant(merchantId, orderId);
     const reason = requireText(input.reason, "reason", LIMITS.reason);
     const debt = await this.requireOutstandingDebt(
@@ -4170,7 +4309,7 @@ export class LogisticsService {
       {},
       reasonCode,
     );
-    return this.createReturnRecord(
+    const orderReturn = await this.createReturnRecord(
       order,
       actor.id,
       reason,
@@ -4178,6 +4317,8 @@ export class LogisticsService {
       at,
       reasonCode,
     );
+    await this.recordDriverEarning(order, "return", 0, at);
+    return orderReturn;
   }
 
   /** Returns of the merchant; pendingOnly lists unconfirmed receipts. */
@@ -6116,6 +6257,14 @@ export class LogisticsService {
     input: { planId: string },
   ): Promise<Subscription> {
     const actor = await this.requirePlatformAdmin(actorId);
+    return this.changePlanInternal(actor, merchantId, input);
+  }
+
+  private async changePlanInternal(
+    actor: User,
+    merchantId: string,
+    input: { planId: string },
+  ): Promise<Subscription> {
     await this.requireMerchant(merchantId);
     await this.ensureDefaultPlans();
     const plan = await this.repo.getPlan(input.planId);
@@ -6185,6 +6334,13 @@ export class LogisticsService {
     merchantId: string,
   ): Promise<Subscription> {
     const actor = await this.requirePlatformAdmin(actorId);
+    return this.cancelSubscriptionInternal(actor, merchantId);
+  }
+
+  private async cancelSubscriptionInternal(
+    actor: User,
+    merchantId: string,
+  ): Promise<Subscription> {
     await this.requireMerchant(merchantId);
     let subscription = await this.refreshSubscription(merchantId);
     if (!subscription) {
@@ -6225,6 +6381,13 @@ export class LogisticsService {
     merchantId: string,
   ): Promise<Subscription> {
     const actor = await this.requirePlatformAdmin(actorId);
+    return this.reactivateSubscriptionInternal(actor, merchantId);
+  }
+
+  private async reactivateSubscriptionInternal(
+    actor: User,
+    merchantId: string,
+  ): Promise<Subscription> {
     await this.requireMerchant(merchantId);
     let subscription = await this.refreshSubscription(merchantId);
     if (!subscription) {
@@ -6342,6 +6505,53 @@ export class LogisticsService {
 
   // ---- invoices (Phase F) --------------------------------------------
 
+  /**
+   * Tax identity snapshot (Wave 3, G-31 preparation). QR payload
+   * only when seller name + plausible VAT number are configured;
+   * structure unverified against the official ZATCA source (Q-013).
+   */
+  private async invoiceTaxSnapshot(
+    merchantId: string,
+    at: string,
+    totalMinor: number,
+    vatMinor: number,
+  ): Promise<Invoice["tax"]> {
+    const merchant = await this.repo.getMerchant(merchantId);
+    const profile = merchant ? merchantProfile(merchant) : null;
+    const sellerName = this.sellerName;
+    const sellerVatNumber = this.sellerVatNumber;
+    let qrPayload: string | null = null;
+    if (
+      sellerName &&
+      sellerVatNumber &&
+      isPlausibleSaudiVatNumber(sellerVatNumber)
+    ) {
+      try {
+        qrPayload = encodeZatcaQrPayload({
+          sellerName,
+          sellerVatNumber,
+          timestamp: at,
+          totalMinor,
+          vatMinor,
+        });
+      } catch {
+        qrPayload = null;
+      }
+    }
+    return {
+      sellerName,
+      sellerVatNumber,
+      buyerName: profile?.legalName ?? merchant?.name ?? null,
+      buyerVatNumber: profile?.vatNumber ?? null,
+      buyerCommercialRegistrationNumber:
+        profile?.commercialRegistrationNumber ?? null,
+      supplyAt: at,
+      invoiceType: profile?.vatNumber ? "standard" : "simplified",
+      qrPayload,
+      qrVerifiedAgainstOfficialSource: false,
+    };
+  }
+
   private async createInvoiceInternal(
     subscription: Subscription,
     input: {
@@ -6389,7 +6599,7 @@ export class LogisticsService {
     }
     const at = this.now();
     const subtotalMinor = plan.monthlyPriceMinor;
-    const vatMinor = Math.round((subtotalMinor * this.vatRateBps) / 10_000);
+    const vatMinor = vatAmountMinor(subtotalMinor, this.vatRateBps);
     const all = await this.repo.listInvoices();
     const prefix = `INV-${at.slice(0, 4)}${at.slice(5, 7)}-`;
     let sequence =
@@ -6434,6 +6644,13 @@ export class LogisticsService {
       payments: [],
       amountPaidMinor: 0,
       amountCreditedMinor: 0,
+      amountRefundedMinor: 0,
+      tax: await this.invoiceTaxSnapshot(
+        subscription.merchantId,
+        at,
+        subtotalMinor + vatMinor,
+        vatMinor,
+      ),
       overdueAt: null,
       lastDunningReminderAt: null,
       dunningReminderCount: 0,
@@ -6605,7 +6822,9 @@ export class LogisticsService {
           0,
         )) + amountMinor;
     const settled =
-      amountPaidMinor + (invoice.amountCreditedMinor ?? 0) >=
+      amountPaidMinor +
+        (invoice.amountCreditedMinor ?? 0) -
+        (invoice.amountRefundedMinor ?? 0) >=
       invoice.totalMinor;
     const overdue =
       !settled &&
@@ -7337,6 +7556,10 @@ export class LogisticsService {
       phone?: string | null;
       city?: string | null;
       logoUrl?: string | null;
+      /** Tax identity (Wave 3, G-31 preparation). */
+      legalName?: string | null;
+      vatNumber?: string | null;
+      commercialRegistrationNumber?: string | null;
       notificationPreferences?: Partial<MerchantNotificationPreferences>;
       /** IANA timezone for report days (G-14). */
       timezone?: string;
@@ -7354,6 +7577,31 @@ export class LogisticsService {
     }
     if (input.logoUrl !== undefined) {
       profile.logoUrl = requireLogoUrl(input.logoUrl);
+    }
+    if (input.legalName !== undefined) {
+      profile.legalName = optionalText(input.legalName, "legalName", 200);
+    }
+    if (input.vatNumber !== undefined) {
+      const vatNumber = optionalText(input.vatNumber, "vatNumber", 20);
+      if (vatNumber !== null && !isPlausibleSaudiVatNumber(vatNumber)) {
+        throw new ValidationError(
+          "vatNumber must be 15 digits starting and ending with 3",
+        );
+      }
+      profile.vatNumber = vatNumber;
+    }
+    if (input.commercialRegistrationNumber !== undefined) {
+      const cr = optionalText(
+        input.commercialRegistrationNumber,
+        "commercialRegistrationNumber",
+        20,
+      );
+      if (cr !== null && !/^\d{10}$/.test(cr)) {
+        throw new ValidationError(
+          "commercialRegistrationNumber must be 10 digits",
+        );
+      }
+      profile.commercialRegistrationNumber = cr;
     }
     const prefs = merchantNotificationPreferences(merchant);
     if (input.notificationPreferences !== undefined) {
@@ -7990,7 +8238,1116 @@ export class LogisticsService {
     return { attempted, sent, failed, retrying };
   }
 
+  // ---- Wave 3: pricing & driver pay (G-33) ----------------------------
+
+  /**
+   * Merchant pricing policy; a disabled zero default when none was
+   * saved (Q-015 undecided — nothing charges or earns by default).
+   */
+  async getPricingPolicy(
+    actorId: string,
+    merchantId: string,
+  ): Promise<MerchantPricingPolicy> {
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    return (
+      (await this.repo.getPricingPolicyByMerchant(merchantId)) ??
+      this.defaultPricingPolicy(merchantId)
+    );
+  }
+
+  private defaultPricingPolicy(merchantId: string): MerchantPricingPolicy {
+    const at = this.now();
+    return {
+      id: `pricing-default-${merchantId}`,
+      merchantId,
+      enabled: false,
+      currency: "SAR",
+      deliveryFee: { ...DEFAULT_DELIVERY_FEE_POLICY, zoneFeeOverrides: {} },
+      driverPay: { ...DEFAULT_DRIVER_PAY_POLICY, zonePayOverrides: {} },
+      version: 0,
+      updatedBy: "system:default",
+      createdAt: at,
+      updatedAt: at,
+    };
+  }
+
+  /**
+   * Manager saves the pricing policy. Zone overrides must reference
+   * real zones of this merchant (a typo must not silently price at
+   * base). Version increments; existing order snapshots and driver
+   * earnings keep the version they were computed under.
+   */
+  async updatePricingPolicy(
+    actorId: string,
+    merchantId: string,
+    input: {
+      enabled: boolean;
+      currency?: string;
+      deliveryFee: unknown;
+      driverPay: unknown;
+    },
+  ): Promise<MerchantPricingPolicy> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    if (typeof input.enabled !== "boolean") {
+      throw new ValidationError("enabled must be a boolean");
+    }
+    const currency = requireText(input.currency ?? "SAR", "currency", 3);
+    if (!/^[A-Z]{3}$/.test(currency)) {
+      throw new ValidationError("currency must be a 3-letter ISO code");
+    }
+    const deliveryFee = validateDeliveryFeePolicy(input.deliveryFee);
+    const driverPay = validateDriverPayPolicy(input.driverPay);
+    const zoneIds = new Set(
+      (await this.repo.listZonesByMerchant(merchantId)).map(
+        (zone) => zone.id,
+      ),
+    );
+    for (const zoneId of [
+      ...Object.keys(deliveryFee.zoneFeeOverrides),
+      ...Object.keys(driverPay.zonePayOverrides),
+    ]) {
+      if (!zoneIds.has(zoneId)) {
+        throw new ValidationError(
+          `Pricing override references unknown zone: ${zoneId}`,
+        );
+      }
+    }
+    const existing = await this.repo.getPricingPolicyByMerchant(merchantId);
+    const at = this.now();
+    const policy: MerchantPricingPolicy = {
+      id: existing?.id ?? this.idGen(),
+      merchantId,
+      enabled: input.enabled,
+      currency,
+      deliveryFee,
+      driverPay,
+      version: (existing?.version ?? 0) + 1,
+      updatedBy: actor.id,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+    };
+    await this.repo.upsertPricingPolicy(policy);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "pricing_policy_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `enabled=${policy.enabled} version=${policy.version}`,
+      beforeSummary: existing
+        ? `enabled=${existing.enabled} version=${existing.version}`
+        : "none",
+      afterSummary: `enabled=${policy.enabled} version=${policy.version}`,
+      at,
+    });
+    return policy;
+  }
+
+  /** Delivery-fee snapshot for a new order; null when disabled. */
+  private async quoteOrderDeliveryFee(
+    merchantId: string,
+    fields: { zoneId: string | null; weightGrams: number | null; codAmountMinor: number },
+    at: string,
+  ): Promise<Order["deliveryFee"]> {
+    const policy = await this.repo.getPricingPolicyByMerchant(merchantId);
+    if (!policy || !policy.enabled) {
+      return null;
+    }
+    const quote = quoteDeliveryFee(policy.deliveryFee, {
+      zoneId: fields.zoneId,
+      weightGrams: fields.weightGrams,
+      codAmountMinor: fields.codAmountMinor,
+    });
+    return {
+      ...quote,
+      currency: policy.currency,
+      policyVersion: policy.version,
+      quotedAt: at,
+    };
+  }
+
+  /**
+   * Append-only driver earning for an outcome, inside the outcome's
+   * transaction. No-op when pricing is disabled or the amount is 0,
+   * so statements only ever contain real money lines.
+   */
+  private async recordDriverEarning(
+    order: Order,
+    kind: DriverEarningKind,
+    collectedMinor: number,
+    at: string,
+  ): Promise<void> {
+    if (!order.driverId) {
+      return;
+    }
+    const policy = await this.repo.getPricingPolicyByMerchant(order.merchantId);
+    if (!policy || !policy.enabled) {
+      return;
+    }
+    let amountMinor: number;
+    let baseMinor: number;
+    let commissionMinor = 0;
+    if (kind === "delivery") {
+      const pay = driverDeliveryPay(policy.driverPay, {
+        zoneId: order.zoneId ?? null,
+        collectedMinor,
+      });
+      amountMinor = pay.amountMinor;
+      baseMinor = pay.baseMinor;
+      commissionMinor = pay.commissionMinor;
+    } else {
+      amountMinor = driverOutcomePay(
+        policy.driverPay,
+        kind === "failed_attempt" ? "failed" : "returned",
+      );
+      baseMinor = amountMinor;
+    }
+    if (amountMinor <= 0) {
+      return;
+    }
+    const earning: DriverEarning = {
+      id: this.idGen(),
+      merchantId: order.merchantId,
+      driverId: order.driverId,
+      orderId: order.id,
+      kind,
+      amountMinor,
+      baseMinor,
+      commissionMinor,
+      collectedMinor: kind === "delivery" ? collectedMinor : 0,
+      currency: policy.currency,
+      policyVersion: policy.version,
+      at,
+    };
+    await this.repo.insertDriverEarning(earning);
+    await this.recordAudit({
+      merchantId: order.merchantId,
+      actorId: "system:driver-pay",
+      action: "driver_pay_recorded",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor,
+      note: kind,
+      at,
+    });
+  }
+
+  /**
+   * Driver pay statement for [from, to): manager/admin for any
+   * driver of the merchant, a driver only for themselves. Totals
+   * are exact sums over append-only earning rows.
+   */
+  async driverPayStatement(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+    input: { from: string; to: string },
+  ): Promise<DriverPayStatement> {
+    const actor = await this.requireMerchantMemberOrAdmin(actorId, merchantId);
+    const driver = await this.requireDriverInMerchant(merchantId, driverId);
+    if (actor.role === "driver" && driver.userId !== actor.id) {
+      throw new ForbiddenError("A driver can only read their own statement");
+    }
+    if (actor.role === "merchant_staff") {
+      throw new ForbiddenError(
+        "Only a manager, the driver, or platform admin can read pay statements",
+      );
+    }
+    const from = requireTimestamp(input.from, "from");
+    const to = requireTimestamp(input.to, "to");
+    if (Date.parse(to) <= Date.parse(from)) {
+      throw new ValidationError("Statement period end must be after start");
+    }
+    const lines = (await this.repo.listDriverEarningsByMerchant(merchantId))
+      .filter(
+        (earning) =>
+          earning.driverId === driverId &&
+          Date.parse(earning.at) >= Date.parse(from) &&
+          Date.parse(earning.at) < Date.parse(to),
+      )
+      .sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    const sum = (kind?: DriverEarningKind) =>
+      lines
+        .filter((line) => kind === undefined || line.kind === kind)
+        .reduce((total, line) => total + line.amountMinor, 0);
+    return {
+      merchantId,
+      driverId,
+      driverName: driver.name,
+      from,
+      to,
+      currency: lines[0]?.currency ?? "SAR",
+      lines,
+      deliveries: lines.filter((line) => line.kind === "delivery").length,
+      failedAttempts: lines.filter((line) => line.kind === "failed_attempt")
+        .length,
+      returns: lines.filter((line) => line.kind === "return").length,
+      codCollectedMinor: lines.reduce(
+        (total, line) => total + line.collectedMinor,
+        0,
+      ),
+      deliveryPayMinor: sum("delivery"),
+      failedAttemptPayMinor: sum("failed_attempt"),
+      returnPayMinor: sum("return"),
+      commissionMinor: lines.reduce(
+        (total, line) => total + line.commissionMinor,
+        0,
+      ),
+      totalPayMinor: sum(),
+    };
+  }
+
+  // ---- Wave 3: checkout, payment events, refunds (G-31) ---------------
+
+  /**
+   * Creates a checkout session for the invoice's current balance.
+   * With no gateway configured (Q-013) the session is
+   * `requires_provider` with no redirect URL — recorded and
+   * idempotent, but no money moves and no success is faked. The
+   * same (merchant, idempotencyKey) returns the original session.
+   */
+  async createCheckoutSession(
+    actorId: string,
+    merchantId: string,
+    invoiceId: string,
+    input: {
+      successUrl?: string | null;
+      cancelUrl?: string | null;
+      idempotencyKey?: string | null;
+    } = {},
+  ): Promise<CheckoutSession> {
+    const actor = await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    const invoice = await this.requireInvoice(invoiceId);
+    if (invoice.merchantId !== merchantId) {
+      throw new TenantIsolationError("Invoice belongs to a different merchant");
+    }
+    const idempotencyKey = optionalText(
+      input.idempotencyKey,
+      "idempotencyKey",
+      120,
+    );
+    if (idempotencyKey !== null) {
+      const existing = await this.repo.getCheckoutSessionByIdempotencyKey(
+        merchantId,
+        idempotencyKey,
+      );
+      if (existing) {
+        if (existing.invoiceId !== invoiceId) {
+          throw new ValidationError(
+            "idempotencyKey was already used for a different invoice",
+          );
+        }
+        return existing;
+      }
+    }
+    if (!["issued", "partially_paid", "overdue"].includes(invoice.status)) {
+      throw new ValidationError(
+        `Invoice ${invoice.number} is ${invoice.status}; checkout needs an issued, unpaid invoice`,
+      );
+    }
+    const balance = invoiceBalanceMinor(invoice);
+    if (balance <= 0) {
+      throw new ValidationError(`Invoice ${invoice.number} has no balance due`);
+    }
+    const at = this.now();
+    const session: CheckoutSession = {
+      id: this.idGen(),
+      merchantId,
+      invoiceId,
+      provider: this.paymentProvider ?? "generic",
+      providerSessionId: null,
+      status: this.paymentProvider ? "open" : "requires_provider",
+      amountMinor: balance,
+      currency: invoice.currency,
+      successUrl: requireRedirectUrl(input.successUrl, "successUrl"),
+      cancelUrl: requireRedirectUrl(input.cancelUrl, "cancelUrl"),
+      redirectUrl: null,
+      idempotencyKey,
+      createdBy: actor.id,
+      createdAt: at,
+      expiresAt: addMinutes(at, 30),
+      completedAt: null,
+    };
+    await this.repo.insertCheckoutSession(session);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "checkout_session_created",
+      orderId: null,
+      driverId: null,
+      amountMinor: balance,
+      note: `${invoice.number} status=${session.status}`,
+      at,
+    });
+    return session;
+  }
+
+  async listCheckoutSessions(
+    actorId: string,
+    merchantId: string,
+  ): Promise<CheckoutSession[]> {
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    return this.repo.listCheckoutSessionsByMerchant(merchantId);
+  }
+
+  async cancelCheckoutSession(
+    actorId: string,
+    merchantId: string,
+    sessionId: string,
+  ): Promise<CheckoutSession> {
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    const session = await this.repo.getCheckoutSession(sessionId);
+    if (!session) {
+      throw new NotFoundError(`Checkout session ${sessionId} not found`);
+    }
+    if (session.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Checkout session belongs to a different merchant",
+      );
+    }
+    if (session.status !== "open" && session.status !== "requires_provider") {
+      throw new ValidationError(
+        `Checkout session is ${session.status}; it cannot be cancelled`,
+      );
+    }
+    const updated = { ...session, status: "cancelled" as const };
+    await this.repo.updateCheckoutSession(updated);
+    return updated;
+  }
+
+  /**
+   * Requests a refund against money actually paid. Only a verified
+   * provider `refund.succeeded` event settles it; requesting alone
+   * never changes the invoice balance.
+   */
+  async requestRefund(
+    actorId: string,
+    invoiceId: string,
+    input: { amountMinor: number; reason: string },
+  ): Promise<PaymentRefund> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const invoice = await this.requireInvoice(invoiceId);
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    if (
+      !Number.isInteger(input.amountMinor) ||
+      input.amountMinor <= 0 ||
+      input.amountMinor > LIMITS.monthlyPriceMinor
+    ) {
+      throw new ValidationError("amountMinor must be a positive integer");
+    }
+    const refunds = (await this.repo.listPaymentRefunds()).filter(
+      (refund) => refund.invoiceId === invoiceId,
+    );
+    const committed = refunds
+      .filter(
+        (refund) =>
+          refund.status === "requested" || refund.status === "succeeded",
+      )
+      .reduce((total, refund) => total + refund.amountMinor, 0);
+    const paid = invoice.amountPaidMinor ?? 0;
+    if (input.amountMinor > paid - committed) {
+      throw new ValidationError(
+        `Refund exceeds refundable paid amount (${paid - committed} minor units)`,
+      );
+    }
+    const at = this.now();
+    const refund: PaymentRefund = {
+      id: this.idGen(),
+      merchantId: invoice.merchantId,
+      invoiceId,
+      amountMinor: input.amountMinor,
+      currency: invoice.currency,
+      reason,
+      status: "requested",
+      provider: this.paymentProvider ?? "generic",
+      providerRefundId: null,
+      requestedBy: actor.id,
+      requestedAt: at,
+      resolvedAt: null,
+      failureReason: null,
+    };
+    await this.repo.insertPaymentRefund(refund);
+    await this.recordAudit({
+      merchantId: invoice.merchantId,
+      actorId: actor.id,
+      action: "refund_requested",
+      orderId: null,
+      driverId: null,
+      amountMinor: input.amountMinor,
+      note: `${invoice.number}: ${reason}`,
+      at,
+    });
+    return refund;
+  }
+
+  async cancelRefund(
+    actorId: string,
+    refundId: string,
+  ): Promise<PaymentRefund> {
+    await this.requirePlatformAdmin(actorId);
+    const refund = await this.repo.getPaymentRefund(refundId);
+    if (!refund) {
+      throw new NotFoundError(`Refund ${refundId} not found`);
+    }
+    if (refund.status !== "requested") {
+      throw new ValidationError(
+        `Refund is ${refund.status}; only a requested refund can be cancelled`,
+      );
+    }
+    const updated: PaymentRefund = {
+      ...refund,
+      status: "cancelled",
+      resolvedAt: this.now(),
+    };
+    await this.repo.updatePaymentRefund(updated);
+    return updated;
+  }
+
+  async listRefunds(
+    actorId: string,
+    merchantId?: string,
+  ): Promise<PaymentRefund[]> {
+    const actor = await this.requireActor(actorId);
+    if (actor.role === "platform_admin") {
+      return merchantId
+        ? this.repo.listPaymentRefundsByMerchant(merchantId)
+        : this.repo.listPaymentRefunds();
+    }
+    if (!merchantId) {
+      throw new ValidationError("merchantId is required");
+    }
+    await this.requireMerchantManager(actorId, merchantId);
+    return this.repo.listPaymentRefundsByMerchant(merchantId);
+  }
+
+  /**
+   * Applies one signature-verified provider event (the API layer
+   * verifies the signature; this method trusts that boundary and
+   * enforces everything else). Idempotent on
+   * (provider, providerEventId): replays return the stored outcome
+   * and never apply twice. `checkout.completed` alone never pays an
+   * invoice — only `payment.succeeded` with the exact session
+   * amount/currency does. Business mismatches are recorded as
+   * rejected events and returned, not thrown, so the provider gets
+   * an acknowledgement and stops retrying a poison event.
+   */
+  async applyPaymentEvent(
+    input: PaymentEventInput,
+  ): Promise<PaymentEventResult> {
+    const provider = requireText(input.provider, "provider", 40);
+    const providerEventId = requireText(
+      input.providerEventId,
+      "providerEventId",
+      160,
+    );
+    const types: PaymentEventType[] = [
+      "checkout.completed",
+      "payment.succeeded",
+      "payment.failed",
+      "refund.succeeded",
+      "refund.failed",
+    ];
+    if (!types.includes(input.type)) {
+      throw new ValidationError(`Unknown payment event type: ${input.type}`);
+    }
+    const existing = await this.repo.getPaymentEventByProviderId(
+      provider,
+      providerEventId,
+    );
+    if (existing) {
+      return { event: existing, duplicate: true };
+    }
+    const at = this.now();
+    const record: PaymentEventRecord = {
+      id: this.idGen(),
+      provider,
+      providerEventId,
+      type: input.type,
+      merchantId: null,
+      invoiceId: null,
+      checkoutSessionId: input.checkoutSessionId ?? null,
+      amountMinor: input.amountMinor ?? null,
+      currency: input.currency ?? null,
+      outcome: "rejected",
+      detail: null,
+      payload: input.payload ?? {},
+      receivedAt: at,
+      appliedAt: null,
+    };
+    const reject = async (detail: string): Promise<PaymentEventResult> => {
+      record.outcome = "rejected";
+      record.detail = detail;
+      await this.repo.insertPaymentEvent(record);
+      return { event: record, duplicate: false };
+    };
+
+    if (input.type === "refund.succeeded" || input.type === "refund.failed") {
+      const refund = input.refundId
+        ? await this.repo.getPaymentRefund(input.refundId)
+        : null;
+      if (!refund) {
+        return reject("refund not found");
+      }
+      record.merchantId = refund.merchantId;
+      record.invoiceId = refund.invoiceId;
+      if (refund.status !== "requested") {
+        return reject(`refund is ${refund.status}`);
+      }
+      if (
+        input.amountMinor !== undefined &&
+        input.amountMinor !== refund.amountMinor
+      ) {
+        return reject("refund amount mismatch");
+      }
+      if (input.type === "refund.failed") {
+        await this.repo.updatePaymentRefund({
+          ...refund,
+          status: "failed",
+          resolvedAt: at,
+          failureReason: optionalText(input.failureReason, "failureReason", 500),
+        });
+        record.outcome = "applied";
+        record.appliedAt = at;
+        await this.repo.insertPaymentEvent(record);
+        await this.recordAudit({
+          merchantId: refund.merchantId,
+          actorId: "system:payment-provider",
+          action: "refund_failed",
+          orderId: null,
+          driverId: null,
+          amountMinor: refund.amountMinor,
+          note: providerEventId,
+          at,
+        });
+        return { event: record, duplicate: false };
+      }
+      const invoice = await this.requireInvoice(refund.invoiceId);
+      await this.repo.updatePaymentRefund({
+        ...refund,
+        status: "succeeded",
+        resolvedAt: at,
+        providerRefundId: input.providerRefundId ?? refund.providerRefundId,
+      });
+      const refunded = (invoice.amountRefundedMinor ?? 0) + refund.amountMinor;
+      const updated: Invoice = {
+        ...invoice,
+        amountRefundedMinor: refunded,
+        updatedAt: at,
+      };
+      const balance = invoiceBalanceMinor(updated);
+      if (balance > 0 && updated.status === "paid") {
+        updated.status =
+          invoiceSettledMinor(updated) > 0
+            ? "partially_paid"
+            : updated.dueAt && Date.parse(updated.dueAt) < Date.parse(at)
+              ? "overdue"
+              : "issued";
+        updated.paidAt = null;
+      }
+      await this.repo.updateInvoice(updated);
+      record.outcome = "applied";
+      record.appliedAt = at;
+      await this.repo.insertPaymentEvent(record);
+      await this.recordAudit({
+        merchantId: refund.merchantId,
+        actorId: "system:payment-provider",
+        action: "refund_succeeded",
+        orderId: null,
+        driverId: null,
+        amountMinor: refund.amountMinor,
+        note: `${invoice.number} balance=${invoiceBalanceMinor(updated)}`,
+        at,
+      });
+      return { event: record, duplicate: false };
+    }
+
+    const session = input.checkoutSessionId
+      ? await this.repo.getCheckoutSession(input.checkoutSessionId)
+      : null;
+    if (!session) {
+      return reject("checkout session not found");
+    }
+    record.merchantId = session.merchantId;
+    record.invoiceId = session.invoiceId;
+    if (session.status === "cancelled" || session.status === "expired") {
+      return reject(`checkout session is ${session.status}`);
+    }
+    if (Date.parse(session.expiresAt) < Date.parse(at) && session.status !== "completed") {
+      await this.repo.updateCheckoutSession({ ...session, status: "expired" });
+      return reject("checkout session expired");
+    }
+
+    if (input.type === "checkout.completed") {
+      // Completion is not payment: mark the session, move no money.
+      if (session.status !== "completed") {
+        await this.repo.updateCheckoutSession({
+          ...session,
+          status: "completed",
+          completedAt: at,
+          providerSessionId:
+            input.providerSessionId ?? session.providerSessionId,
+        });
+      }
+      record.outcome = "applied";
+      record.detail = "session completed; no money applied";
+      record.appliedAt = at;
+      await this.repo.insertPaymentEvent(record);
+      return { event: record, duplicate: false };
+    }
+
+    if (input.type === "payment.failed") {
+      record.outcome = "applied";
+      record.detail = optionalText(input.failureReason, "failureReason", 500);
+      record.appliedAt = at;
+      await this.repo.insertPaymentEvent(record);
+      await this.recordAudit({
+        merchantId: session.merchantId,
+        actorId: "system:payment-provider",
+        action: "payment_failed",
+        orderId: null,
+        driverId: null,
+        amountMinor: session.amountMinor,
+        note: providerEventId,
+        at,
+      });
+      return { event: record, duplicate: false };
+    }
+
+    // payment.succeeded: exact amount + currency, payable invoice.
+    if (input.amountMinor !== session.amountMinor) {
+      return reject(
+        `amount mismatch: event ${input.amountMinor} vs session ${session.amountMinor}`,
+      );
+    }
+    if (input.currency !== session.currency) {
+      return reject(
+        `currency mismatch: event ${input.currency} vs session ${session.currency}`,
+      );
+    }
+    const invoice = await this.requireInvoice(session.invoiceId);
+    if (!["issued", "partially_paid", "overdue"].includes(invoice.status)) {
+      return reject(`invoice is ${invoice.status}`);
+    }
+    if (session.amountMinor > invoiceBalanceMinor(invoice)) {
+      return reject("session amount exceeds current invoice balance");
+    }
+    const payments = [
+      ...(invoice.payments ?? []),
+      {
+        id: this.idGen(),
+        amountMinor: session.amountMinor,
+        method: provider,
+        reference: providerEventId,
+        note: "payment provider webhook",
+        recordedBy: "system:payment-provider",
+        at,
+      },
+    ];
+    const amountPaidMinor = (invoice.amountPaidMinor ?? 0) + session.amountMinor;
+    const updated: Invoice = {
+      ...invoice,
+      payments,
+      amountPaidMinor,
+      paymentMethod: provider,
+      paymentReference: providerEventId,
+      updatedAt: at,
+    };
+    if (invoiceBalanceMinor(updated) <= 0) {
+      updated.status = "paid";
+      updated.paidAt = at;
+    } else {
+      updated.status = "partially_paid";
+    }
+    await this.repo.updateInvoice(updated);
+    if (updated.status === "paid") {
+      await this.reactivatePastDueOnPayment(updated, at);
+    }
+    await this.repo.updateCheckoutSession({
+      ...session,
+      status: "completed",
+      completedAt: at,
+      providerSessionId: input.providerSessionId ?? session.providerSessionId,
+    });
+    record.outcome = "applied";
+    record.appliedAt = at;
+    await this.repo.insertPaymentEvent(record);
+    await this.recordAudit({
+      merchantId: session.merchantId,
+      actorId: "system:payment-provider",
+      action: "payment_succeeded",
+      orderId: null,
+      driverId: null,
+      amountMinor: session.amountMinor,
+      note: `${invoice.number} balance=${invoiceBalanceMinor(updated)}`,
+      at,
+    });
+    return { event: record, duplicate: false };
+  }
+
+  async listPaymentEvents(actorId: string): Promise<PaymentEventRecord[]> {
+    await this.requirePlatformAdmin(actorId);
+    return this.repo.listPaymentEvents();
+  }
+
+  // ---- Wave 3: tax report (G-31 preparation) --------------------------
+
+  /**
+   * VAT preparation report over issued invoices in [from, to).
+   * Rate defaults to 0 and ZATCA treatment is undecided (Q-013):
+   * this reconciles what invoices recorded, nothing more. Credit
+   * notes carry no VAT split yet, so creditedMinor is reported
+   * separately with that caveat instead of netting VAT silently.
+   */
+  async taxReport(
+    actorId: string,
+    input: { from: string; to: string },
+  ): Promise<TaxReport> {
+    await this.requirePlatformAdmin(actorId);
+    const from = requireTimestamp(input.from, "from");
+    const to = requireTimestamp(input.to, "to");
+    if (Date.parse(to) <= Date.parse(from)) {
+      throw new ValidationError("Tax report period end must be after start");
+    }
+    const invoices = (await this.repo.listInvoices()).filter(
+      (invoice) =>
+        invoice.status !== "draft" &&
+        invoice.status !== "void" &&
+        invoice.issuedAt !== null &&
+        Date.parse(invoice.issuedAt) >= Date.parse(from) &&
+        Date.parse(invoice.issuedAt) < Date.parse(to),
+    );
+    const creditNotes = (await this.repo.listCreditNotes()).filter(
+      (note) =>
+        Date.parse(note.createdAt) >= Date.parse(from) &&
+        Date.parse(note.createdAt) < Date.parse(to),
+    );
+    const byRate = new Map<number, { invoices: number; subtotalMinor: number; vatMinor: number }>();
+    for (const invoice of invoices) {
+      const row = byRate.get(invoice.vatRateBps) ?? {
+        invoices: 0,
+        subtotalMinor: 0,
+        vatMinor: 0,
+      };
+      row.invoices += 1;
+      row.subtotalMinor += invoice.subtotalMinor;
+      row.vatMinor += invoice.vatMinor;
+      byRate.set(invoice.vatRateBps, row);
+    }
+    const sum = (pick: (invoice: Invoice) => number) =>
+      invoices.reduce((total, invoice) => total + pick(invoice), 0);
+    return {
+      from,
+      to,
+      invoiceCount: invoices.length,
+      subtotalMinor: sum((invoice) => invoice.subtotalMinor),
+      vatMinor: sum((invoice) => invoice.vatMinor),
+      totalMinor: sum((invoice) => invoice.totalMinor),
+      paidMinor: sum((invoice) => invoice.amountPaidMinor ?? 0),
+      creditedMinor: creditNotes.reduce(
+        (total, note) => total + note.amountMinor,
+        0,
+      ),
+      refundedMinor: sum((invoice) => invoice.amountRefundedMinor ?? 0),
+      byVatRateBps: [...byRate.entries()]
+        .sort(([a], [b]) => a - b)
+        .map(([vatRateBps, row]) => ({ vatRateBps, ...row })),
+      creditNoteVatSplitKnown: false,
+      zatcaVerifiedAgainstOfficialSource: false,
+    };
+  }
+
+  // ---- Wave 3: feature flags (S-095) ----------------------------------
+
+  async upsertFeatureFlag(
+    actorId: string,
+    input: {
+      key: string;
+      description?: string;
+      enabled: boolean;
+      rolloutPercent?: number;
+      merchantIds?: string[];
+    },
+  ): Promise<FeatureFlag> {
+    const actor = await this.requirePlatformAdmin(actorId);
+    const key = requireText(input.key, "key", 80);
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(key)) {
+      throw new ValidationError(
+        "key must be lowercase letters, digits, dot, dash, or underscore",
+      );
+    }
+    if (typeof input.enabled !== "boolean") {
+      throw new ValidationError("enabled must be a boolean");
+    }
+    const rolloutPercent = input.rolloutPercent ?? 0;
+    if (
+      !Number.isInteger(rolloutPercent) ||
+      rolloutPercent < 0 ||
+      rolloutPercent > 100
+    ) {
+      throw new ValidationError("rolloutPercent must be an integer 0-100");
+    }
+    const merchantIds = [...new Set(input.merchantIds ?? [])];
+    for (const merchantId of merchantIds) {
+      await this.requireMerchant(merchantId);
+    }
+    const existing = await this.repo.getFeatureFlagByKey(key);
+    const at = this.now();
+    const flag: FeatureFlag = {
+      id: existing?.id ?? this.idGen(),
+      key,
+      description: optionalText(input.description, "description", 500) ?? "",
+      enabled: input.enabled,
+      rolloutPercent,
+      merchantIds,
+      updatedBy: actor.id,
+      createdAt: existing?.createdAt ?? at,
+      updatedAt: at,
+    };
+    await this.repo.upsertFeatureFlag(flag);
+    await this.recordAudit({
+      merchantId: null,
+      actorId: actor.id,
+      action: "feature_flag_updated",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `${key} enabled=${flag.enabled} rollout=${rolloutPercent}`,
+      beforeSummary: existing
+        ? `enabled=${existing.enabled} rollout=${existing.rolloutPercent}`
+        : "none",
+      afterSummary: `enabled=${flag.enabled} rollout=${rolloutPercent}`,
+      at,
+    });
+    return flag;
+  }
+
+  async listFeatureFlags(actorId: string): Promise<FeatureFlag[]> {
+    await this.requirePlatformAdmin(actorId);
+    return this.repo.listFeatureFlags();
+  }
+
+  /**
+   * Deterministic evaluation: explicit merchant allowlist wins,
+   * then stable-hash percentage rollout. Unknown flag = false.
+   * Flags never gate money or tenant-safety rules.
+   */
+  async evaluateFeatureFlag(
+    actorId: string,
+    key: string,
+    merchantId: string,
+  ): Promise<{ key: string; merchantId: string; enabled: boolean }> {
+    await this.requireMerchantMemberOrAdmin(actorId, merchantId);
+    const flag = await this.repo.getFeatureFlagByKey(key);
+    if (!flag || !flag.enabled) {
+      return { key, merchantId, enabled: false };
+    }
+    if (flag.merchantIds.includes(merchantId)) {
+      return { key, merchantId, enabled: true };
+    }
+    const bucket =
+      createHash("sha256")
+        .update(`${key}:${merchantId}`)
+        .digest()
+        .readUInt32BE(0) % 100;
+    return { key, merchantId, enabled: bucket < flag.rolloutPercent };
+  }
+
+  // ---- Wave 3: financial period close (S-052) -------------------------
+
+  async closeFinancialPeriod(
+    actorId: string,
+    merchantId: string,
+    input: { periodStart: string; periodEnd: string; note?: string | null },
+  ): Promise<FinancialPeriodClose> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const periodStart = requireTimestamp(input.periodStart, "periodStart");
+    const periodEnd = requireTimestamp(input.periodEnd, "periodEnd");
+    if (Date.parse(periodEnd) <= Date.parse(periodStart)) {
+      throw new ValidationError("Period end must be after period start");
+    }
+    const overlapping = (
+      await this.repo.listFinancialPeriodClosesByMerchant(merchantId)
+    ).find(
+      (close) =>
+        close.status === "closed" &&
+        Date.parse(close.periodStart) < Date.parse(periodEnd) &&
+        Date.parse(periodStart) < Date.parse(close.periodEnd),
+    );
+    if (overlapping) {
+      throw new ValidationError(
+        `Period overlaps an existing close (${overlapping.periodStart} to ${overlapping.periodEnd})`,
+      );
+    }
+    const at = this.now();
+    const close: FinancialPeriodClose = {
+      id: this.idGen(),
+      merchantId,
+      periodStart,
+      periodEnd,
+      status: "closed",
+      note: optionalText(input.note, "note", LIMITS.note),
+      closedBy: actor.id,
+      closedAt: at,
+      reopenedBy: null,
+      reopenedAt: null,
+      reopenReason: null,
+    };
+    await this.repo.insertFinancialPeriodClose(close);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "financial_period_closed",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `${periodStart} to ${periodEnd}`,
+      at,
+    });
+    return close;
+  }
+
+  async reopenFinancialPeriod(
+    actorId: string,
+    merchantId: string,
+    closeId: string,
+    input: { reason: string },
+  ): Promise<FinancialPeriodClose> {
+    const actor = await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    const close = await this.repo.getFinancialPeriodClose(closeId);
+    if (!close) {
+      throw new NotFoundError(`Financial period close ${closeId} not found`);
+    }
+    if (close.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Financial period close belongs to a different merchant",
+      );
+    }
+    if (close.status !== "closed") {
+      throw new ValidationError("Financial period is not closed");
+    }
+    const at = this.now();
+    const updated: FinancialPeriodClose = {
+      ...close,
+      status: "reopened",
+      reopenedBy: actor.id,
+      reopenedAt: at,
+      reopenReason: reason,
+    };
+    await this.repo.updateFinancialPeriodClose(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "financial_period_reopened",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: reason,
+      at,
+    });
+    return updated;
+  }
+
+  async listFinancialPeriodCloses(
+    actorId: string,
+    merchantId: string,
+  ): Promise<FinancialPeriodClose[]> {
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    return this.repo.listFinancialPeriodClosesByMerchant(merchantId);
+  }
+
+  /**
+   * Money mutations dated inside a closed period are refused
+   * (S-052). Corrections belong in an open period as adjustments,
+   * or the period is explicitly reopened with a reason.
+   */
+  private async assertFinancialPeriodOpen(
+    merchantId: string,
+    at: string,
+  ): Promise<void> {
+    const closed = (
+      await this.repo.listFinancialPeriodClosesByMerchant(merchantId)
+    ).find(
+      (close) =>
+        close.status === "closed" &&
+        Date.parse(at) >= Date.parse(close.periodStart) &&
+        Date.parse(at) < Date.parse(close.periodEnd),
+    );
+    if (closed) {
+      throw new DomainError(
+        "FINANCIAL_PERIOD_CLOSED",
+        `Financial period ${closed.periodStart} to ${closed.periodEnd} is closed`,
+        {
+          messageAr: "الفترة المالية مغلقة؛ سجّل التصحيح في فترة مفتوحة.",
+        },
+      );
+    }
+  }
+
+  // ---- Wave 3: merchant self-service subscription (S-062) -------------
+
+  /** Manager changes own plan (same no-proration rule as admin). */
+  async merchantChangePlan(
+    actorId: string,
+    merchantId: string,
+    input: { planId: string },
+  ): Promise<Subscription> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    return this.changePlanInternal(actor, merchantId, input);
+  }
+
+  async merchantCancelSubscription(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Subscription> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    return this.cancelSubscriptionInternal(actor, merchantId);
+  }
+
+  async merchantReactivateSubscription(
+    actorId: string,
+    merchantId: string,
+  ): Promise<Subscription> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    return this.reactivateSubscriptionInternal(actor, merchantId);
+  }
+
   // ---- guards ----------------------------------------------------------
+
+  /** Any merchant member (incl. driver), or the platform admin. */
+  private async requireMerchantMemberOrAdmin(
+    actorId: string,
+    merchantId: string,
+  ): Promise<User> {
+    await this.requireMerchant(merchantId);
+    const actor = await this.requireActor(actorId);
+    if (actor.role === "platform_admin") {
+      return actor;
+    }
+    return this.requireMerchantMember(actorId, merchantId);
+  }
+
+  /** Fully paying the current period revives a past_due subscription. */
+  private async reactivatePastDueOnPayment(
+    invoice: Invoice,
+    at: string,
+  ): Promise<void> {
+    const subscription = await this.repo.getSubscriptionByMerchant(
+      invoice.merchantId,
+    );
+    if (
+      subscription &&
+      subscription.status === "past_due" &&
+      invoice.periodStart === subscription.currentPeriodStart
+    ) {
+      await this.repo.updateSubscription({
+        ...subscription,
+        status: "active",
+        updatedAt: at,
+      });
+    }
+  }
 
   private async requireActor(actorId: string): Promise<User> {
     const actor = await this.repo.getUser(actorId);
@@ -8322,7 +9679,11 @@ export function invoiceSettledMinor(invoice: Invoice): number {
       (sum, payment) => sum + payment.amountMinor,
       invoice.status === "paid" && !invoice.payments ? invoice.totalMinor : 0,
     );
-  return paid + (invoice.amountCreditedMinor ?? 0);
+  return (
+    paid +
+    (invoice.amountCreditedMinor ?? 0) -
+    (invoice.amountRefundedMinor ?? 0)
+  );
 }
 
 export function invoiceBalanceMinor(invoice: Invoice): number {
@@ -8541,6 +9902,43 @@ function suspendedError(): DomainError {
       details: { status: "suspended" },
     },
   );
+}
+
+function addMinutes(iso: string, minutes: number): string {
+  return new Date(Date.parse(iso) + minutes * 60 * 1000).toISOString();
+}
+
+function requireTimestamp(value: string, field: string): string {
+  if (typeof value !== "string" || Number.isNaN(Date.parse(value))) {
+    throw new ValidationError(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  return new Date(value).toISOString();
+}
+
+/** Checkout redirect URLs: https only, except localhost for dev. */
+function requireRedirectUrl(
+  value: string | null | undefined,
+  field: string,
+): string | null {
+  if (value === null || value === undefined) {
+    return null;
+  }
+  const text = requireText(value, field, 500);
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new ValidationError(`${field} must be a valid URL`);
+  }
+  const local =
+    url.hostname === "localhost" || url.hostname === "127.0.0.1";
+  if (url.protocol !== "https:" && !(local && url.protocol === "http:")) {
+    throw new ValidationError(`${field} must use https`);
+  }
+  if (url.username || url.password) {
+    throw new ValidationError(`${field} must not contain credentials`);
+  }
+  return url.toString();
 }
 
 function addDays(iso: string, days: number): string {

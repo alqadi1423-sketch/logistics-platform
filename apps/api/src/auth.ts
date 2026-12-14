@@ -1,6 +1,20 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
+import {
+  decryptSecret,
+  encryptSecret,
+  isEncryptedSecret,
+  type EncryptionKey,
+} from "./crypto-box.ts";
+import {
+  generateRecoveryCodes,
+  generateTotpSecret,
+  hashRecoveryCode,
+  otpauthUrl,
+  verifyRecoveryCode,
+  verifyTotpCounter,
+} from "./totp.ts";
 
 /**
  * Interim authentication for the pre-NestJS stepping stone.
@@ -99,6 +113,26 @@ CREATE TABLE IF NOT EXISTS auth_login_lockout (
   window_started_at INTEGER NOT NULL,
   locked_until INTEGER
 );
+-- Wave 3 MFA (G-32): TOTP secret encrypted at rest when
+-- MFA_SECRET_ENCRYPTION_KEY is configured (AES-256-GCM, AAD=user id);
+-- without a key it is stored with a plain: prefix and the deployment
+-- must protect the DB file like a credential store (documented).
+-- Recovery codes are stored only as SHA-256 hashes, single-use.
+CREATE TABLE IF NOT EXISTS auth_mfa (
+  user_id TEXT PRIMARY KEY,
+  secret_stored TEXT,
+  pending_secret_stored TEXT,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  last_counter INTEGER,
+  created_at INTEGER NOT NULL,
+  enabled_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS auth_mfa_recovery (
+  user_id TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  used_at INTEGER,
+  PRIMARY KEY (user_id, code_hash)
+);
 CREATE TABLE IF NOT EXISTS auth_email_outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id TEXT NOT NULL,
@@ -120,6 +154,8 @@ function secretsEqual(a: string, b: string): boolean {
 
 export interface AuthStoreOptions {
   sessionTtlMs?: number;
+  /** AES-256-GCM key for TOTP secrets at rest (G-32). */
+  mfaEncryptionKey?: EncryptionKey | null;
   /** User access-key lifetime (G-12); default 90 days. */
   accessKeyTtlMs?: number;
 }
@@ -137,6 +173,7 @@ export class AuthStore {
   ownsDb: boolean;
   sessionTtlMs: number;
   accessKeyTtlMs: number;
+  mfaEncryptionKey: EncryptionKey | null;
 
   constructor(db?: DatabaseSync, options: AuthStoreOptions = {}) {
     this.db = db ?? new DatabaseSync(":memory:");
@@ -148,6 +185,7 @@ export class AuthStore {
       options.accessKeyTtlMs > 0
         ? options.accessKeyTtlMs
         : DEFAULT_ACCESS_KEY_TTL_MS;
+    this.mfaEncryptionKey = options.mfaEncryptionKey ?? null;
     this.db.exec(SCHEMA);
     // Migration for pre-Phase-B databases: CSRF hash per session.
     const cols = this.db
@@ -577,5 +615,193 @@ export class AuthStore {
         .prepare("DELETE FROM auth_sessions WHERE token_hash = ?")
         .run(hashSecret(token));
     }
+  }
+
+  // ---- Wave 3 MFA / TOTP (G-32) --------------------------------------
+
+  private storeMfaSecret(userId: string, secret: string): string {
+    return this.mfaEncryptionKey
+      ? encryptSecret(secret, this.mfaEncryptionKey, `mfa:${userId}`)
+      : `plain:${secret}`;
+  }
+
+  private readMfaSecret(userId: string, stored: string): string | null {
+    try {
+      if (stored.startsWith("plain:")) {
+        return stored.slice("plain:".length);
+      }
+      if (isEncryptedSecret(stored) && this.mfaEncryptionKey) {
+        return decryptSecret(stored, this.mfaEncryptionKey, `mfa:${userId}`);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  mfaStatus(userId: string): {
+    enabled: boolean;
+    pending: boolean;
+    recoveryCodesRemaining: number;
+    secretEncryptedAtRest: boolean;
+  } {
+    const row = this.db
+      .prepare("SELECT * FROM auth_mfa WHERE user_id = ?")
+      .get(userId) as any;
+    const remaining = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM auth_mfa_recovery WHERE user_id = ? AND used_at IS NULL",
+      )
+      .get(userId) as any;
+    return {
+      enabled: row?.enabled === 1,
+      pending: Boolean(row?.pending_secret_stored),
+      recoveryCodesRemaining: Number(remaining?.n ?? 0),
+      secretEncryptedAtRest: Boolean(this.mfaEncryptionKey),
+    };
+  }
+
+  /**
+   * Starts (or restarts) enrollment: mints a pending secret and
+   * returns it once with the otpauth URL. MFA is NOT enabled until
+   * confirmMfaEnrollment proves the authenticator works. Refuses
+   * when already enabled (disable first, with password + code).
+   */
+  beginMfaEnrollment(
+    userId: string,
+    input: { issuer: string; account: string },
+  ): { secret: string; otpauthUrl: string } {
+    const status = this.mfaStatus(userId);
+    if (status.enabled) {
+      throw new Error("MFA is already enabled; disable it before re-enrolling");
+    }
+    const secret = generateTotpSecret();
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO auth_mfa
+           (user_id, secret_stored, pending_secret_stored, enabled, last_counter, created_at, enabled_at)
+         VALUES (?, NULL, ?, 0, NULL, ?, NULL)
+         ON CONFLICT(user_id) DO UPDATE SET pending_secret_stored = excluded.pending_secret_stored`,
+      )
+      .run(userId, this.storeMfaSecret(userId, secret), now);
+    return {
+      secret,
+      otpauthUrl: otpauthUrl({
+        issuer: input.issuer,
+        account: input.account,
+        secret,
+      }),
+    };
+  }
+
+  /**
+   * Confirms enrollment with a live code, enables MFA, and returns
+   * recovery codes exactly once (only hashes are stored).
+   */
+  confirmMfaEnrollment(
+    userId: string,
+    code: unknown,
+  ): { recoveryCodes: string[] } | null {
+    const row = this.db
+      .prepare("SELECT * FROM auth_mfa WHERE user_id = ?")
+      .get(userId) as any;
+    if (!row?.pending_secret_stored || row.enabled === 1) {
+      return null;
+    }
+    const secret = this.readMfaSecret(userId, row.pending_secret_stored);
+    if (!secret || typeof code !== "string") {
+      return null;
+    }
+    const counter = verifyTotpCounter(secret, code);
+    if (counter === null) {
+      return null;
+    }
+    const recoveryCodes = generateRecoveryCodes(10);
+    const now = Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db
+        .prepare(
+          `UPDATE auth_mfa
+           SET secret_stored = pending_secret_stored,
+               pending_secret_stored = NULL,
+               enabled = 1, last_counter = ?, enabled_at = ?
+           WHERE user_id = ?`,
+        )
+        .run(counter, now, userId);
+      this.db
+        .prepare("DELETE FROM auth_mfa_recovery WHERE user_id = ?")
+        .run(userId);
+      const insert = this.db.prepare(
+        "INSERT INTO auth_mfa_recovery (user_id, code_hash, used_at) VALUES (?, ?, NULL)",
+      );
+      for (const recoveryCode of recoveryCodes) {
+        insert.run(userId, hashRecoveryCode(recoveryCode));
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    return { recoveryCodes };
+  }
+
+  /**
+   * Verifies a TOTP code (replay-proof: counter must advance) or a
+   * single-use recovery code. Returns the method used, or null.
+   */
+  verifyMfa(
+    userId: string,
+    code: unknown,
+  ): { method: "totp" | "recovery" } | null {
+    const row = this.db
+      .prepare("SELECT * FROM auth_mfa WHERE user_id = ?")
+      .get(userId) as any;
+    if (!row || row.enabled !== 1 || typeof code !== "string") {
+      return null;
+    }
+    const secret = row.secret_stored
+      ? this.readMfaSecret(userId, row.secret_stored)
+      : null;
+    if (secret) {
+      const counter = verifyTotpCounter(secret, code);
+      if (counter !== null) {
+        if (row.last_counter !== null && counter <= row.last_counter) {
+          return null; // Replay of an already-accepted code.
+        }
+        this.db
+          .prepare("UPDATE auth_mfa SET last_counter = ? WHERE user_id = ?")
+          .run(counter, userId);
+        return { method: "totp" };
+      }
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT code_hash FROM auth_mfa_recovery WHERE user_id = ? AND used_at IS NULL",
+      )
+      .all(userId) as any[];
+    for (const candidate of rows) {
+      if (verifyRecoveryCode(code, candidate.code_hash)) {
+        this.db
+          .prepare(
+            "UPDATE auth_mfa_recovery SET used_at = ? WHERE user_id = ? AND code_hash = ?",
+          )
+          .run(Date.now(), userId, candidate.code_hash);
+        return { method: "recovery" };
+      }
+    }
+    return null;
+  }
+
+  /** Removes MFA entirely. Caller must verify password + code first. */
+  disableMfa(userId: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM auth_mfa WHERE user_id = ?")
+      .run(userId);
+    this.db
+      .prepare("DELETE FROM auth_mfa_recovery WHERE user_id = ?")
+      .run(userId);
+    return Number(result.changes) > 0;
   }
 }

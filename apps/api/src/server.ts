@@ -7,7 +7,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -185,6 +185,10 @@ const ERROR_STATUS: Record<string, number> = {
   // Wave 1: confirmation-code lockout (G-08), attempt cap (G-10).
   CONFIRMATION_CODE_LOCKED: 423,
   MAX_DELIVERY_ATTEMPTS: 409,
+  // Wave 3: closed financial period (S-052), invoice overlap (G-29).
+  FINANCIAL_PERIOD_CLOSED: 409,
+  INVOICE_PERIOD_OVERLAP: 409,
+  INVOICE_OVERPAYMENT: 409,
 };
 
 class HttpError extends Error {
@@ -357,6 +361,35 @@ async function readTextBody(req: any, maxBytes: number): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * Raw body for signature-verified webhooks (G-31): exact bytes as
+ * text, JSON content type, size-capped. Parsing happens in the
+ * handler only after the signature verifies.
+ */
+async function readRawBody(req: any, maxBytes: number): Promise<string> {
+  const contentType = String(req.headers["content-type"] ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (contentType !== "application/json") {
+    throw new HttpError(
+      415,
+      "UNSUPPORTED_MEDIA_TYPE",
+      "Request body must be application/json",
+    );
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) {
+      throw new HttpError(413, "PAYLOAD_TOO_LARGE", "Request body too large");
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 /** CSV download response (BOM so Excel renders Arabic correctly). */
 function sendCsv(res: any, filename: string, csv: string): void {
   const payload = "\uFEFF" + csv;
@@ -431,6 +464,9 @@ const SECRET_RESPONSE_KEYS = new Set([
   "currentPassword",
   "newPassword",
   "keyHash",
+  // Wave 3 MFA one-time secrets (G-32).
+  "recoveryCodes",
+  "otpauthUrl",
 ]);
 
 function redactSecretsDeep(value: any): any {
@@ -466,7 +502,7 @@ interface Route {
   /** Body size cap override (deliver carries a base64 photo). */
   maxBodyBytes?: number;
   /** "text" reads a raw CSV body instead of JSON (order import). */
-  bodyKind?: "json" | "text";
+  bodyKind?: "json" | "text" | "raw";
   /**
    * The response carries a one-time secret (access key, API-key or
    * webhook secret, dev token, session token, tracking token).
@@ -539,6 +575,15 @@ export interface AppOptions {
   /** User access-key lifetime (G-12); default 90 days / config. */
   accessKeyTtlDays?: number;
   accessKeyTtlMs?: number;
+  /** Wave 3 MFA (G-32): TOTP secret encryption key + issuer label. */
+  mfaSecretEncryptionKey?: string | null;
+  mfaIssuer?: string;
+  /** Wave 3 payments (G-31): generic provider + webhook secret. */
+  paymentProvider?: string | null;
+  paymentWebhookSecret?: string | null;
+  /** Wave 3 tax (G-31): platform seller identity for snapshots. */
+  sellerName?: string | null;
+  sellerVatNumber?: string | null;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -558,11 +603,25 @@ export function createApp(options: AppOptions = {}): any {
     requireVerifiedEmailForOrders:
       options.requireEmailVerificationForOrders ??
       config?.requireEmailVerificationForOrders,
+    sellerName: options.sellerName ?? config?.sellerName ?? null,
+    sellerVatNumber:
+      options.sellerVatNumber ?? config?.sellerVatNumber ?? null,
+    paymentProvider:
+      options.paymentProvider ?? config?.paymentProvider ?? null,
     ...(options.serviceOptions ?? {}),
   });
+  const paymentProvider =
+    options.paymentProvider ?? config?.paymentProvider ?? null;
+  const paymentWebhookSecret =
+    options.paymentWebhookSecret ?? config?.paymentWebhookSecret ?? null;
+  const mfaIssuer = options.mfaIssuer ?? config?.mfaIssuer ?? "Logistics Platform";
   const signupEnabled =
     options.signupEnabled ?? config?.signupEnabled ?? true;
   const auth = new AuthStore(db, {
+    mfaEncryptionKey:
+      options.mfaSecretEncryptionKey ??
+      config?.mfaSecretEncryptionKey ??
+      null,
     sessionTtlMs: options.sessionTtlMs ?? config?.sessionTtlMs,
     accessKeyTtlMs:
       options.accessKeyTtlMs ??
@@ -1023,7 +1082,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/login$/,
       rateLimit: "login",
-      bodyFields: ["accessKey", "userId", "email", "password"],
+      bodyFields: ["accessKey", "userId", "email", "password", "totpCode", "recoveryCode"],
       auth: false,
       secretIssuing: true,
       handler: async ({ body, req, res }) => {
@@ -1072,6 +1131,27 @@ export function createApp(options: AppOptions = {}): any {
               "MERCHANT_SUSPENDED",
               "Merchant account is suspended; contact platform support",
               "حساب المتجر موقوف مؤقتًا؛ تواصل مع دعم المنصة.",
+            );
+          }
+        }
+        // Wave 3 MFA (G-32): when enabled, the second factor is
+        // required on every login path (password and access key).
+        if (auth.mfaStatus(userId).enabled) {
+          const code = body.totpCode ?? body.recoveryCode;
+          if (code === undefined || code === null || code === "") {
+            throw new HttpError(
+              401,
+              "MFA_REQUIRED",
+              "MFA code required",
+              "يلزم رمز التحقق بخطوتين.",
+            );
+          }
+          if (!auth.verifyMfa(userId, code)) {
+            throw new HttpError(
+              401,
+              "MFA_INVALID",
+              "Invalid MFA code",
+              "رمز التحقق غير صحيح.",
             );
           }
         }
@@ -2590,7 +2670,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/settings$/,
       auth: true,
-      bodyFields: ["name", "phone", "city", "logoUrl", "notificationPreferences", "timezone"],
+      bodyFields: ["name", "phone", "city", "logoUrl", "legalName", "vatNumber", "commercialRegistrationNumber", "notificationPreferences", "timezone"],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(
           body.notificationPreferences,
@@ -2605,6 +2685,9 @@ export function createApp(options: AppOptions = {}): any {
             phone: body.phone,
             city: body.city,
             logoUrl: body.logoUrl,
+            legalName: body.legalName,
+            vatNumber: body.vatNumber,
+            commercialRegistrationNumber: body.commercialRegistrationNumber,
             notificationPreferences: body.notificationPreferences,
             timezone: body.timezone,
           },
@@ -3115,6 +3198,213 @@ export function createApp(options: AppOptions = {}): any {
     { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/data-export$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.exportMerchantData(actorId, params.merchantId) }) },
     { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,params,body}) => ({ body: await service.runRetentionPurge(actorId, params.merchantId, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
     { method: "POST", pattern: /^\/admin\/retention-purge$/, auth: true, bodyFields: ["dryRun","notificationDays","driverLocationDays","webhookDeliveryDays"], handler: async ({actorId,body}) => ({ body: await service.runRetentionPurge(actorId, undefined, { dryRun: body.dryRun !== false, notificationDays: body.notificationDays, driverLocationDays: body.driverLocationDays, webhookDeliveryDays: body.webhookDeliveryDays }) }) },
+    // ---- Wave 3: MFA (G-32) -------------------------------------------
+    {
+      method: "GET",
+      pattern: /^\/auth\/mfa$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { mfa: auth.mfaStatus(actorId) },
+      }),
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/mfa\/enroll$/,
+      auth: true,
+      rateLimit: "mfa",
+      bodyFields: [],
+      secretIssuing: true,
+      handler: async ({ actorId }) => {
+        const user = await repo.getUser(actorId);
+        if (
+          !user ||
+          (user.role !== "merchant_manager" && user.role !== "platform_admin")
+        ) {
+          throw new HttpError(
+            403,
+            "FORBIDDEN",
+            "MFA enrollment is available to merchant managers and platform admins",
+          );
+        }
+        try {
+          const enrollment = auth.beginMfaEnrollment(actorId, {
+            issuer: mfaIssuer,
+            account: user.email,
+          });
+          return {
+            body: {
+              secret: enrollment.secret,
+              otpauthUrl: enrollment.otpauthUrl,
+              mfa: auth.mfaStatus(actorId),
+            },
+          };
+        } catch (error) {
+          throw new HttpError(
+            409,
+            "CONFLICT",
+            error instanceof Error ? error.message : "MFA enrollment failed",
+          );
+        }
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/mfa\/confirm$/,
+      auth: true,
+      rateLimit: "mfa",
+      bodyFields: ["code"],
+      secretIssuing: true,
+      handler: async ({ actorId, body }) => {
+        const confirmed = auth.confirmMfaEnrollment(actorId, body.code);
+        if (!confirmed) {
+          throw new HttpError(401, "MFA_INVALID", "Invalid MFA code");
+        }
+        // Enabling MFA revokes other sessions: they were opened
+        // without the second factor.
+        return {
+          body: {
+            ok: true,
+            recoveryCodes: confirmed.recoveryCodes,
+            mfa: auth.mfaStatus(actorId),
+          },
+        };
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/auth\/mfa\/disable$/,
+      auth: true,
+      rateLimit: "mfa",
+      bodyFields: ["password", "code"],
+      handler: async ({ actorId, body }) => {
+        if (!auth.mfaStatus(actorId).enabled) {
+          throw new HttpError(409, "CONFLICT", "MFA is not enabled");
+        }
+        if (auth.hasPassword(actorId)) {
+          const ok = await auth.verifyPassword(actorId, body.password);
+          if (!ok) {
+            throw new HttpError(401, "UNAUTHORIZED", "Invalid password");
+          }
+        }
+        if (!auth.verifyMfa(actorId, body.code)) {
+          throw new HttpError(401, "MFA_INVALID", "Invalid MFA code");
+        }
+        auth.disableMfa(actorId);
+        return { body: { ok: true, mfa: auth.mfaStatus(actorId) } };
+      },
+    },
+    // ---- Wave 3: pricing, driver pay, period close (G-33/S-052) -------
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/pricing-policy$/, auth: true, handler: async ({actorId,params}) => ({ body: { policy: await service.getPricingPolicy(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/pricing-policy$/, auth: true, bodyFields: ["enabled","currency","deliveryFee","driverPay"], handler: async ({actorId,params,body}) => ({ body: { policy: await service.updatePricingPolicy(actorId, params.merchantId, body) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/pay-statement$/, auth: true, handler: async ({actorId,params,query}) => ({ body: { statement: await service.driverPayStatement(actorId, params.merchantId, params.driverId, { from: query.get("from") ?? "", to: query.get("to") ?? "" }) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/financial-periods$/, auth: true, handler: async ({actorId,params}) => ({ body: { periods: await service.listFinancialPeriodCloses(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/financial-periods\/close$/, auth: true, bodyFields: ["periodStart","periodEnd","note"], handler: async ({actorId,params,body}) => ({ status: 201, body: { period: await service.closeFinancialPeriod(actorId, params.merchantId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/financial-periods\/(?<closeId>[^/]+)\/reopen$/, auth: true, bodyFields: ["reason"], handler: async ({actorId,params,body}) => ({ body: { period: await service.reopenFinancialPeriod(actorId, params.merchantId, params.closeId, body) } }) },
+    // ---- Wave 3: checkout, refunds, tax (G-31) ------------------------
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/invoices\/(?<invoiceId>[^/]+)\/checkout-sessions$/, auth: true, bodyFields: ["successUrl","cancelUrl","idempotencyKey"], handler: async ({actorId,params,body}) => ({ status: 201, body: { checkoutSession: await service.createCheckoutSession(actorId, params.merchantId, params.invoiceId, body) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/checkout-sessions$/, auth: true, handler: async ({actorId,params}) => ({ body: { checkoutSessions: await service.listCheckoutSessions(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/checkout-sessions\/(?<sessionId>[^/]+)\/cancel$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { checkoutSession: await service.cancelCheckoutSession(actorId, params.merchantId, params.sessionId) } }) },
+    { method: "POST", pattern: /^\/admin\/invoices\/(?<invoiceId>[^/]+)\/refunds$/, auth: true, bodyFields: ["amountMinor","reason"], handler: async ({actorId,params,body}) => ({ status: 201, body: { refund: await service.requestRefund(actorId, params.invoiceId, body) } }) },
+    { method: "POST", pattern: /^\/admin\/refunds\/(?<refundId>[^/]+)\/cancel$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { refund: await service.cancelRefund(actorId, params.refundId) } }) },
+    { method: "GET", pattern: /^\/admin\/refunds$/, auth: true, handler: async ({actorId,query}) => ({ body: { refunds: await service.listRefunds(actorId, query.get("merchantId") ?? undefined) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/refunds$/, auth: true, handler: async ({actorId,params}) => ({ body: { refunds: await service.listRefunds(actorId, params.merchantId) } }) },
+    { method: "GET", pattern: /^\/admin\/payment-events$/, auth: true, handler: async ({actorId}) => ({ body: { paymentEvents: await service.listPaymentEvents(actorId) } }) },
+    { method: "GET", pattern: /^\/admin\/tax-report$/, auth: true, handler: async ({actorId,query}) => ({ body: { taxReport: await service.taxReport(actorId, { from: query.get("from") ?? "", to: query.get("to") ?? "" }) } }) },
+    {
+      // Generic payment-provider webhook (G-31). Signature:
+      // x-payment-signature: t=<unixSeconds>,v1=<hex hmac-sha256(
+      // secret, `${t}.${rawBody}`)>, 5-minute tolerance, constant
+      // time. Unconfigured (no gateway chosen, Q-013) = explicit
+      // 503, never a fake acknowledgement of money.
+      method: "POST",
+      pattern: /^\/payments\/webhook$/,
+      auth: false,
+      rateLimit: "paymentWebhook",
+      bodyKind: "raw",
+      maxBodyBytes: 65536,
+      handler: async ({ body, req }) => {
+        if (!paymentProvider || !paymentWebhookSecret) {
+          throw new HttpError(
+            503,
+            "PAYMENT_PROVIDER_NOT_CONFIGURED",
+            "No payment provider is configured",
+          );
+        }
+        const rawBody = typeof body === "string" ? body : "";
+        const header = String(req.headers["x-payment-signature"] ?? "");
+        const parts = Object.fromEntries(
+          header.split(",").map((part) => {
+            const eq = part.indexOf("=");
+            return eq > 0
+              ? [part.slice(0, eq).trim(), part.slice(eq + 1).trim()]
+              : [part.trim(), ""];
+          }),
+        );
+        const timestamp = Number(parts.t);
+        const signature = parts.v1 ?? "";
+        if (
+          !Number.isInteger(timestamp) ||
+          Math.abs(Date.now() / 1000 - timestamp) > 300 ||
+          !/^[0-9a-f]{64}$/.test(signature)
+        ) {
+          throw new HttpError(401, "INVALID_SIGNATURE", "Invalid payment signature");
+        }
+        const expected = createHmac("sha256", paymentWebhookSecret)
+          .update(`${timestamp}.${rawBody}`)
+          .digest("hex");
+        const givenBuf = Buffer.from(signature, "utf8");
+        const expectedBuf = Buffer.from(expected, "utf8");
+        if (
+          givenBuf.length !== expectedBuf.length ||
+          !timingSafeEqual(givenBuf, expectedBuf)
+        ) {
+          throw new HttpError(401, "INVALID_SIGNATURE", "Invalid payment signature");
+        }
+        let event: any;
+        try {
+          event = JSON.parse(rawBody);
+        } catch {
+          throw new HttpError(400, "VALIDATION", "Webhook body must be JSON");
+        }
+        if (event === null || typeof event !== "object" || Array.isArray(event)) {
+          throw new HttpError(400, "VALIDATION", "Webhook body must be a JSON object");
+        }
+        const allowed = ["id","type","checkoutSessionId","providerSessionId","refundId","providerRefundId","amountMinor","currency","failureReason"];
+        for (const key of Object.keys(event)) {
+          if (!allowed.includes(key)) {
+            throw new HttpError(400, "VALIDATION", `Unknown field: ${key}`);
+          }
+        }
+        const result = await service.applyPaymentEvent({
+          provider: paymentProvider,
+          providerEventId: event.id,
+          type: event.type,
+          checkoutSessionId: event.checkoutSessionId ?? null,
+          providerSessionId: event.providerSessionId ?? null,
+          refundId: event.refundId ?? null,
+          providerRefundId: event.providerRefundId ?? null,
+          amountMinor: event.amountMinor,
+          currency: event.currency,
+          failureReason: event.failureReason ?? null,
+          payload: event,
+        });
+        return {
+          body: {
+            ok: true,
+            duplicate: result.duplicate,
+            outcome: result.event.outcome,
+            detail: result.event.detail,
+          },
+        };
+      },
+    },
+    // ---- Wave 3: feature flags + self-service subscription ------------
+    { method: "GET", pattern: /^\/admin\/feature-flags$/, auth: true, handler: async ({actorId}) => ({ body: { featureFlags: await service.listFeatureFlags(actorId) } }) },
+    { method: "POST", pattern: /^\/admin\/feature-flags$/, auth: true, bodyFields: ["key","description","enabled","rolloutPercent","merchantIds"], handler: async ({actorId,body}) => ({ body: { featureFlag: await service.upsertFeatureFlag(actorId, body) } }) },
+    { method: "GET", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/feature-flags\/(?<flagKey>[^/]+)$/, auth: true, handler: async ({actorId,params}) => ({ body: await service.evaluateFeatureFlag(actorId, params.flagKey, params.merchantId) }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/change-plan$/, auth: true, bodyFields: ["planId"], handler: async ({actorId,params,body}) => ({ body: { subscription: await service.merchantChangePlan(actorId, params.merchantId, body) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/cancel$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { subscription: await service.merchantCancelSubscription(actorId, params.merchantId) } }) },
+    { method: "POST", pattern: /^\/merchants\/(?<merchantId>[^/]+)\/subscription\/reactivate$/, auth: true, bodyFields: [], handler: async ({actorId,params}) => ({ body: { subscription: await service.merchantReactivateSubscription(actorId, params.merchantId) } }) },
     {
       method: "GET",
       pattern: /^\/track\/(?<token>[^/]+)$/,
@@ -3439,11 +3729,13 @@ export function createApp(options: AppOptions = {}): any {
 
       const body =
         req.method === "POST" || req.method === "PUT" || req.method === "PATCH"
-          ? route.bodyKind === "text"
-            ? await readTextBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
-            : await readJsonBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
+          ? route.bodyKind === "raw"
+            ? await readRawBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
+            : route.bodyKind === "text"
+              ? await readTextBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
+              : await readJsonBody(req, route.maxBodyBytes ?? MAX_BODY_BYTES)
           : {};
-      if (route.bodyFields && route.bodyKind !== "text") {
+      if (route.bodyFields && route.bodyKind !== "text" && route.bodyKind !== "raw") {
         for (const key of Object.keys(body)) {
           if (!route.bodyFields.includes(key)) {
             throw new HttpError(400, "VALIDATION", `Unknown field: ${key}`);
