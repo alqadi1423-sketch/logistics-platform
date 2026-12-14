@@ -2,16 +2,22 @@ import {
   createHash,
   randomBytes,
   randomInt,
+  scrypt,
   timingSafeEqual,
 } from "node:crypto";
+import { promisify } from "node:util";
 import type {
   ApiKey,
   ApiKeyScope,
   ApiKeyView,
   AuditAction,
   AuditEntry,
+  CashAdjustment,
+  CashAdjustmentKind,
   CodCollection,
   CodHandover,
+  DebtCollection,
+  DebtWriteOff,
   Driver,
   DriverLocation,
   Invoice,
@@ -20,6 +26,8 @@ import type {
   MerchantProfile,
   Notification,
   Order,
+  OrderChange,
+  OrderReasonCode,
   OrderReturn,
   OrderItem,
   OrderStatusEvent,
@@ -37,9 +45,17 @@ import type {
 import {
   API_KEY_SCOPES,
   apiKeyView,
+  DEFAULT_MERCHANT_TIMEZONE,
+  handoverAckStatus,
+  isOrderReasonCode,
+  isStoredProofPhotoRef,
+  isValidIanaTimezone,
   merchantNotificationPreferences,
   merchantProfile,
   merchantStatus,
+  merchantTimezone,
+  REASON_CODES_BY_STATUS,
+  userActive,
   WEBHOOK_EVENT_TYPES,
   webhookEndpointView,
 } from "./entities.ts";
@@ -56,7 +72,6 @@ import { assertTransition, type OrderStatus } from "./order.ts";
 import type { Repository } from "./repository.ts";
 import {
   allocateHandovers,
-  summarizeSettlement,
   type SettlementSummary,
 } from "./settlement.ts";
 
@@ -130,7 +145,39 @@ export interface ServiceOptions {
    * pilot merchants are never gated by this.
    */
   requireVerifiedEmailForOrders?: boolean;
+  /**
+   * Failed delivery attempts before a manager decision is required
+   * (G-10). Default 3 — an owner-policy default (SPEC Q-008), not a
+   * measured optimum.
+   */
+  maxDeliveryAttempts?: number;
 }
+
+export const DEFAULT_MAX_DELIVERY_ATTEMPTS = 3;
+/**
+ * Failed confirmation-code attempts before code proof locks for an
+ * order (Wave 1, G-08 / BR-027). Photo proof stays allowed; a
+ * manager reset/reissue unlocks with a fresh code. Owner-policy
+ * default, like the delivery-attempt cap.
+ */
+export const MAX_CONFIRMATION_CODE_ATTEMPTS = 5;
+/**
+ * scrypt parameters for the 6-digit confirmation code (G-08):
+ * per-order 16-byte salt, encoded in the stored hash so the cost
+ * can be raised later. N=8192 (~30ms) is deliberately below the
+ * password profile: the code is short-lived, online guessing is
+ * capped by the attempt lockout above plus API rate limits, and
+ * order creation must stay fast; the salt + slow hash defeat
+ * rainbow tables and cross-order precomputation if hashes leak.
+ */
+export const CONFIRMATION_CODE_SCRYPT_PARAMS = {
+  N: 8192,
+  r: 8,
+  p: 1,
+  keylen: 32,
+} as const;
+/** Default stuck-order threshold for listStuckOrders (G-10). */
+export const DEFAULT_STUCK_THRESHOLD_HOURS = 24;
 
 export type DeliveryProofInput =
   | { type: "confirmation_code"; code: string }
@@ -201,20 +248,38 @@ export interface CreateOrderInput {
 export interface DriverDailyStats {
   driverId: string;
   driverName: string;
+  /** Delivered events ACTED by this driver that day (G-14), not
+   *  orders currently assigned to them. */
   deliveredCount: number;
+  /** Delivery collections + debt collected by this driver (G-03). */
   collectedMinor: number;
+  /** Signed cash adjustments for this driver that day (G-01). */
+  adjustmentsMinor: number;
+  /** Handovers of this driver currently disputed (G-04). */
+  disputedHandovers: number;
 }
 
 /**
- * One merchant's closing numbers for one calendar date (UTC, matching
- * the ISO timestamps the service records). Outcome counts are distinct
- * orders reaching that status on the date; codOutstandingMinor is the
- * cumulative collected-minus-handed-over position at end of that date,
- * so the day closes without external spreadsheets.
+ * One merchant's closing numbers for one calendar date IN THE
+ * MERCHANT'S TIMEZONE (G-14; default Asia/Riyadh). Timestamps stay
+ * UTC; the date window is [local midnight, next local midnight).
+ * Outcome counts are distinct orders reaching that status in the
+ * window. codCollectedMinor is delivery collections plus customer
+ * debt collected BY DRIVERS (cash into driver hands); debt paid
+ * directly to the merchant is debtCollectedDirectMinor and never
+ * enters driver cash. codOutstandingMinor is the cumulative driver
+ * cash position at window end: collected - handed over + signed
+ * cash adjustments (G-01). customerDebtOutstandingMinor is the
+ * cumulative partial-COD debt still owed by customers at window
+ * end (G-03). pendingReturns is as of window end: returns created
+ * before it and not yet received back by then. Per-driver outcome
+ * counts attribute by the status event's actor, not the order's
+ * current assignee.
  */
 export interface DailyReport {
   merchantId: string;
   date: string;
+  timezone: string;
   ordersCreated: number;
   delivered: number;
   failed: number;
@@ -224,7 +289,20 @@ export interface DailyReport {
   deliverySuccessRate: number;
   codCollectedMinor: number;
   codHandedOverMinor: number;
+  /** Signed cash adjustments recorded in the window (G-01). */
+  codAdjustmentsMinor: number;
   codOutstandingMinor: number;
+  /** Customer debt collected in the window, both routes (G-03). */
+  debtCollectedMinor: number;
+  debtCollectedByDriverMinor: number;
+  debtCollectedDirectMinor: number;
+  /** Customer debt written off in the window (G-03). */
+  debtWrittenOffMinor: number;
+  /** Cumulative customer debt outstanding at window end (G-03). */
+  customerDebtOutstandingMinor: number;
+  /** Handovers recorded up to window end, currently disputed (G-04). */
+  disputedHandovers: number;
+  disputedHandoverMinor: number;
   pendingReturns: number;
   drivers: DriverDailyStats[];
 }
@@ -233,29 +311,35 @@ export interface DailyReport {
 export interface DriverWeeklyStats {
   driverId: string;
   driverName: string;
+  /** Outcome events acted by this driver in the window (G-14). */
   delivered: number;
   failed: number;
   returned: number;
   codCollectedMinor: number;
   codHandedOverMinor: number;
-  /** Cumulative collected-minus-handed-over through the week end. */
+  /** Signed cash adjustments for this driver in the window (G-01). */
+  adjustmentsMinor: number;
+  disputedHandovers: number;
+  /** Cumulative collected - handed over + adjustments at week end. */
   codOutstandingMinor: number;
 }
 
 /**
- * Pilot weekly metrics (Phase E) for the 7-day UTC window starting at
- * weekStart (inclusive) — weekEnd is the last day, inclusive. Outcome
- * counts are distinct orders reaching that status inside the window;
- * medians are over orders delivered inside the window (null when
- * none). COD collected/handed-over are inside the window;
- * codOutstandingMinor is the cumulative position at week end.
- * Failure reasons come from each failed order's last failed event in
- * the window ("unspecified" when the driver gave no note).
+ * Pilot weekly metrics (Phase E) for the 7-day window starting at
+ * weekStart (inclusive) in the MERCHANT'S TIMEZONE (G-14) —
+ * weekEnd is the last local day, inclusive. Outcome counts are
+ * distinct orders reaching that status inside the window; medians
+ * are over orders delivered inside the window (null when none).
+ * Money semantics match DailyReport. Failure reasons come from each
+ * failed order's last failed event in the window: the free-text
+ * note when given, else the canonical reason code, else
+ * "unspecified" for pre-Wave-1 events.
  */
 export interface WeeklyReport {
   merchantId: string;
   weekStart: string;
   weekEnd: string;
+  timezone: string;
   ordersCreated: number;
   delivered: number;
   failed: number;
@@ -267,7 +351,15 @@ export interface WeeklyReport {
   medianCreatedToDeliveredMinutes: number | null;
   codCollectedMinor: number;
   codHandedOverMinor: number;
+  codAdjustmentsMinor: number;
   codOutstandingMinor: number;
+  debtCollectedMinor: number;
+  debtCollectedByDriverMinor: number;
+  debtCollectedDirectMinor: number;
+  debtWrittenOffMinor: number;
+  customerDebtOutstandingMinor: number;
+  disputedHandovers: number;
+  disputedHandoverMinor: number;
   pendingReturns: number;
   failureReasons: { reason: string; count: number }[];
   drivers: DriverWeeklyStats[];
@@ -295,12 +387,22 @@ export interface OrderExportRow {
   driverName: string | null;
 }
 
-/** Unified COD settlement export row (collection or handover). */
+/**
+ * Unified COD settlement export row. Wave 1 adds adjustment (signed
+ * amountMinor), debt_collection, and debt_write_off rows so the
+ * export reconciles with the reports (G-01/G-03). driverId is null
+ * for manager-direct debt collections and write-offs.
+ */
 export interface SettlementExportRow {
-  recordType: "collection" | "handover";
+  recordType:
+    | "collection"
+    | "handover"
+    | "adjustment"
+    | "debt_collection"
+    | "debt_write_off";
   id: string;
   at: string;
-  driverId: string;
+  driverId: string | null;
   driverName: string | null;
   orderId: string | null;
   expectedMinor: number | null;
@@ -309,6 +411,61 @@ export interface SettlementExportRow {
   partial: boolean | null;
   amountMinor: number | null;
   note: string | null;
+}
+
+/** Driver cash position including Wave 1 ledger movements. */
+export interface DriverCodSummary extends SettlementSummary {
+  /** Signed sum of cash adjustments (G-01). */
+  totalAdjustmentsMinor: number;
+  /** Customer debt this driver collected later (G-03), included in
+   *  totalCollectedMinor. */
+  totalDebtCollectedMinor: number;
+  /** This driver's handovers currently disputed (G-04). */
+  disputedHandovers: number;
+}
+
+/** One order's customer-debt position (G-03). */
+export interface CustomerDebt {
+  orderId: string;
+  customerName: string;
+  customerPhone: string;
+  /** Driver who delivered (original partial collection). */
+  driverId: string;
+  collectionId: string;
+  expectedMinor: number;
+  collectedAtDeliveryMinor: number;
+  /** Original partial remainder before later collection/write-off. */
+  originalDebtMinor: number;
+  debtCollectedMinor: number;
+  writtenOffMinor: number;
+  /** Still owed by the customer. */
+  outstandingMinor: number;
+  at: string;
+}
+
+/** Editable order fields (G-10); all optional, at least the given
+ *  ones are validated and change-logged. */
+export interface EditOrderInput {
+  customerName?: string;
+  customerPhone?: string;
+  pickupAddress?: string;
+  dropoffAddress?: string;
+  pickupLocation?: GeoPoint | null;
+  dropoffLocation?: GeoPoint | null;
+  items?: OrderItem[];
+  codAmountMinor?: number;
+  note?: string | null;
+}
+
+/** One stuck (non-terminal, stale) order for escalation (G-10). */
+export interface StuckOrder {
+  order: Order;
+  /** When the order entered its current status (last event). */
+  statusSince: string;
+  ageHours: number;
+  deliveryAttempts: number;
+  /** True when the attempt cap is hit and a manager must decide. */
+  awaitingManagerDecision: boolean;
 }
 
 export interface ImportRowError {
@@ -483,6 +640,7 @@ export class LogisticsService {
   trialDays: number;
   vatRateBps: number;
   requireVerifiedEmailForOrders: boolean;
+  maxDeliveryAttempts: number;
   private mutationQueue: Promise<unknown> = Promise.resolve();
 
   constructor(repo: Repository, options: ServiceOptions = {}) {
@@ -510,30 +668,55 @@ export class LogisticsService {
         : 0;
     this.requireVerifiedEmailForOrders =
       options.requireVerifiedEmailForOrders !== false;
+    this.maxDeliveryAttempts =
+      options.maxDeliveryAttempts !== undefined &&
+      Number.isInteger(options.maxDeliveryAttempts) &&
+      options.maxDeliveryAttempts >= 1 &&
+      options.maxDeliveryAttempts <= 10
+        ? options.maxDeliveryAttempts
+        : DEFAULT_MAX_DELIVERY_ATTEMPTS;
     // Serialize mutating operations within this process so concurrent
     // calls cannot interleave check-then-write sequences (bootstrap
     // twice, double delivery, parallel handovers exceeding cash).
     // A notification sender must not call back into a mutating method.
-    const mutating = [
+    //
+    // Wave 1 (G-02): most mutations additionally run inside a
+    // repository transaction, so a failure mid-flow rolls every
+    // write back. The queue-only list below manages its own
+    // transaction boundaries because part of the flow must commit
+    // independently of the outcome — the lazy subscription refresh
+    // (trial expiry -> past_due + invoice) is a system transition
+    // that persists even when the caller's action is then rejected
+    // for plan limits — or because it calls an external sender
+    // (dispatchNotifications), whose side effects cannot roll back.
+    const transactional = [
       "bootstrapPlatformAdmin",
       "createMerchant",
-      "createUser",
-      "createDriver",
-      "createOrder",
       "assignOrder",
       "unassignOrder",
       "advanceOrderStatus",
-      "deliverOrder",
-      "dispatchNotifications",
+      "rotateOrderTrackingToken",
+      "resetOrderConfirmationCode",
+      "editOrder",
+      "approveDeliveryRetry",
       "recordDriverLocation",
       "setDriverLocationSharing",
       "recordCodHandover",
+      "acknowledgeCodHandover",
+      "disputeCodHandover",
+      "resolveCodHandoverDispute",
+      "recordCashAdjustment",
+      "reverseCodHandover",
+      "recordDebtCollection",
+      "writeOffCustomerDebt",
       "markOrderReturned",
       "confirmReturnReceipt",
       "markEmailVerified",
-      "importOrders",
+      "disableUser",
+      "enableUser",
+      "changeUserRole",
+      "setDriverActive",
       // Phase F commercial mutations.
-      "signupMerchant",
       "createPlan",
       "updatePlan",
       "suspendMerchant",
@@ -542,14 +725,47 @@ export class LogisticsService {
       "changePlan",
       "cancelSubscription",
       "reactivateSubscription",
-      "sweepSubscriptions",
-      "generateInvoice",
       "issueInvoice",
       "recordInvoicePayment",
       "voidInvoice",
       "updateMerchantSettings",
+      // Integrations mutations.
+      "createApiKey",
+      "revokeApiKey",
+      "createWebhookEndpoint",
+      "updateWebhookEndpoint",
+      "deleteWebhookEndpoint",
+      "sendWebhookTestPing",
     ] as const;
-    for (const name of mutating) {
+    const queueOnly = [
+      // deliverOrder manages its own transactions (G-08): a failed
+      // confirmation-code attempt must COMMIT its counter increment
+      // even though delivery is rejected, while a successful
+      // delivery commits proof + COD + status atomically.
+      "deliverOrder",
+      "createUser",
+      "createDriver",
+      "createOrder",
+      "apiCreateOrder",
+      "dispatchNotifications",
+      // Serialized with mutations so a dispatcher can never send
+      // an outbox row from a transaction that later rolls back.
+      "dispatchWebhooks",
+      "importOrders",
+      "signupMerchant",
+      "sweepSubscriptions",
+      "generateInvoice",
+    ] as const;
+    for (const name of transactional) {
+      const original = (this[name] as (...args: any[]) => Promise<any>).bind(
+        this,
+      );
+      (this as any)[name] = (...args: any[]) =>
+        this.enqueueMutation(() =>
+          this.repo.transaction(() => original(...args)),
+        );
+    }
+    for (const name of queueOnly) {
       const original = (this[name] as (...args: any[]) => Promise<any>).bind(
         this,
       );
@@ -593,7 +809,7 @@ export class LogisticsService {
 
   async createMerchant(
     actorId: string,
-    input: { name: string },
+    input: { name: string; timezone?: string },
   ): Promise<Merchant> {
     const actor = await this.requireActor(actorId);
     if (actor.role !== "platform_admin") {
@@ -603,6 +819,7 @@ export class LogisticsService {
       id: this.idGen(),
       name: requireText(input.name, "name", LIMITS.merchantName),
       createdAt: this.now(),
+      timezone: requireTimezone(input.timezone),
       status: "active",
       suspendedAt: null,
       suspensionReason: null,
@@ -633,7 +850,10 @@ export class LogisticsService {
         `Role ${input.role} cannot be created here; use createDriver for drivers`,
       );
     }
-    await this.requireEmailAvailable(input.email);
+    // Validate everything before any write (G-06 pattern).
+    const name = requireText(input.name, "name", LIMITS.name);
+    const email = requireEmail(input.email);
+    await this.requireEmailAvailable(email);
     // Plan staff-seat limit (Phase F); platform admin is exempt so a
     // first manager can always be created for a merchant.
     if (actor.role !== "platform_admin") {
@@ -642,13 +862,18 @@ export class LogisticsService {
     const user: User = {
       id: this.idGen(),
       merchantId,
-      name: requireText(input.name, "name", LIMITS.name),
-      email: requireEmail(input.email),
+      name,
+      email,
       role: input.role,
       emailVerified: false,
+      active: true,
+      disabledAt: null,
+      disabledReason: null,
       createdAt: this.now(),
     };
-    await this.repo.insertUser(user);
+    await this.repo.transaction(async () => {
+      await this.repo.insertUser(user);
+    });
     return user;
   }
 
@@ -664,32 +889,48 @@ export class LogisticsService {
     },
   ): Promise<Driver> {
     const actor = await this.requireMerchantManagerOrAdmin(actorId, merchantId);
-    await this.requireEmailAvailable(input.email);
+    // G-06: validate EVERY field before the first write, so a bad
+    // phone/vehicle can never leave an orphan login user behind;
+    // the two inserts then run in one transaction (G-02), so a
+    // storage failure on the driver row rolls the user back too.
+    const name = requireText(input.name, "name", LIMITS.name);
+    const email = requireEmail(input.email);
+    const phone = requirePhone(input.phone);
+    const vehicle = optionalText(input.vehicle, "vehicle", LIMITS.vehicle);
+    await this.requireEmailAvailable(email);
     if (actor.role !== "platform_admin") {
       await this.enforcePlanLimit(merchantId, "drivers", 1);
     }
+    const at = this.now();
     const user: User = {
       id: this.idGen(),
       merchantId,
-      name: requireText(input.name, "name", LIMITS.name),
-      email: requireEmail(input.email),
+      name,
+      email,
       role: "driver",
       emailVerified: false,
-      createdAt: this.now(),
+      active: true,
+      disabledAt: null,
+      disabledReason: null,
+      createdAt: at,
     };
-    await this.repo.insertUser(user);
     const driver: Driver = {
       id: this.idGen(),
       merchantId,
       userId: user.id,
       name: user.name,
-      phone: requirePhone(input.phone),
-      vehicle: optionalText(input.vehicle, "vehicle", LIMITS.vehicle),
+      phone,
+      vehicle,
       active: true,
+      disabledAt: null,
+      disabledReason: null,
       locationSharing: false,
-      createdAt: this.now(),
+      createdAt: at,
     };
-    await this.repo.insertDriver(driver);
+    await this.repo.transaction(async () => {
+      await this.repo.insertUser(user);
+      await this.repo.insertDriver(driver);
+    });
     return driver;
   }
 
@@ -712,14 +953,293 @@ export class LogisticsService {
     return updated;
   }
 
+  /**
+   * Driver roster (G-15 least privilege): manager/staff only. A
+   * driver sees only their own profile/today view, never the
+   * merchant's driver list (names, phones, vehicles).
+   */
   async listDrivers(actorId: string, merchantId: string): Promise<Driver[]> {
-    await this.requireMerchantMember(actorId, merchantId);
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role === "driver") {
+      throw new ForbiddenError("Drivers cannot list merchant drivers");
+    }
     return this.repo.listDriversByMerchant(merchantId);
   }
 
+  /**
+   * Merchant user list (G-15): manager only — it carries every
+   * member's email and role. Staff and drivers have no need for it.
+   */
   async listUsers(actorId: string, merchantId: string): Promise<User[]> {
-    await this.requireMerchantMember(actorId, merchantId);
+    await this.requireMerchantManager(actorId, merchantId);
     return this.repo.listUsersByMerchant(merchantId);
+  }
+
+  /**
+   * Authorizes administering one merchant member (manager of the
+   * merchant, or platform admin) and returns the target user.
+   * The API layer uses this before touching auth-store state the
+   * domain does not own (access-key revocation/reissue, G-12).
+   */
+  async authorizeMerchantUserAdministration(
+    actorId: string,
+    merchantId: string,
+    userId: string,
+  ): Promise<User> {
+    await this.requireMerchantManagerOrAdmin(actorId, merchantId);
+    return this.requireUserInMerchant(merchantId, userId);
+  }
+
+  // ---- disable / enable / roles (Wave 1, G-11) ------------------------
+  //
+  // Semantics: a disabled user cannot act in the domain at all
+  // (requireActor rejects them; the API layer must also refuse
+  // login/session use). Disabling a driver's user also deactivates
+  // the driver profile; enabling the user does NOT reactivate the
+  // profile — setDriverActive(true) does both. Deactivating a
+  // driver profile alone keeps the login usable for read/ack
+  // purposes but blocks assignment and all field progress.
+  // The last active merchant manager can never be disabled or
+  // demoted, so a merchant cannot lock itself out.
+
+  private async requireUserInMerchant(
+    merchantId: string,
+    userId: string,
+  ): Promise<User> {
+    const user = await this.repo.getUser(userId);
+    if (!user) {
+      throw new NotFoundError(`User ${userId} not found`);
+    }
+    if (user.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "User belongs to a different merchant",
+      );
+    }
+    return user;
+  }
+
+  private async assertNotLastActiveManager(
+    merchantId: string,
+    target: User,
+    action: string,
+  ): Promise<void> {
+    if (target.role !== "merchant_manager" || !userActive(target)) {
+      return;
+    }
+    const users = await this.repo.listUsersByMerchant(merchantId);
+    const activeManagers = users.filter(
+      (user) => user.role === "merchant_manager" && userActive(user),
+    );
+    if (activeManagers.length <= 1) {
+      throw new ValidationError(
+        `Cannot ${action} the last active merchant manager`,
+      );
+    }
+  }
+
+  /** Manager (or platform admin) disables a merchant user login. */
+  async disableUser(
+    actorId: string,
+    merchantId: string,
+    userId: string,
+    input: { reason?: string | null } = {},
+  ): Promise<User> {
+    const actor = await this.requireMerchantManagerOrAdmin(
+      actorId,
+      merchantId,
+    );
+    const target = await this.requireUserInMerchant(merchantId, userId);
+    if (!userActive(target)) {
+      throw new ValidationError("User is already disabled");
+    }
+    await this.assertNotLastActiveManager(merchantId, target, "disable");
+    const at = this.now();
+    const reason = optionalText(input.reason, "reason", LIMITS.reason);
+    const updated: User = {
+      ...target,
+      active: false,
+      disabledAt: at,
+      disabledReason: reason,
+    };
+    await this.repo.updateUser(updated);
+    if (target.role === "driver") {
+      const driver = await this.repo.getDriverByUserId(target.id);
+      if (driver) {
+        await this.repo.updateDriver({
+          ...driver,
+          active: false,
+          disabledAt: at,
+          disabledReason: reason,
+          // Consent does not survive disablement (G-13): sharing
+          // turns off and the stored point is deleted; the driver
+          // re-enables it themself if reactivated.
+          locationSharing: false,
+        });
+        await this.repo.deleteDriverLocation(driver.id);
+      }
+    }
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "user_disabled",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: reason ?? target.email,
+      at,
+    });
+    return updated;
+  }
+
+  /** Re-enables a disabled user login (driver profile stays off). */
+  async enableUser(
+    actorId: string,
+    merchantId: string,
+    userId: string,
+  ): Promise<User> {
+    const actor = await this.requireMerchantManagerOrAdmin(
+      actorId,
+      merchantId,
+    );
+    const target = await this.requireUserInMerchant(merchantId, userId);
+    if (userActive(target)) {
+      throw new ValidationError("User is already active");
+    }
+    const at = this.now();
+    const updated: User = {
+      ...target,
+      active: true,
+      disabledAt: null,
+      disabledReason: null,
+    };
+    await this.repo.updateUser(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "user_enabled",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: target.email,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Changes a user between merchant_manager and merchant_staff.
+   * Driver/platform-admin roles are never changed here; demoting
+   * the last active manager is rejected (G-11).
+   */
+  async changeUserRole(
+    actorId: string,
+    merchantId: string,
+    userId: string,
+    role: Role,
+  ): Promise<User> {
+    const actor = await this.requireMerchantManagerOrAdmin(
+      actorId,
+      merchantId,
+    );
+    if (role !== "merchant_manager" && role !== "merchant_staff") {
+      throw new ValidationError(
+        `Role cannot be changed to ${String(role)} here`,
+      );
+    }
+    const target = await this.requireUserInMerchant(merchantId, userId);
+    if (
+      target.role !== "merchant_manager" &&
+      target.role !== "merchant_staff"
+    ) {
+      throw new ValidationError(
+        `Role of a ${target.role} cannot be changed here`,
+      );
+    }
+    if (target.role === role) {
+      return target;
+    }
+    if (role === "merchant_staff") {
+      await this.assertNotLastActiveManager(merchantId, target, "demote");
+    }
+    const at = this.now();
+    const updated: User = { ...target, role };
+    await this.repo.updateUser(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "user_role_changed",
+      orderId: null,
+      driverId: null,
+      amountMinor: null,
+      note: `${target.email}: ${target.role} -> ${role}`,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Activates/deactivates a driver profile (G-11). Deactivation
+   * blocks assignment and field progress immediately, including
+   * for orders already assigned. Activation also re-enables the
+   * driver's login user if it was disabled.
+   */
+  async setDriverActive(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+    active: boolean,
+    input: { reason?: string | null } = {},
+  ): Promise<Driver> {
+    const actor = await this.requireMerchantManagerOrAdmin(
+      actorId,
+      merchantId,
+    );
+    if (typeof active !== "boolean") {
+      throw new ValidationError("active must be a boolean");
+    }
+    const driver = await this.requireDriverInMerchant(merchantId, driverId);
+    if (driver.active === active) {
+      throw new ValidationError(
+        active ? "Driver is already active" : "Driver is already inactive",
+      );
+    }
+    const at = this.now();
+    const reason = optionalText(input.reason, "reason", LIMITS.reason);
+    const updated: Driver = {
+      ...driver,
+      active,
+      disabledAt: active ? null : at,
+      disabledReason: active ? null : reason,
+      // Deactivation ends location consent (G-13), like disabling
+      // sharing: point deleted, driver re-enables after return.
+      locationSharing: active ? driver.locationSharing : false,
+    };
+    await this.repo.updateDriver(updated);
+    if (!active) {
+      await this.repo.deleteDriverLocation(driver.id);
+    }
+    if (active) {
+      const user = await this.repo.getUser(driver.userId);
+      if (user && !userActive(user)) {
+        await this.repo.updateUser({
+          ...user,
+          active: true,
+          disabledAt: null,
+          disabledReason: null,
+        });
+      }
+    }
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: active ? "driver_enabled" : "driver_disabled",
+      orderId: null,
+      driverId: driver.id,
+      amountMinor: null,
+      note: reason,
+      at,
+    });
+    return updated;
   }
 
   // ---- orders ----------------------------------------------------------
@@ -736,7 +1256,11 @@ export class LogisticsService {
       );
     }
     await this.enforceOrderCreationAllowed(actor, merchantId, 1);
-    return this.createOrderInternal(actor, merchantId, input);
+    // Order + event + notifications + webhooks commit together
+    // (G-02); enforcement above commits separately on purpose.
+    return this.repo.transaction(() =>
+      this.createOrderInternal(actor, merchantId, input),
+    );
   }
 
   /**
@@ -848,7 +1372,12 @@ export class LogisticsService {
       status: "new",
       driverId: null,
       trackingToken: this.trackingTokenGen(),
-      confirmationCodeHash: hashConfirmationCode(confirmationCode),
+      confirmationCodeHash: await hashConfirmationCode(confirmationCode),
+      confirmationCodeAttempts: 0,
+      confirmationCodeLockedAt: null,
+      deliveryAttempts: 0,
+      retryOverrideApprovedBy: null,
+      retryOverrideApprovedAt: null,
       createdBy: actor.id,
       createdAt: at,
       updatedAt: at,
@@ -888,6 +1417,10 @@ export class LogisticsService {
     if (!driver.active) {
       throw new ValidationError("Driver is not active");
     }
+    const driverUser = await this.repo.getUser(driver.userId);
+    if (!driverUser || !userActive(driverUser)) {
+      throw new ValidationError("Driver login is disabled");
+    }
     assertTransition(order.status, "assigned");
     const from = order.status;
     order.status = "assigned";
@@ -919,20 +1452,108 @@ export class LogisticsService {
   }
 
   /**
+   * Resolves the canonical reason code + note for an outcome
+   * transition (G-10). Structured callers pass
+   * { reasonCode, note? } (as the note argument or via options) and
+   * the code is REQUIRED and validated against the codes allowed
+   * for that outcome. Legacy callers passing a plain string note
+   * keep working for compatibility: a string that is itself a
+   * valid code for the outcome is taken as the code, any other
+   * string (or no note) is recorded as code "other" with the
+   * string as the note. The HTTP layer should require an explicit
+   * reasonCode from real clients; the legacy shim exists so
+   * existing callers/tests do not break silently.
+   */
+  private resolveOutcomeReason(
+    to: OrderStatus,
+    note:
+      | string
+      | null
+      | undefined
+      | { reasonCode?: OrderReasonCode; note?: string | null },
+    options?: { reasonCode?: OrderReasonCode },
+  ): { reasonCode: OrderReasonCode | null; note: string | null } {
+    const structured =
+      note !== null && typeof note === "object" ? note : undefined;
+    const explicitCode = options?.reasonCode ?? structured?.reasonCode;
+    const rawNote = structured ? structured.note : note;
+    const cleanNote = optionalText(rawNote, "note", LIMITS.note);
+    if (to !== "failed" && to !== "returned" && to !== "cancelled") {
+      if (explicitCode !== undefined) {
+        throw new ValidationError(
+          `reasonCode only applies to failed/returned/cancelled, not ${to}`,
+        );
+      }
+      return { reasonCode: null, note: cleanNote };
+    }
+    const allowed = REASON_CODES_BY_STATUS[to];
+    if (explicitCode !== undefined) {
+      if (!isOrderReasonCode(explicitCode) || !allowed.includes(explicitCode)) {
+        throw new ValidationError(
+          `reasonCode ${String(explicitCode)} is not valid for ${to}; ` +
+            `allowed: ${allowed.join(", ")}`,
+        );
+      }
+      return { reasonCode: explicitCode, note: cleanNote };
+    }
+    if (structured) {
+      throw new ValidationError(
+        `reasonCode is required for ${to}; allowed: ${allowed.join(", ")}`,
+      );
+    }
+    if (cleanNote !== null && isOrderReasonCode(cleanNote)) {
+      if (!allowed.includes(cleanNote)) {
+        throw new ValidationError(
+          `reasonCode ${cleanNote} is not valid for ${to}; ` +
+            `allowed: ${allowed.join(", ")}`,
+        );
+      }
+      return { reasonCode: cleanNote, note: null };
+    }
+    return { reasonCode: "other", note: cleanNote };
+  }
+
+  /** Failed-attempt count: stored counter vs event history, max wins. */
+  private async deliveryAttemptsOf(order: Order): Promise<number> {
+    const events = await this.repo.listOrderEvents(
+      order.merchantId,
+      order.id,
+    );
+    const fromEvents = events.filter(
+      (event) => event.toStatus === "failed",
+    ).length;
+    return Math.max(order.deliveryAttempts ?? 0, fromEvents);
+  }
+
+  /**
    * Advances an order through its lifecycle. Assignment changes go
    * through assignOrder/unassignOrder, not this method.
+   *
+   * Wave 1 (G-10): failed/returned/cancelled record a canonical
+   * reasonCode (see resolveOutcomeReason); retrying from failed
+   * past maxDeliveryAttempts requires a manager-approved override
+   * (approveDeliveryRetry), and cancelling from failed is only
+   * possible as that manager decision once the cap is exhausted.
    */
   async advanceOrderStatus(
     actorId: string,
     merchantId: string,
     orderId: string,
     to: OrderStatus,
-    note?: string | null,
+    note?:
+      | string
+      | null
+      | { reasonCode?: OrderReasonCode; note?: string | null },
+    options?: { reasonCode?: OrderReasonCode },
   ): Promise<Order> {
     if (!ORDER_STATUSES.includes(to)) {
       throw new ValidationError(`Unknown order status: ${String(to)}`);
     }
-    const cleanNote = optionalText(note, "note", LIMITS.note);
+    const { reasonCode, note: cleanNote } = this.resolveOutcomeReason(
+      to,
+      note,
+      options,
+    );
     const actor = await this.requireMerchantMember(actorId, merchantId);
     const order = await this.requireOrderInMerchant(merchantId, orderId);
     if (to === "assigned" || to === "new") {
@@ -948,20 +1569,291 @@ export class LogisticsService {
     }
     await this.requireStatusActor(actor, order, to);
     const from = order.status;
+    if (from === "failed" && to === "in_transit") {
+      const attempts = await this.deliveryAttemptsOf(order);
+      if (attempts >= this.maxDeliveryAttempts) {
+        if (!order.retryOverrideApprovedAt) {
+          throw new DomainError(
+            "MAX_DELIVERY_ATTEMPTS",
+            `Delivery attempts exhausted (${attempts}/${this.maxDeliveryAttempts}); ` +
+              "a manager must approve a retry, return, or cancel",
+            {
+              messageAr:
+                "استُنفدت محاولات التوصيل؛ يلزم قرار المدير: إعادة محاولة أو إرجاع أو إلغاء.",
+              details: {
+                attempts,
+                maxDeliveryAttempts: this.maxDeliveryAttempts,
+              },
+            },
+          );
+        }
+        // Consume the one approved retry.
+        order.retryOverrideApprovedBy = null;
+        order.retryOverrideApprovedAt = null;
+      }
+    }
+    if (from === "failed" && to === "cancelled") {
+      const attempts = await this.deliveryAttemptsOf(order);
+      if (attempts < this.maxDeliveryAttempts) {
+        throw new ValidationError(
+          "A failed order can only be cancelled after delivery " +
+            "attempts are exhausted; retry or return it instead",
+        );
+      }
+    }
+    if (to === "failed") {
+      order.deliveryAttempts = (await this.deliveryAttemptsOf(order)) + 1;
+    }
     order.status = to;
     order.updatedAt = this.now();
     await this.repo.updateOrder(order);
-    await this.recordEvent(order, from, to, actor.id, cleanNote, order.updatedAt);
+    await this.recordEvent(
+      order,
+      from,
+      to,
+      actor.id,
+      cleanNote,
+      order.updatedAt,
+      {},
+      reasonCode,
+    );
     if (to === "returned") {
       await this.createReturnRecord(
         order,
         actor.id,
-        cleanNote ?? "unspecified",
+        cleanNote ?? reasonCode ?? "unspecified",
         null,
         order.updatedAt,
+        reasonCode,
       );
     }
     return order;
+  }
+
+  /**
+   * Manager approves one more delivery attempt for a failed order
+   * at/past the attempt cap (G-10). The alternative manager
+   * decisions are return (markOrderReturned / advance to returned)
+   * and cancel (advance to cancelled, allowed only at the cap).
+   */
+  async approveDeliveryRetry(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    input: { note?: string | null } = {},
+  ): Promise<Order> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (order.status !== "failed") {
+      throw new ValidationError(
+        `Only a failed order can be approved for retry (status: ${order.status})`,
+      );
+    }
+    const at = this.now();
+    order.retryOverrideApprovedBy = actor.id;
+    order.retryOverrideApprovedAt = at;
+    order.updatedAt = at;
+    await this.repo.updateOrder(order);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "delivery_retry_approved",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: optionalText(input.note, "note", LIMITS.note),
+      at,
+    });
+    return order;
+  }
+
+  /**
+   * Edits an order before pickup (G-10 / BR-018): customer, address,
+   * items, and COD are editable only in new/assigned. Once the
+   * driver has picked the goods up, none of these fields may change
+   * (the parcel and the cash expectation are already in the field);
+   * after a COD collection exists the COD amount is immutable
+   * forever. Manager/staff only. Every actual change is appended
+   * to the order change log with from/to values; a no-op edit
+   * writes nothing and returns the order unchanged.
+   */
+  async editOrder(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    input: EditOrderInput,
+  ): Promise<Order> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError(`Role ${actor.role} cannot edit orders`);
+    }
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (order.status !== "new" && order.status !== "assigned") {
+      throw new ValidationError(
+        `Order fields are editable only before pickup ` +
+          `(status: ${order.status})`,
+      );
+    }
+    if (
+      input.codAmountMinor !== undefined &&
+      input.codAmountMinor !== order.codAmountMinor
+    ) {
+      const collections =
+        await this.repo.listCodCollectionsByMerchant(merchantId);
+      if (collections.some((collection) => collection.orderId === order.id)) {
+        throw new ValidationError(
+          "COD amount cannot change after a collection was recorded",
+        );
+      }
+    }
+    const merged: CreateOrderInput = {
+      externalRef: order.externalRef ?? null,
+      customerName: input.customerName ?? order.customerName,
+      customerPhone: input.customerPhone ?? order.customerPhone,
+      pickupAddress: input.pickupAddress ?? order.pickupAddress,
+      dropoffAddress: input.dropoffAddress ?? order.dropoffAddress,
+      pickupLocation:
+        input.pickupLocation !== undefined
+          ? input.pickupLocation
+          : (order.pickupLocation ?? null),
+      dropoffLocation:
+        input.dropoffLocation !== undefined
+          ? input.dropoffLocation
+          : (order.dropoffLocation ?? null),
+      items: input.items ?? order.items,
+      weightGrams: order.weightGrams,
+      codAmountMinor: input.codAmountMinor ?? order.codAmountMinor,
+    };
+    const fields = this.validateCreateOrderInput(merged);
+    const editable = [
+      "customerName",
+      "customerPhone",
+      "pickupAddress",
+      "dropoffAddress",
+      "pickupLocation",
+      "dropoffLocation",
+      "items",
+      "codAmountMinor",
+    ] as const;
+    const changes = editable
+      .filter(
+        (field) =>
+          JSON.stringify(order[field] ?? null) !==
+          JSON.stringify(fields[field] ?? null),
+      )
+      .map((field) => ({
+        field,
+        from: structuredClone(order[field] ?? null),
+        to: structuredClone(fields[field] ?? null),
+      }));
+    if (changes.length === 0) {
+      return order;
+    }
+    const at = this.now();
+    const updated: Order = { ...order, ...fields, updatedAt: at };
+    await this.repo.updateOrder(updated);
+    await this.repo.insertOrderChange({
+      id: this.idGen(),
+      merchantId,
+      orderId: order.id,
+      actorId: actor.id,
+      changes,
+      note: optionalText(input.note, "note", LIMITS.note),
+      at,
+    });
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "order_edited",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: changes.map((change) => change.field).join(", "),
+      at,
+    });
+    return updated;
+  }
+
+  /** Append-only edit log of one order (G-10). */
+  async listOrderChanges(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderChange[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    await this.requireOrderVisibility(actor, order);
+    return this.repo.listOrderChanges(merchantId, orderId);
+  }
+
+  /**
+   * Stuck-order escalation query (G-10): non-terminal orders whose
+   * current status is older than thresholdHours (default 24),
+   * oldest first. Manager/staff only.
+   */
+  async listStuckOrders(
+    actorId: string,
+    merchantId: string,
+    options: { thresholdHours?: number } = {},
+  ): Promise<StuckOrder[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
+      throw new ForbiddenError("Only merchant manager/staff can list stuck orders");
+    }
+    const thresholdHours =
+      options.thresholdHours ?? DEFAULT_STUCK_THRESHOLD_HOURS;
+    if (
+      typeof thresholdHours !== "number" ||
+      !Number.isFinite(thresholdHours) ||
+      thresholdHours <= 0 ||
+      thresholdHours > 24 * 365
+    ) {
+      throw new ValidationError(
+        "thresholdHours must be a number between 0 and 8760",
+      );
+    }
+    const nowMs = Date.parse(this.now());
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const events = await this.repo.listOrderEventsByMerchant(merchantId);
+    const lastEventAt = new Map<string, string>();
+    for (const event of events) {
+      const previous = lastEventAt.get(event.orderId);
+      if (!previous || event.at > previous) {
+        lastEventAt.set(event.orderId, event.at);
+      }
+    }
+    const stuck: StuckOrder[] = [];
+    for (const order of orders) {
+      if (
+        order.status === "delivered" ||
+        order.status === "returned" ||
+        order.status === "cancelled"
+      ) {
+        continue;
+      }
+      const statusSince = lastEventAt.get(order.id) ?? order.updatedAt;
+      const ageHours = (nowMs - Date.parse(statusSince)) / 3_600_000;
+      if (ageHours < thresholdHours) {
+        continue;
+      }
+      const attempts = Math.max(
+        order.deliveryAttempts ?? 0,
+        events.filter(
+          (event) => event.orderId === order.id && event.toStatus === "failed",
+        ).length,
+      );
+      stuck.push({
+        order,
+        statusSince,
+        ageHours,
+        deliveryAttempts: attempts,
+        awaitingManagerDecision:
+          order.status === "failed" &&
+          attempts >= this.maxDeliveryAttempts &&
+          !order.retryOverrideApprovedAt,
+      });
+    }
+    return stuck.sort((a, b) => a.statusSince.localeCompare(b.statusSince));
   }
 
   async getOrder(
@@ -1001,10 +1893,18 @@ export class LogisticsService {
 
   /**
    * Delivers an order. Only the assigned driver, only from in_transit,
-   * and only with proof: the customer's confirmation code or a photo
-   * reference. Records the proof and the COD collection; collecting
-   * less than the COD amount requires allowPartial and leaves the
-   * remainder tracked as outstanding.
+   * and only with proof: the customer's confirmation code or a stored
+   * proof photo (G-09 pattern). Records the proof and the COD
+   * collection; collecting less than the COD amount requires
+   * allowPartial and leaves the remainder tracked as outstanding.
+   *
+   * Confirmation-code guessing is capped in the domain (G-08): each
+   * wrong code commits an attempt increment (its own transaction,
+   * so the rejection does not roll it back), and at
+   * MAX_CONFIRMATION_CODE_ATTEMPTS code proof locks for the order.
+   * Photo proof remains allowed while locked; a manager reset
+   * (resetOrderConfirmationCode) reissues and unlocks. A successful
+   * delivery commits proof + COD + status in one transaction.
    */
   async deliverOrder(
     actorId: string,
@@ -1023,6 +1923,9 @@ export class LogisticsService {
         "Only the assigned driver can deliver this order",
       );
     }
+    if (!driver.active) {
+      throw new ForbiddenError("Driver is not active");
+    }
     assertTransition(order.status, "delivered");
     if (order.status !== "in_transit") {
       throw new ValidationError(
@@ -1031,18 +1934,26 @@ export class LogisticsService {
     }
 
     const cleanNote = optionalText(input.note, "note", LIMITS.note);
+    // Validate everything else BEFORE checking the code, so a wrong
+    // code is only counted when the delivery was otherwise valid,
+    // and a correct code is never burned by a money error.
     let photoRef: string | null = null;
+    let confirmationCode: string | null = null;
     if (input.proof?.type === "confirmation_code") {
-      const code = requireText(
+      confirmationCode = requireText(
         input.proof.code,
         "confirmation code",
         LIMITS.confirmationCode,
       );
-      if (!hashesEqual(hashConfirmationCode(code), order.confirmationCodeHash)) {
-        throw new ValidationError("Confirmation code does not match");
-      }
     } else if (input.proof?.type === "photo") {
       photoRef = requireText(input.proof.photoRef, "photoRef", LIMITS.photoRef);
+      if (!isStoredProofPhotoRef(photoRef)) {
+        throw new ValidationError(
+          "photoRef must be a stored proof photo reference " +
+            "(proofs/<sha256>.jpg|png|webp); upload the photo through " +
+            "the API so it is validated and stripped of metadata",
+        );
+      }
     } else {
       throw new ValidationError("Delivery proof is required");
     }
@@ -1070,55 +1981,264 @@ export class LogisticsService {
       );
     }
 
+    let upgradedCodeHash: string | null = null;
+    if (confirmationCode !== null) {
+      const attempts = order.confirmationCodeAttempts ?? 0;
+      if (
+        order.confirmationCodeLockedAt ||
+        attempts >= MAX_CONFIRMATION_CODE_ATTEMPTS
+      ) {
+        throw new DomainError(
+          "CONFIRMATION_CODE_LOCKED",
+          "Confirmation code proof is locked for this order after " +
+            "too many failed attempts; use photo proof or ask the " +
+            "manager to reset the code",
+          {
+            messageAr:
+              "قُفل إثبات رمز التأكيد لهذا الطلب بعد محاولات فاشلة كثيرة؛ استخدم صورة الإثبات أو اطلب من المدير إعادة إصدار الرمز.",
+            details: { attempts, maxAttempts: MAX_CONFIRMATION_CODE_ATTEMPTS },
+          },
+        );
+      }
+      const verdict = await verifyConfirmationCode(
+        confirmationCode,
+        order.confirmationCodeHash,
+      );
+      if (!verdict.matches) {
+        // Commit the increment even though delivery is rejected:
+        // this is the one write that must survive the failure.
+        const nextAttempts = attempts + 1;
+        const locked = nextAttempts >= MAX_CONFIRMATION_CODE_ATTEMPTS;
+        await this.repo.transaction(async () => {
+          const fresh = await this.requireOrderInMerchant(
+            merchantId,
+            orderId,
+          );
+          fresh.confirmationCodeAttempts = Math.max(
+            fresh.confirmationCodeAttempts ?? 0,
+            nextAttempts,
+          );
+          if (locked && !fresh.confirmationCodeLockedAt) {
+            fresh.confirmationCodeLockedAt = this.now();
+          }
+          await this.repo.updateOrder(fresh);
+        });
+        throw new DomainError(
+          locked ? "CONFIRMATION_CODE_LOCKED" : "VALIDATION",
+          locked
+            ? "Confirmation code does not match; code proof is now " +
+              "locked for this order — use photo proof or ask the " +
+              "manager to reset the code"
+            : "Confirmation code does not match",
+          {
+            details: {
+              attempts: nextAttempts,
+              maxAttempts: MAX_CONFIRMATION_CODE_ATTEMPTS,
+              attemptsRemaining: Math.max(
+                0,
+                MAX_CONFIRMATION_CODE_ATTEMPTS - nextAttempts,
+              ),
+            },
+          },
+        );
+      }
+      if (verdict.legacy) {
+        // Legacy unsalted hash verified: upgrade to salted scrypt
+        // as part of the delivery commit below.
+        upgradedCodeHash = await hashConfirmationCode(confirmationCode);
+      }
+    }
+
+    return this.repo.transaction(async () => {
+      const at = this.now();
+      const proof: ProofOfDelivery = {
+        id: this.idGen(),
+        merchantId,
+        orderId: order.id,
+        driverId: driver.id,
+        type: input.proof.type,
+        photoRef,
+        at,
+      };
+      await this.repo.insertProofOfDelivery(proof);
+      const cod: CodCollection = {
+        id: this.idGen(),
+        merchantId,
+        orderId: order.id,
+        driverId: driver.id,
+        expectedMinor: order.codAmountMinor,
+        collectedMinor,
+        outstandingMinor,
+        partial: outstandingMinor > 0,
+        at,
+      };
+      await this.repo.insertCodCollection(cod);
+      await this.recordAudit({
+        merchantId,
+        actorId: actor.id,
+        action: "cod_collected",
+        orderId: order.id,
+        driverId: driver.id,
+        amountMinor: collectedMinor,
+        note: cod.partial
+          ? `Partial collection; ${outstandingMinor} minor units outstanding`
+          : null,
+        at,
+      });
+
+      const from = order.status;
+      order.status = "delivered";
+      order.updatedAt = at;
+      if (upgradedCodeHash !== null) {
+        order.confirmationCodeHash = upgradedCodeHash;
+      }
+      await this.repo.updateOrder(order);
+      await this.recordEvent(
+        order,
+        from,
+        "delivered",
+        actor.id,
+        cleanNote,
+        at,
+      );
+      return { order, proof, cod };
+    });
+  }
+
+  /**
+   * Removes customer secrets from still-pending notifications of
+   * an order, so a reset/rotation is not undone by the dispatcher
+   * later sending the stale code/link from an older outbox row.
+   * The newest notification (enqueued by reset/rotate) carries
+   * the fresh secret.
+   */
+  private async scrubPendingNotificationSecrets(
+    merchantId: string,
+    orderId: string,
+  ): Promise<void> {
+    const pending = await this.repo.listNotificationsByMerchant(
+      merchantId,
+      "pending",
+    );
+    for (const notification of pending) {
+      if (notification.orderId !== orderId) continue;
+      if (
+        notification.payload.confirmationCode !== undefined ||
+        notification.payload.trackingToken !== undefined
+      ) {
+        delete notification.payload.confirmationCode;
+        delete notification.payload.trackingToken;
+        await this.repo.updateNotification(notification);
+      }
+    }
+  }
+
+  /**
+   * Manager resets/reissues the customer confirmation code (G-08):
+   * a fresh code replaces the old one (the old code stops working
+   * immediately, including a legacy hash), the attempt counter and
+   * lock clear, and the customer is notified through the outbox.
+   * The plaintext is never returned to the manager — it travels
+   * only in the customer notification, like at creation.
+   */
+  async resetOrderConfirmationCode(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<Order> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    if (
+      order.status === "delivered" ||
+      order.status === "returned" ||
+      order.status === "cancelled"
+    ) {
+      throw new ValidationError(
+        `Confirmation code cannot be reset for a ${order.status} order`,
+      );
+    }
     const at = this.now();
-    const proof: ProofOfDelivery = {
-      id: this.idGen(),
-      merchantId,
-      orderId: order.id,
-      driverId: driver.id,
-      type: input.proof.type,
-      photoRef,
+    const confirmationCode = this.confirmationCodeGen();
+    order.confirmationCodeHash =
+      await hashConfirmationCode(confirmationCode);
+    order.confirmationCodeAttempts = 0;
+    order.confirmationCodeLockedAt = null;
+    order.updatedAt = at;
+    await this.repo.updateOrder(order);
+    await this.scrubPendingNotificationSecrets(merchantId, order.id);
+    await this.enqueueNotification(
+      order,
+      "customer",
+      `order_${order.status}`,
+      {
+        orderId: order.id,
+        status: order.status,
+        trackingToken: order.trackingToken,
+        confirmationCode,
+      },
       at,
-    };
-    await this.repo.insertProofOfDelivery(proof);
-    const cod: CodCollection = {
-      id: this.idGen(),
-      merchantId,
-      orderId: order.id,
-      driverId: driver.id,
-      expectedMinor: order.codAmountMinor,
-      collectedMinor,
-      outstandingMinor,
-      partial: outstandingMinor > 0,
-      at,
-    };
-    await this.repo.insertCodCollection(cod);
+    );
     await this.recordAudit({
       merchantId,
       actorId: actor.id,
-      action: "cod_collected",
+      action: "confirmation_code_reset",
       orderId: order.id,
-      driverId: driver.id,
-      amountMinor: collectedMinor,
-      note: cod.partial
-        ? `Partial collection; ${outstandingMinor} minor units outstanding`
-        : null,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: null,
       at,
     });
+    return order;
+  }
 
-    const from = order.status;
-    order.status = "delivered";
+  /**
+   * Manager rotates the public tracking token (G-08 / BR-027): the
+   * old link stops resolving immediately (404), a fresh token is
+   * returned once to the manager and sent to the customer through
+   * the outbox. Use when a tracking link leaks.
+   */
+  async rotateOrderTrackingToken(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<{ order: Order; trackingToken: string }> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    let trackingToken = this.trackingTokenGen();
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (trackingToken !== order.trackingToken) {
+        const clash =
+          await this.repo.getOrderByTrackingToken(trackingToken);
+        if (!clash || clash.id === order.id) break;
+      }
+      trackingToken = this.trackingTokenGen();
+    }
+    if (trackingToken === order.trackingToken) {
+      throw new ValidationError("Could not generate a new tracking token");
+    }
+    const at = this.now();
+    order.trackingToken = trackingToken;
     order.updatedAt = at;
     await this.repo.updateOrder(order);
-    await this.recordEvent(
+    await this.scrubPendingNotificationSecrets(merchantId, order.id);
+    await this.enqueueNotification(
       order,
-      from,
-      "delivered",
-      actor.id,
-      cleanNote,
+      "customer",
+      `order_${order.status}`,
+      { orderId: order.id, status: order.status, trackingToken },
       at,
     );
-    return { order, proof, cod };
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "tracking_token_rotated",
+      orderId: order.id,
+      driverId: order.driverId,
+      amountMinor: null,
+      note: null,
+      at,
+    });
+    return { order, trackingToken };
   }
 
   /**
@@ -1152,7 +2272,13 @@ export class LogisticsService {
     };
   }
 
-  /** Outbox records for a merchant, optionally filtered by status. */
+  /**
+   * Outbox records for a merchant, optionally filtered by status.
+   * Manager only (G-15): pending payloads carry customer secrets
+   * (confirmation code, tracking token), so staff/drivers never
+   * read the outbox — and even the manager's view is redacted;
+   * the stored payload is untouched for the dispatcher.
+   */
   async listNotifications(
     actorId: string,
     merchantId: string,
@@ -1164,11 +2290,15 @@ export class LogisticsService {
     ) {
       throw new ValidationError(`Unknown notification status: ${String(status)}`);
     }
-    const actor = await this.requireMerchantMember(actorId, merchantId);
-    if (actor.role === "driver") {
-      throw new ForbiddenError("Drivers cannot read the notification outbox");
-    }
-    return this.repo.listNotificationsByMerchant(merchantId, status);
+    await this.requireMerchantManager(actorId, merchantId);
+    const notifications = await this.repo.listNotificationsByMerchant(
+      merchantId,
+      status,
+    );
+    return notifications.map((notification) => ({
+      ...notification,
+      payload: redactNotificationPayload(notification.payload),
+    }));
   }
 
   /**
@@ -1245,6 +2375,10 @@ export class LogisticsService {
         if (notification.attempts >= maxAttempts) {
           notification.status = "failed";
           notification.nextAttemptAt = null;
+          // A permanently failed record will never be sent, so its
+          // customer secrets have no reason to stay stored (G-15).
+          delete notification.payload.confirmationCode;
+          delete notification.payload.trackingToken;
           result.failed += 1;
         } else {
           notification.status = "pending";
@@ -1267,15 +2401,20 @@ export class LogisticsService {
   }
 
   /**
-   * COD position of one driver: collected at delivery minus cash
-   * handed back to the merchant (allocated oldest-collection-first),
-   * outstanding tracked per order through the shared settlement logic.
+   * COD position of one driver (Wave 1 semantics):
+   *   outstanding = collected - handed over + signed adjustments
+   * where collected is delivery collections plus customer debt
+   * this driver collected later (G-03), and adjustments are the
+   * discrepancy/reversal/correction ledger (G-01). Manager-direct
+   * debt payments never enter driver cash. ordersWithOutstanding
+   * allocates the effectively settled amount (handed over minus
+   * adjustments) oldest-collection-first.
    */
   async driverCodSummary(
     actorId: string,
     merchantId: string,
     driverId: string,
-  ): Promise<SettlementSummary> {
+  ): Promise<DriverCodSummary> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     const driver = await this.repo.getDriver(driverId);
     if (!driver) {
@@ -1289,6 +2428,13 @@ export class LogisticsService {
     if (actor.role === "driver" && actor.id !== driver.userId) {
       throw new ForbiddenError("Drivers can only read their own COD summary");
     }
+    if (actor.role === "merchant_staff") {
+      // Per-driver cash position is manager/driver-own only (G-15);
+      // staff keep the aggregate daily report.
+      throw new ForbiddenError(
+        "Only a merchant manager or the driver themself can read a COD summary",
+      );
+    }
     const collections = await this.repo.listCodCollectionsByDriver(
       merchantId,
       driverId,
@@ -1297,13 +2443,79 @@ export class LogisticsService {
       merchantId,
       driverId,
     );
+    const adjustments = await this.repo.listCashAdjustmentsByDriver(
+      merchantId,
+      driverId,
+    );
+    const debtCollections = (
+      await this.repo.listDebtCollectionsByMerchant(merchantId)
+    ).filter(
+      (collection) =>
+        collection.collectedBy === "driver" &&
+        collection.driverId === driverId,
+    );
+    const totalDebtCollectedMinor = debtCollections.reduce(
+      (sum, collection) => sum + collection.amountMinor,
+      0,
+    );
+    const totalCollectedMinor =
+      collections.reduce(
+        (sum, collection) => sum + collection.collectedMinor,
+        0,
+      ) + totalDebtCollectedMinor;
     const totalHandedOverMinor = handovers.reduce(
       (sum, handover) => sum + handover.amountMinor,
       0,
     );
-    return summarizeSettlement(
-      allocateHandovers(collections, totalHandedOverMinor),
+    const totalAdjustmentsMinor = adjustments.reduce(
+      (sum, adjustment) => sum + adjustment.amountMinor,
+      0,
     );
+    // Per-order cash-in-hand movements, oldest first, for the FIFO
+    // outstanding allocation.
+    const movements = [
+      ...collections.map((collection) => ({
+        orderId: collection.orderId,
+        collectedMinor: collection.collectedMinor,
+        at: collection.at,
+      })),
+      ...debtCollections.map((collection) => ({
+        orderId: collection.orderId,
+        collectedMinor: collection.amountMinor,
+        at: collection.at,
+      })),
+    ].sort((a, b) => a.at.localeCompare(b.at));
+    const effectivelySettled = Math.max(
+      0,
+      Math.min(
+        totalCollectedMinor,
+        totalHandedOverMinor - totalAdjustmentsMinor,
+      ),
+    );
+    const allocated = allocateHandovers(movements, effectivelySettled);
+    const outstandingByOrder = new Map<string, number>();
+    for (const movement of allocated) {
+      outstandingByOrder.set(
+        movement.orderId,
+        (outstandingByOrder.get(movement.orderId) ?? 0) +
+          movement.collectedMinor -
+          movement.handedOverMinor,
+      );
+    }
+    return {
+      totalCollectedMinor,
+      totalHandedOverMinor,
+      outstandingMinor:
+        totalCollectedMinor - totalHandedOverMinor + totalAdjustmentsMinor,
+      ordersWithOutstanding: [...outstandingByOrder.entries()]
+        .filter(([, outstanding]) => outstanding > 0)
+        .map(([orderId]) => orderId),
+      totalAdjustmentsMinor,
+      totalDebtCollectedMinor,
+      disputedHandovers: handovers.filter(
+        (handover) => handoverAckStatus(handover) === "disputed",
+      ).length,
+    };
   }
 
   /** Records the driver's own last known location. */
@@ -1319,6 +2531,9 @@ export class LogisticsService {
     const driver = await this.repo.getDriverByUserId(actor.id);
     if (!driver) {
       throw new NotFoundError("Driver profile not found");
+    }
+    if (!driver.active) {
+      throw new ForbiddenError("Driver is not active");
     }
     // Opt-in (Phase D): no location is recorded until the driver
     // explicitly enables sharing, and none after they disable it.
@@ -1377,14 +2592,20 @@ export class LogisticsService {
         "Only the driver themself or the merchant manager can read driver location",
       );
     }
+    // Sharing off means no location is visible, even if a legacy
+    // row predates deletion-on-disable (G-13).
+    if (driver.locationSharing !== true) {
+      return null;
+    }
     return this.repo.getDriverLocation(driverId);
   }
 
   /**
    * Driver toggles location sharing (opt-in, Phase D). Turning it
-   * off stops future updates immediately; the last known point is
-   * kept with its timestamp so the merchant can see it is stale.
-   * Only the driver themself can change this — never the merchant.
+   * off stops future updates immediately AND deletes the stored
+   * last location (G-13): consent withdrawn means the point is
+   * gone, not merely stale. Only the driver themself can change
+   * this — never the merchant.
    */
   async setDriverLocationSharing(
     actorId: string,
@@ -1406,6 +2627,9 @@ export class LogisticsService {
     }
     driver.locationSharing = enabled;
     await this.repo.updateDriver(driver);
+    if (!enabled) {
+      await this.repo.deleteDriverLocation(driver.id);
+    }
     return driver;
   }
 
@@ -1426,11 +2650,16 @@ export class LogisticsService {
     if (!driver) {
       throw new NotFoundError("Driver profile not found");
     }
+    if (!driver.active) {
+      throw new ForbiddenError("Driver is not active");
+    }
     const merchant = await this.requireMerchant(actor.merchantId);
     if (merchantStatus(merchant) === "suspended") {
       throw suspendedError();
     }
-    const today = this.now().slice(0, 10);
+    // "Today" is the merchant's local day (G-14), not UTC.
+    const timezone = merchantTimezone(merchant);
+    const today = localDateOf(this.now(), timezone);
     const priority: Partial<Record<OrderStatus, number>> = {
       in_transit: 0,
       picked_up: 1,
@@ -1445,7 +2674,7 @@ export class LogisticsService {
         (order) =>
           priority[order.status] !== undefined &&
           (priority[order.status]! <= 3 ||
-            order.updatedAt.slice(0, 10) === today),
+            localDateOf(order.updatedAt, timezone) === today),
       )
       .sort((a, b) => {
         const byPriority =
@@ -1516,6 +2745,14 @@ export class LogisticsService {
       recordedBy: actor.id,
       note: optionalText(input.note, "note", LIMITS.note),
       at: this.now(),
+      ackStatus: "pending",
+      acknowledgedAt: null,
+      acknowledgedBy: null,
+      disputeReason: null,
+      disputedAt: null,
+      disputeResolutionNote: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
     };
     await this.repo.insertCodHandover(handover);
     await this.recordAudit({
@@ -1557,11 +2794,674 @@ export class LogisticsService {
       }
       return this.repo.listCodHandoversByDriver(merchantId, driver.id);
     }
+    if (actor.role !== "merchant_manager") {
+      // Cash handover history is manager/driver-own only (G-15),
+      // like cash adjustments; staff keep the daily report totals.
+      throw new ForbiddenError(
+        "Only a merchant manager can read cash handovers",
+      );
+    }
     if (driverId !== undefined) {
       await this.requireDriverInMerchant(merchantId, driverId);
       return this.repo.listCodHandoversByDriver(merchantId, driverId);
     }
     return this.repo.listCodHandoversByMerchant(merchantId);
+  }
+
+  // ---- handover acknowledgement / dispute (Wave 1, G-04) -------------
+
+  private async requireHandoverInMerchant(
+    merchantId: string,
+    handoverId: string,
+  ): Promise<CodHandover> {
+    const handover = await this.repo.getCodHandover(handoverId);
+    if (!handover) {
+      throw new NotFoundError(`Handover ${handoverId} not found`);
+    }
+    if (handover.merchantId !== merchantId) {
+      throw new TenantIsolationError(
+        "Handover belongs to a different merchant",
+      );
+    }
+    return handover;
+  }
+
+  /** The handover's own driver, resolved from the actor. */
+  private async requireOwnHandover(
+    actorId: string,
+    merchantId: string,
+    handoverId: string,
+  ): Promise<{ actor: User; handover: CodHandover }> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const handover = await this.requireHandoverInMerchant(
+      merchantId,
+      handoverId,
+    );
+    const driver =
+      actor.role === "driver"
+        ? await this.repo.getDriverByUserId(actor.id)
+        : null;
+    if (!driver || driver.id !== handover.driverId) {
+      throw new ForbiddenError(
+        "Only the driver who handed over the cash can acknowledge or dispute it",
+      );
+    }
+    return { actor, handover };
+  }
+
+  /**
+   * Driver acknowledges a recorded handover (G-04). Acknowledging
+   * a disputed handover withdraws the dispute; the dispute reason
+   * stays on record. Acknowledging twice is rejected.
+   */
+  async acknowledgeCodHandover(
+    actorId: string,
+    merchantId: string,
+    handoverId: string,
+  ): Promise<CodHandover> {
+    const { actor, handover } = await this.requireOwnHandover(
+      actorId,
+      merchantId,
+      handoverId,
+    );
+    if (handoverAckStatus(handover) === "acknowledged") {
+      throw new ValidationError("Handover was already acknowledged");
+    }
+    const at = this.now();
+    const updated: CodHandover = {
+      ...handover,
+      ackStatus: "acknowledged",
+      acknowledgedAt: at,
+      acknowledgedBy: actor.id,
+    };
+    await this.repo.updateCodHandover(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "handover_acknowledged",
+      orderId: null,
+      driverId: handover.driverId,
+      amountMinor: handover.amountMinor,
+      note: handover.id,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Driver disputes a recorded handover with a required reason
+   * (G-04). Allowed from pending or acknowledged (a mistake may
+   * surface later); disputing an already-disputed handover is
+   * rejected. The amount itself never changes — correction, if
+   * the driver is right, is a cash adjustment (G-01).
+   */
+  async disputeCodHandover(
+    actorId: string,
+    merchantId: string,
+    handoverId: string,
+    input: { reason: string },
+  ): Promise<CodHandover> {
+    const { actor, handover } = await this.requireOwnHandover(
+      actorId,
+      merchantId,
+      handoverId,
+    );
+    if (handoverAckStatus(handover) === "disputed") {
+      throw new ValidationError("Handover is already disputed");
+    }
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    const at = this.now();
+    const updated: CodHandover = {
+      ...handover,
+      ackStatus: "disputed",
+      disputeReason: reason,
+      disputedAt: at,
+      disputeResolutionNote: null,
+      disputeResolvedAt: null,
+      disputeResolvedBy: null,
+    };
+    await this.repo.updateCodHandover(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "handover_disputed",
+      orderId: null,
+      driverId: handover.driverId,
+      amountMinor: handover.amountMinor,
+      note: reason,
+      at,
+    });
+    return updated;
+  }
+
+  /**
+   * Manager resolves a handover dispute with a required resolution
+   * note (G-04); the handover becomes acknowledged and the dispute
+   * history stays visible. Any cash correction is recorded
+   * separately as a cash adjustment referencing the handover.
+   */
+  async resolveCodHandoverDispute(
+    actorId: string,
+    merchantId: string,
+    handoverId: string,
+    input: { resolutionNote: string },
+  ): Promise<CodHandover> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const handover = await this.requireHandoverInMerchant(
+      merchantId,
+      handoverId,
+    );
+    if (handoverAckStatus(handover) !== "disputed") {
+      throw new ValidationError("Handover is not disputed");
+    }
+    const resolutionNote = requireText(
+      input.resolutionNote,
+      "resolutionNote",
+      LIMITS.note,
+    );
+    const at = this.now();
+    const updated: CodHandover = {
+      ...handover,
+      ackStatus: "acknowledged",
+      acknowledgedAt: handover.acknowledgedAt ?? at,
+      disputeResolutionNote: resolutionNote,
+      disputeResolvedAt: at,
+      disputeResolvedBy: actor.id,
+    };
+    await this.repo.updateCodHandover(updated);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "handover_dispute_resolved",
+      orderId: null,
+      driverId: handover.driverId,
+      amountMinor: handover.amountMinor,
+      note: resolutionNote,
+      at,
+    });
+    return updated;
+  }
+
+  // ---- cash adjustments (Wave 1, G-01) --------------------------------
+
+  /**
+   * Records an append-only cash adjustment (G-01). Manager only;
+   * recording is the approval. amountMinor is a positive magnitude
+   * for discrepancy_shortage / discrepancy_overage / reversal, and
+   * a signed non-zero amount for correction. The stored amount is
+   * the signed effect on driver outstanding (see CashAdjustment).
+   * A shortage/correction can never drive outstanding negative; a
+   * reversal requires handoverId and can never exceed the
+   * not-yet-reversed remainder of that handover (no double-reverse).
+   */
+  async recordCashAdjustment(
+    actorId: string,
+    merchantId: string,
+    driverId: string,
+    input: {
+      kind: CashAdjustmentKind;
+      amountMinor: number;
+      reason: string;
+      note?: string | null;
+      handoverId?: string | null;
+      collectionId?: string | null;
+    },
+  ): Promise<CashAdjustment> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const driver = await this.requireDriverInMerchant(merchantId, driverId);
+    return this.recordCashAdjustmentInternal(actor, merchantId, driver, input);
+  }
+
+  private async recordCashAdjustmentInternal(
+    actor: User,
+    merchantId: string,
+    driver: Driver,
+    input: {
+      kind: CashAdjustmentKind;
+      amountMinor: number;
+      reason: string;
+      note?: string | null;
+      handoverId?: string | null;
+      collectionId?: string | null;
+    },
+  ): Promise<CashAdjustment> {
+    const kinds: readonly CashAdjustmentKind[] = [
+      "discrepancy_shortage",
+      "discrepancy_overage",
+      "reversal",
+      "correction",
+    ];
+    if (!kinds.includes(input.kind)) {
+      throw new ValidationError(
+        `Unknown cash adjustment kind: ${String(input.kind)}`,
+      );
+    }
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    const note = optionalText(input.note, "note", LIMITS.note);
+    if (
+      !Number.isInteger(input.amountMinor) ||
+      input.amountMinor === 0 ||
+      Math.abs(input.amountMinor) > LIMITS.codAmountMinor
+    ) {
+      throw new ValidationError(
+        `amountMinor must be a non-zero integer with magnitude no greater than ${LIMITS.codAmountMinor} (minor units)`,
+      );
+    }
+    if (input.kind !== "correction" && input.amountMinor < 0) {
+      throw new ValidationError(
+        `amountMinor must be a positive magnitude for ${input.kind}`,
+      );
+    }
+    const magnitudeMinor = Math.abs(input.amountMinor);
+    const signedMinor =
+      input.kind === "discrepancy_shortage"
+        ? -magnitudeMinor
+        : input.kind === "correction"
+          ? input.amountMinor
+          : magnitudeMinor;
+
+    let handoverId: string | null = null;
+    if (input.handoverId != null) {
+      const handover = await this.requireHandoverInMerchant(
+        merchantId,
+        input.handoverId,
+      );
+      if (handover.driverId !== driver.id) {
+        throw new ValidationError(
+          "Referenced handover belongs to a different driver",
+        );
+      }
+      handoverId = handover.id;
+      if (input.kind === "reversal") {
+        const prior = (
+          await this.repo.listCashAdjustmentsByDriver(merchantId, driver.id)
+        )
+          .filter(
+            (adjustment) =>
+              adjustment.kind === "reversal" &&
+              adjustment.handoverId === handover.id,
+          )
+          .reduce((sum, adjustment) => sum + adjustment.magnitudeMinor, 0);
+        if (prior + magnitudeMinor > handover.amountMinor) {
+          throw new ValidationError(
+            `Reversal of ${magnitudeMinor} exceeds the unreversed ` +
+              `remainder of handover ${handover.id} ` +
+              `(${handover.amountMinor - prior} minor units)`,
+          );
+        }
+      }
+    } else if (input.kind === "reversal") {
+      throw new ValidationError("A reversal must reference a handoverId");
+    }
+
+    let collectionId: string | null = null;
+    if (input.collectionId != null) {
+      const collections =
+        await this.repo.listCodCollectionsByMerchant(merchantId);
+      const collection = collections.find(
+        (candidate) => candidate.id === input.collectionId,
+      );
+      if (!collection) {
+        throw new NotFoundError(
+          `COD collection ${input.collectionId} not found`,
+        );
+      }
+      if (collection.driverId !== driver.id) {
+        throw new ValidationError(
+          "Referenced collection belongs to a different driver",
+        );
+      }
+      collectionId = collection.id;
+    }
+
+    if (signedMinor < 0) {
+      const summary = await this.driverCodSummary(
+        actor.id,
+        merchantId,
+        driver.id,
+      );
+      if (summary.outstandingMinor + signedMinor < 0) {
+        throw new ValidationError(
+          `Adjustment of ${signedMinor} would drive the driver's ` +
+            `outstanding cash negative (currently ${summary.outstandingMinor})`,
+        );
+      }
+    }
+
+    const at = this.now();
+    const adjustment: CashAdjustment = {
+      id: this.idGen(),
+      merchantId,
+      driverId: driver.id,
+      kind: input.kind,
+      amountMinor: signedMinor,
+      magnitudeMinor,
+      reason,
+      note,
+      handoverId,
+      collectionId,
+      recordedBy: actor.id,
+      status: "approved",
+      at,
+    };
+    await this.repo.insertCashAdjustment(adjustment);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "cash_adjustment_recorded",
+      orderId: null,
+      driverId: driver.id,
+      amountMinor: signedMinor,
+      note: `${input.kind}: ${reason}`,
+      at,
+    });
+    return adjustment;
+  }
+
+  /**
+   * Reverses (part of) a recorded handover via a reversal cash
+   * adjustment (G-01). Omitting amountMinor reverses the full
+   * unreversed remainder. The original handover is never edited.
+   */
+  async reverseCodHandover(
+    actorId: string,
+    merchantId: string,
+    handoverId: string,
+    input: { amountMinor?: number; reason: string; note?: string | null },
+  ): Promise<CashAdjustment> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    const handover = await this.requireHandoverInMerchant(
+      merchantId,
+      handoverId,
+    );
+    const driver = await this.requireDriverInMerchant(
+      merchantId,
+      handover.driverId,
+    );
+    let amountMinor = input.amountMinor;
+    if (amountMinor === undefined) {
+      const prior = (
+        await this.repo.listCashAdjustmentsByDriver(merchantId, driver.id)
+      )
+        .filter(
+          (adjustment) =>
+            adjustment.kind === "reversal" &&
+            adjustment.handoverId === handover.id,
+        )
+        .reduce((sum, adjustment) => sum + adjustment.magnitudeMinor, 0);
+      amountMinor = handover.amountMinor - prior;
+      if (amountMinor <= 0) {
+        throw new ValidationError(
+          "Handover was already fully reversed",
+        );
+      }
+    }
+    return this.recordCashAdjustmentInternal(actor, merchantId, driver, {
+      kind: "reversal",
+      amountMinor,
+      reason: input.reason,
+      note: input.note,
+      handoverId: handover.id,
+    });
+  }
+
+  /** Cash adjustments; manager sees all, a driver only their own. */
+  async listCashAdjustments(
+    actorId: string,
+    merchantId: string,
+    driverId?: string,
+  ): Promise<CashAdjustment[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    if (actor.role === "driver") {
+      const driver = await this.repo.getDriverByUserId(actor.id);
+      if (!driver || (driverId !== undefined && driverId !== driver.id)) {
+        throw new ForbiddenError(
+          "Drivers can only read their own cash adjustments",
+        );
+      }
+      return this.repo.listCashAdjustmentsByDriver(merchantId, driver.id);
+    }
+    if (actor.role !== "merchant_manager") {
+      throw new ForbiddenError(
+        "Only a merchant manager can read cash adjustments",
+      );
+    }
+    if (driverId !== undefined) {
+      await this.requireDriverInMerchant(merchantId, driverId);
+      return this.repo.listCashAdjustmentsByDriver(merchantId, driverId);
+    }
+    return this.repo.listCashAdjustmentsByMerchant(merchantId);
+  }
+
+  // ---- customer debt (Wave 1, G-03) -----------------------------------
+
+  /** Debt position per partial collection of the merchant. */
+  private async customerDebtsInternal(
+    merchantId: string,
+  ): Promise<CustomerDebt[]> {
+    const collections =
+      await this.repo.listCodCollectionsByMerchant(merchantId);
+    const debtCollections =
+      await this.repo.listDebtCollectionsByMerchant(merchantId);
+    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
+    const orders = await this.repo.listOrdersByMerchant(merchantId);
+    const orderById = new Map(orders.map((order) => [order.id, order]));
+    return collections
+      .filter((collection) => collection.outstandingMinor > 0)
+      .map((collection) => {
+        const collected = debtCollections
+          .filter((entry) => entry.collectionId === collection.id)
+          .reduce((sum, entry) => sum + entry.amountMinor, 0);
+        const writtenOff = writeOffs
+          .filter((entry) => entry.collectionId === collection.id)
+          .reduce((sum, entry) => sum + entry.amountMinor, 0);
+        const order = orderById.get(collection.orderId);
+        return {
+          orderId: collection.orderId,
+          customerName: order?.customerName ?? "",
+          customerPhone: order?.customerPhone ?? "",
+          driverId: collection.driverId,
+          collectionId: collection.id,
+          expectedMinor: collection.expectedMinor,
+          collectedAtDeliveryMinor: collection.collectedMinor,
+          originalDebtMinor: collection.outstandingMinor,
+          debtCollectedMinor: collected,
+          writtenOffMinor: writtenOff,
+          outstandingMinor:
+            collection.outstandingMinor - collected - writtenOff,
+          at: collection.at,
+        };
+      });
+  }
+
+  /**
+   * Customer debts of the merchant (G-03). Manager/staff see all;
+   * a driver sees only debts from their own deliveries.
+   * onlyOutstanding (default true) hides settled/written-off debts.
+   */
+  async listCustomerDebts(
+    actorId: string,
+    merchantId: string,
+    options: { onlyOutstanding?: boolean } = {},
+  ): Promise<CustomerDebt[]> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    let debts = await this.customerDebtsInternal(merchantId);
+    if (actor.role === "driver") {
+      const driver = await this.repo.getDriverByUserId(actor.id);
+      debts = debts.filter((debt) => debt.driverId === driver?.id);
+    }
+    if (options.onlyOutstanding !== false) {
+      debts = debts.filter((debt) => debt.outstandingMinor > 0);
+    }
+    return debts;
+  }
+
+  /** One order's debt position, or null when it never had a debt. */
+  async getCustomerDebt(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+  ): Promise<CustomerDebt | null> {
+    const actor = await this.requireMerchantMember(actorId, merchantId);
+    const order = await this.requireOrderInMerchant(merchantId, orderId);
+    await this.requireOrderVisibility(actor, order);
+    const debts = await this.customerDebtsInternal(merchantId);
+    return debts.find((debt) => debt.orderId === orderId) ?? null;
+  }
+
+  private async requireOutstandingDebt(
+    merchantId: string,
+    orderId: string,
+    amountMinor: number,
+  ): Promise<CustomerDebt> {
+    if (
+      !Number.isInteger(amountMinor) ||
+      amountMinor <= 0 ||
+      amountMinor > LIMITS.codAmountMinor
+    ) {
+      throw new ValidationError(
+        `amountMinor must be a positive integer no greater than ${LIMITS.codAmountMinor} (minor units)`,
+      );
+    }
+    const debts = await this.customerDebtsInternal(merchantId);
+    const debt = debts.find(
+      (candidate) =>
+        candidate.orderId === orderId && candidate.outstandingMinor > 0,
+    );
+    if (!debt) {
+      throw new ValidationError(
+        "Order has no outstanding customer debt",
+      );
+    }
+    if (amountMinor > debt.outstandingMinor) {
+      throw new ValidationError(
+        `Amount ${amountMinor} exceeds the outstanding customer debt ` +
+          `of ${debt.outstandingMinor} minor units`,
+      );
+    }
+    return debt;
+  }
+
+  /**
+   * Records later collection of a partial-COD customer debt (G-03).
+   * A manager records both routes: collectedBy "driver" (driverId
+   * defaults to the delivering driver; must be active) puts the
+   * cash in that driver's hands, collectedBy "manager" settles
+   * directly to the merchant. Over-collection is rejected.
+   */
+  async recordDebtCollection(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    input: {
+      amountMinor: number;
+      collectedBy: "driver" | "manager";
+      driverId?: string | null;
+      note?: string | null;
+    },
+  ): Promise<DebtCollection> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    await this.requireOrderInMerchant(merchantId, orderId);
+    if (input.collectedBy !== "driver" && input.collectedBy !== "manager") {
+      throw new ValidationError(
+        `collectedBy must be "driver" or "manager"`,
+      );
+    }
+    const debt = await this.requireOutstandingDebt(
+      merchantId,
+      orderId,
+      input.amountMinor,
+    );
+    let driverId: string | null = null;
+    if (input.collectedBy === "driver") {
+      const driver = await this.requireDriverInMerchant(
+        merchantId,
+        input.driverId ?? debt.driverId,
+      );
+      if (!driver.active) {
+        throw new ValidationError("Driver is not active");
+      }
+      const driverUser = await this.repo.getUser(driver.userId);
+      if (!driverUser || !userActive(driverUser)) {
+        throw new ValidationError("Driver login is disabled");
+      }
+      driverId = driver.id;
+    } else if (input.driverId != null) {
+      throw new ValidationError(
+        "driverId only applies when collectedBy is \"driver\"",
+      );
+    }
+    const at = this.now();
+    const collection: DebtCollection = {
+      id: this.idGen(),
+      merchantId,
+      orderId,
+      collectionId: debt.collectionId,
+      collectedBy: input.collectedBy,
+      driverId,
+      recordedBy: actor.id,
+      amountMinor: input.amountMinor,
+      note: optionalText(input.note, "note", LIMITS.note),
+      at,
+    };
+    await this.repo.insertDebtCollection(collection);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "debt_collected",
+      orderId,
+      driverId: driverId ?? debt.driverId,
+      amountMinor: input.amountMinor,
+      note:
+        input.collectedBy === "driver"
+          ? "Customer debt collected by driver"
+          : "Customer debt paid directly to merchant",
+      at,
+    });
+    return collection;
+  }
+
+  /**
+   * Writes off (part of) a customer debt with a required reason
+   * (G-03). Manager only; append-only; never beyond the debt.
+   */
+  async writeOffCustomerDebt(
+    actorId: string,
+    merchantId: string,
+    orderId: string,
+    input: { amountMinor: number; reason: string },
+  ): Promise<DebtWriteOff> {
+    const actor = await this.requireMerchantManager(actorId, merchantId);
+    await this.requireOrderInMerchant(merchantId, orderId);
+    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    const debt = await this.requireOutstandingDebt(
+      merchantId,
+      orderId,
+      input.amountMinor,
+    );
+    const at = this.now();
+    const writeOff: DebtWriteOff = {
+      id: this.idGen(),
+      merchantId,
+      orderId,
+      collectionId: debt.collectionId,
+      amountMinor: input.amountMinor,
+      reason,
+      recordedBy: actor.id,
+      at,
+    };
+    await this.repo.insertDebtWriteOff(writeOff);
+    await this.recordAudit({
+      merchantId,
+      actorId: actor.id,
+      action: "debt_written_off",
+      orderId,
+      driverId: debt.driverId,
+      amountMinor: input.amountMinor,
+      note: reason,
+      at,
+    });
+    return writeOff;
   }
 
   /**
@@ -1573,11 +3473,31 @@ export class LogisticsService {
     actorId: string,
     merchantId: string,
     orderId: string,
-    input: { reason: string; conditionNote?: string | null },
+    input: {
+      /** Legacy free-text reason; still accepted (see G-10 shim). */
+      reason?: string;
+      /** Canonical reason code (G-10); preferred for new callers. */
+      reasonCode?: OrderReasonCode;
+      note?: string | null;
+      conditionNote?: string | null;
+    },
   ): Promise<OrderReturn> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     const order = await this.requireOrderInMerchant(merchantId, orderId);
-    const reason = requireText(input.reason, "reason", LIMITS.reason);
+    // Structured callers (reasonCode/note given, or no legacy
+    // reason) must supply a valid code; a legacy free-text reason
+    // alone records code "other" with the text preserved.
+    const structured =
+      input.reasonCode !== undefined ||
+      input.note !== undefined ||
+      input.reason === undefined;
+    const { reasonCode, note } = this.resolveOutcomeReason(
+      "returned",
+      structured
+        ? { reasonCode: input.reasonCode, note: input.note ?? input.reason }
+        : requireText(input.reason, "reason", LIMITS.reason),
+    );
+    const reason = note ?? reasonCode ?? "unspecified";
     assertTransition(order.status, "returned");
     await this.requireStatusActor(actor, order, "returned");
     const from = order.status;
@@ -1585,13 +3505,23 @@ export class LogisticsService {
     order.status = "returned";
     order.updatedAt = at;
     await this.repo.updateOrder(order);
-    await this.recordEvent(order, from, "returned", actor.id, reason, at);
+    await this.recordEvent(
+      order,
+      from,
+      "returned",
+      actor.id,
+      note,
+      at,
+      {},
+      reasonCode,
+    );
     return this.createReturnRecord(
       order,
       actor.id,
       reason,
       optionalText(input.conditionNote, "conditionNote", LIMITS.conditionNote),
       at,
+      reasonCode,
     );
   }
 
@@ -1689,13 +3619,20 @@ export class LogisticsService {
   }
 
   /**
-   * Daily closing report for one merchant and date (YYYY-MM-DD, UTC).
+   * Daily closing report for one merchant and date (YYYY-MM-DD in the
+   * merchant's timezone, G-14).
    * Manager/staff only; drivers never see merchant-wide numbers.
    */
+  /** Today's calendar date in the merchant's timezone (G-14). */
+  async merchantLocalToday(merchantId: string): Promise<string> {
+    const merchant = await this.requireMerchant(merchantId);
+    return localDateOf(this.now(), merchantTimezone(merchant));
+  }
+
   async dailyReport(
     actorId: string,
     merchantId: string,
-    date: string,
+    date?: string,
   ): Promise<DailyReport> {
     const actor = await this.requireMerchantMember(actorId, merchantId);
     if (actor.role !== "merchant_manager" && actor.role !== "merchant_staff") {
@@ -1704,82 +3641,273 @@ export class LogisticsService {
     return this.dailyReportInternal(merchantId, date);
   }
 
-  private async dailyReportInternal(
+  /**
+   * Shared report aggregates for a [startMs, endMs) UTC window that
+   * represents whole local days in the merchant's timezone (G-14).
+   * Money semantics are documented on DailyReport.
+   */
+  private async reportAggregates(
     merchantId: string,
-    date: string,
-  ): Promise<DailyReport> {
-    if (!isRealCalendarDate(date)) {
-      throw new ValidationError("date must be a real YYYY-MM-DD date");
-    }
-    const onDate = (iso: string) => iso.slice(0, 10) === date;
-    const throughDate = (iso: string) => iso.slice(0, 10) <= date;
+    startMs: number,
+    endMs: number,
+  ) {
+    const inWindow = (iso: string) => {
+      const ms = Date.parse(iso);
+      return ms >= startMs && ms < endMs;
+    };
+    const throughWindow = (iso: string) => Date.parse(iso) < endMs;
+    const sum = <T,>(rows: T[], pick: (row: T) => number) =>
+      rows.reduce((total, row) => total + pick(row), 0);
 
     const orders = await this.repo.listOrdersByMerchant(merchantId);
     const events = await this.repo.listOrderEventsByMerchant(merchantId);
     const collections =
       await this.repo.listCodCollectionsByMerchant(merchantId);
     const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const adjustments =
+      await this.repo.listCashAdjustmentsByMerchant(merchantId);
+    const debtCollections =
+      await this.repo.listDebtCollectionsByMerchant(merchantId);
+    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
     const returns = await this.repo.listOrderReturnsByMerchant(merchantId);
     const drivers = await this.repo.listDriversByMerchant(merchantId);
 
-    const distinctOrdersReaching = (status: OrderStatus) =>
+    const outcomeIds = (status: OrderStatus) =>
       new Set(
         events
-          .filter((event) => event.toStatus === status && onDate(event.at))
+          .filter((event) => event.toStatus === status && inWindow(event.at))
           .map((event) => event.orderId),
       );
-    const deliveredIds = distinctOrdersReaching("delivered");
-    const delivered = deliveredIds.size;
-    const failed = distinctOrdersReaching("failed").size;
-    const returned = distinctOrdersReaching("returned").size;
-    const cancelled = distinctOrdersReaching("cancelled").size;
-    const outcomes = delivered + failed + returned;
+    // Per-driver attribution by event actor (G-14): the driver whose
+    // user performed the transition, never the current assignee.
+    const driverIdByUserId = new Map(
+      drivers.map((driver) => [driver.userId, driver.id]),
+    );
+    const actorOutcomeIds = (status: OrderStatus, driverId: string) =>
+      new Set(
+        events
+          .filter(
+            (event) =>
+              event.toStatus === status &&
+              inWindow(event.at) &&
+              driverIdByUserId.get(event.actorId) === driverId,
+          )
+          .map((event) => event.orderId),
+      );
 
-    const codCollectedMinor = collections
-      .filter((collection) => onDate(collection.at))
-      .reduce((sum, collection) => sum + collection.collectedMinor, 0);
-    const codHandedOverMinor = handovers
-      .filter((handover) => onDate(handover.at))
-      .reduce((sum, handover) => sum + handover.amountMinor, 0);
+    const debtByDriver = debtCollections.filter(
+      (entry) => entry.collectedBy === "driver",
+    );
+    const debtDirect = debtCollections.filter(
+      (entry) => entry.collectedBy === "manager",
+    );
+    const codCollectedMinor =
+      sum(
+        collections.filter((c) => inWindow(c.at)),
+        (c) => c.collectedMinor,
+      ) +
+      sum(
+        debtByDriver.filter((c) => inWindow(c.at)),
+        (c) => c.amountMinor,
+      );
+    const codHandedOverMinor = sum(
+      handovers.filter((h) => inWindow(h.at)),
+      (h) => h.amountMinor,
+    );
+    const codAdjustmentsMinor = sum(
+      adjustments.filter((a) => inWindow(a.at)),
+      (a) => a.amountMinor,
+    );
     const codOutstandingMinor =
-      collections
-        .filter((collection) => throughDate(collection.at))
-        .reduce((sum, collection) => sum + collection.collectedMinor, 0) -
-      handovers
-        .filter((handover) => throughDate(handover.at))
-        .reduce((sum, handover) => sum + handover.amountMinor, 0);
+      sum(
+        collections.filter((c) => throughWindow(c.at)),
+        (c) => c.collectedMinor,
+      ) +
+      sum(
+        debtByDriver.filter((c) => throughWindow(c.at)),
+        (c) => c.amountMinor,
+      ) -
+      sum(
+        handovers.filter((h) => throughWindow(h.at)),
+        (h) => h.amountMinor,
+      ) +
+      sum(
+        adjustments.filter((a) => throughWindow(a.at)),
+        (a) => a.amountMinor,
+      );
+    const customerDebtOutstandingMinor =
+      sum(
+        collections.filter((c) => throughWindow(c.at)),
+        (c) => c.outstandingMinor,
+      ) -
+      sum(
+        debtCollections.filter((c) => throughWindow(c.at)),
+        (c) => c.amountMinor,
+      ) -
+      sum(
+        writeOffs.filter((w) => throughWindow(w.at)),
+        (w) => w.amountMinor,
+      );
+    // Currently disputed handovers recorded up to the window end.
+    const disputed = handovers.filter(
+      (handover) =>
+        throughWindow(handover.at) &&
+        handoverAckStatus(handover) === "disputed",
+    );
+    // Pending as of window end, using receipt timestamps (G-14):
+    // a return confirmed after the window was still pending then.
+    const pendingReturns = returns.filter((orderReturn) => {
+      if (!throughWindow(orderReturn.createdAt)) return false;
+      if (orderReturn.receivedBackAt) {
+        return Date.parse(orderReturn.receivedBackAt) >= endMs;
+      }
+      return orderReturn.status === "pending";
+    }).length;
 
-    const orderById = new Map(orders.map((order) => [order.id, order]));
-    const driverStats: DriverDailyStats[] = drivers.map((driver) => ({
-      driverId: driver.id,
-      driverName: driver.name,
-      deliveredCount: [...deliveredIds].filter(
-        (orderId) => orderById.get(orderId)?.driverId === driver.id,
-      ).length,
-      collectedMinor: collections
-        .filter(
-          (collection) =>
-            collection.driverId === driver.id && onDate(collection.at),
-        )
-        .reduce((sum, collection) => sum + collection.collectedMinor, 0),
-    }));
+    const driverMoney = (driverId: string) => ({
+      collectedMinor:
+        sum(
+          collections.filter(
+            (c) => c.driverId === driverId && inWindow(c.at),
+          ),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter(
+            (c) => c.driverId === driverId && inWindow(c.at),
+          ),
+          (c) => c.amountMinor,
+        ),
+      handedOverMinor: sum(
+        handovers.filter((h) => h.driverId === driverId && inWindow(h.at)),
+        (h) => h.amountMinor,
+      ),
+      adjustmentsMinor: sum(
+        adjustments.filter(
+          (a) => a.driverId === driverId && inWindow(a.at),
+        ),
+        (a) => a.amountMinor,
+      ),
+      disputedHandovers: disputed.filter((h) => h.driverId === driverId)
+        .length,
+      outstandingMinor:
+        sum(
+          collections.filter(
+            (c) => c.driverId === driverId && throughWindow(c.at),
+          ),
+          (c) => c.collectedMinor,
+        ) +
+        sum(
+          debtByDriver.filter(
+            (c) => c.driverId === driverId && throughWindow(c.at),
+          ),
+          (c) => c.amountMinor,
+        ) -
+        sum(
+          handovers.filter(
+            (h) => h.driverId === driverId && throughWindow(h.at),
+          ),
+          (h) => h.amountMinor,
+        ) +
+        sum(
+          adjustments.filter(
+            (a) => a.driverId === driverId && throughWindow(a.at),
+          ),
+          (a) => a.amountMinor,
+        ),
+    });
 
+    return {
+      orders,
+      events,
+      drivers,
+      inWindow,
+      deliveredIds: outcomeIds("delivered"),
+      failedIds: outcomeIds("failed"),
+      returnedIds: outcomeIds("returned"),
+      cancelledIds: outcomeIds("cancelled"),
+      actorOutcomeIds,
+      codCollectedMinor,
+      codHandedOverMinor,
+      codAdjustmentsMinor,
+      codOutstandingMinor,
+      debtCollectedMinor: sum(
+        debtCollections.filter((c) => inWindow(c.at)),
+        (c) => c.amountMinor,
+      ),
+      debtCollectedByDriverMinor: sum(
+        debtByDriver.filter((c) => inWindow(c.at)),
+        (c) => c.amountMinor,
+      ),
+      debtCollectedDirectMinor: sum(
+        debtDirect.filter((c) => inWindow(c.at)),
+        (c) => c.amountMinor,
+      ),
+      debtWrittenOffMinor: sum(
+        writeOffs.filter((w) => inWindow(w.at)),
+        (w) => w.amountMinor,
+      ),
+      customerDebtOutstandingMinor,
+      disputedHandovers: disputed.length,
+      disputedHandoverMinor: sum(disputed, (h) => h.amountMinor),
+      pendingReturns,
+      driverMoney,
+    };
+  }
+
+  private async dailyReportInternal(
+    merchantId: string,
+    dateInput?: string,
+  ): Promise<DailyReport> {
+    const merchant = await this.requireMerchant(merchantId);
+    const timezone = merchantTimezone(merchant);
+    // Default: merchant-local today, never UTC today (G-14).
+    const date = dateInput ?? localDateOf(this.now(), timezone);
+    if (!isRealCalendarDate(date)) {
+      throw new ValidationError("date must be a real YYYY-MM-DD date");
+    }
+    const startMs = zonedMidnightUtcMs(date, timezone);
+    const endMs = zonedMidnightUtcMs(addDaysToDateString(date, 1), timezone);
+    const agg = await this.reportAggregates(merchantId, startMs, endMs);
+    const delivered = agg.deliveredIds.size;
+    const failed = agg.failedIds.size;
+    const returned = agg.returnedIds.size;
+    const outcomes = delivered + failed + returned;
     return {
       merchantId,
       date,
-      ordersCreated: orders.filter((order) => onDate(order.createdAt)).length,
+      timezone,
+      ordersCreated: agg.orders.filter((order) =>
+        agg.inWindow(order.createdAt),
+      ).length,
       delivered,
       failed,
       returned,
-      cancelled,
+      cancelled: agg.cancelledIds.size,
       deliverySuccessRate: outcomes === 0 ? 0 : delivered / outcomes,
-      codCollectedMinor,
-      codHandedOverMinor,
-      codOutstandingMinor,
-      pendingReturns: returns.filter(
-        (orderReturn) => orderReturn.status === "pending",
-      ).length,
-      drivers: driverStats,
+      codCollectedMinor: agg.codCollectedMinor,
+      codHandedOverMinor: agg.codHandedOverMinor,
+      codAdjustmentsMinor: agg.codAdjustmentsMinor,
+      codOutstandingMinor: agg.codOutstandingMinor,
+      debtCollectedMinor: agg.debtCollectedMinor,
+      debtCollectedByDriverMinor: agg.debtCollectedByDriverMinor,
+      debtCollectedDirectMinor: agg.debtCollectedDirectMinor,
+      debtWrittenOffMinor: agg.debtWrittenOffMinor,
+      customerDebtOutstandingMinor: agg.customerDebtOutstandingMinor,
+      disputedHandovers: agg.disputedHandovers,
+      disputedHandoverMinor: agg.disputedHandoverMinor,
+      pendingReturns: agg.pendingReturns,
+      drivers: agg.drivers.map((driver) => {
+        const money = agg.driverMoney(driver.id);
+        return {
+          driverId: driver.id,
+          driverName: driver.name,
+          deliveredCount: agg.actorOutcomeIds("delivered", driver.id).size,
+          collectedMinor: money.collectedMinor,
+          adjustmentsMinor: money.adjustmentsMinor,
+          disputedHandovers: money.disputedHandovers,
+        };
+      }),
     };
   }
 
@@ -1787,9 +3915,10 @@ export class LogisticsService {
   // ---- pilot metrics, export, import (phase E) -------------------------
 
   /**
-   * Weekly pilot metrics for the 7-day UTC window starting weekStart.
-   * Merchant manager or platform admin only (staff/drivers excluded:
-   * this is the owner-level review number set).
+   * Weekly pilot metrics for the 7 local days starting weekStart in
+   * the merchant's timezone (G-14). Merchant manager or platform
+   * admin only (staff/drivers excluded: this is the owner-level
+   * review number set).
    */
   async weeklyReport(
     actorId: string,
@@ -1800,44 +3929,26 @@ export class LogisticsService {
     if (!isRealCalendarDate(weekStart)) {
       throw new ValidationError("weekStart must be a real YYYY-MM-DD date");
     }
-    const startMs = Date.parse(`${weekStart}T00:00:00.000Z`);
-    const endMs = startMs + 7 * 24 * 60 * 60 * 1000;
-    const weekEnd = new Date(endMs - 24 * 60 * 60 * 1000)
-      .toISOString()
-      .slice(0, 10);
-    const inWindow = (iso: string) => {
-      const ms = Date.parse(iso);
-      return ms >= startMs && ms < endMs;
-    };
-    const throughWindow = (iso: string) => Date.parse(iso) < endMs;
-
-    const orders = await this.repo.listOrdersByMerchant(merchantId);
-    const events = await this.repo.listOrderEventsByMerchant(merchantId);
-    const collections =
-      await this.repo.listCodCollectionsByMerchant(merchantId);
-    const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
-    const returns = await this.repo.listOrderReturnsByMerchant(merchantId);
-    const drivers = await this.repo.listDriversByMerchant(merchantId);
-    const orderById = new Map(orders.map((order) => [order.id, order]));
-
-    const outcomeIds = (status: OrderStatus) =>
-      new Set(
-        events
-          .filter((event) => event.toStatus === status && inWindow(event.at))
-          .map((event) => event.orderId),
-      );
-    const deliveredIds = outcomeIds("delivered");
-    const failedIds = outcomeIds("failed");
-    const returnedIds = outcomeIds("returned");
-    const cancelledIds = outcomeIds("cancelled");
-    const outcomes = deliveredIds.size + failedIds.size + returnedIds.size;
+    const merchant = await this.requireMerchant(merchantId);
+    const timezone = merchantTimezone(merchant);
+    const weekEnd = addDaysToDateString(weekStart, 6);
+    const startMs = zonedMidnightUtcMs(weekStart, timezone);
+    const endMs = zonedMidnightUtcMs(
+      addDaysToDateString(weekStart, 7),
+      timezone,
+    );
+    const agg = await this.reportAggregates(merchantId, startMs, endMs);
+    const { events, inWindow } = agg;
+    const orderById = new Map(agg.orders.map((order) => [order.id, order]));
+    const outcomes =
+      agg.deliveredIds.size + agg.failedIds.size + agg.returnedIds.size;
 
     // Delivery durations for orders delivered in the window. The
     // assigned leg starts at the last assignment before delivery
     // (reassignment restarts the leg the delivering driver owned).
     const assignedMinutes: number[] = [];
     const createdMinutes: number[] = [];
-    for (const orderId of deliveredIds) {
+    for (const orderId of agg.deliveredIds) {
       const order = orderById.get(orderId);
       const deliveredEvent = events
         .filter(
@@ -1865,30 +3976,10 @@ export class LogisticsService {
       }
     }
 
-    const sumMinor = <T,>(
-      rows: T[],
-      pick: (row: T) => number,
-      when: (row: T) => boolean,
-    ) => rows.filter(when).reduce((sum, row) => sum + pick(row), 0);
-    const codCollectedMinor = sumMinor(
-      collections,
-      (c) => c.collectedMinor,
-      (c) => inWindow(c.at),
-    );
-    const codHandedOverMinor = sumMinor(
-      handovers,
-      (h) => h.amountMinor,
-      (h) => inWindow(h.at),
-    );
-    const codOutstandingMinor =
-      sumMinor(collections, (c) => c.collectedMinor, (c) =>
-        throughWindow(c.at),
-      ) -
-      sumMinor(handovers, (h) => h.amountMinor, (h) => throughWindow(h.at));
-
-    // Failure reasons: last failed event per failed order in window.
+    // Failure reasons: last failed event per failed order in window;
+    // note wins, then canonical code, then "unspecified" (legacy).
     const reasonCounts = new Map<string, number>();
-    for (const orderId of failedIds) {
+    for (const orderId of agg.failedIds) {
       const lastFailed = events
         .filter(
           (event) =>
@@ -1897,71 +3988,58 @@ export class LogisticsService {
             inWindow(event.at),
         )
         .sort((a, b) => b.at.localeCompare(a.at))[0];
-      const reason = lastFailed?.note?.trim() || "unspecified";
+      const reason =
+        lastFailed?.note?.trim() || lastFailed?.reasonCode || "unspecified";
       reasonCounts.set(reason, (reasonCounts.get(reason) ?? 0) + 1);
     }
     const failureReasons = [...reasonCounts.entries()]
       .map(([reason, count]) => ({ reason, count }))
       .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
 
-    const countForDriver = (ids: Set<string>, driverId: string) =>
-      [...ids].filter((orderId) => orderById.get(orderId)?.driverId === driverId)
-        .length;
-    const driverStats: DriverWeeklyStats[] = drivers.map((driver) => {
-      const collected = sumMinor(
-        collections,
-        (c) => c.collectedMinor,
-        (c) => c.driverId === driver.id && inWindow(c.at),
-      );
-      const handed = sumMinor(
-        handovers,
-        (h) => h.amountMinor,
-        (h) => h.driverId === driver.id && inWindow(h.at),
-      );
-      const outstanding =
-        sumMinor(
-          collections,
-          (c) => c.collectedMinor,
-          (c) => c.driverId === driver.id && throughWindow(c.at),
-        ) -
-        sumMinor(
-          handovers,
-          (h) => h.amountMinor,
-          (h) => h.driverId === driver.id && throughWindow(h.at),
-        );
-      return {
-        driverId: driver.id,
-        driverName: driver.name,
-        delivered: countForDriver(deliveredIds, driver.id),
-        failed: countForDriver(failedIds, driver.id),
-        returned: countForDriver(returnedIds, driver.id),
-        codCollectedMinor: collected,
-        codHandedOverMinor: handed,
-        codOutstandingMinor: outstanding,
-      };
-    });
-
     return {
       merchantId,
       weekStart,
       weekEnd,
-      ordersCreated: orders.filter((order) => inWindow(order.createdAt))
-        .length,
-      delivered: deliveredIds.size,
-      failed: failedIds.size,
-      returned: returnedIds.size,
-      cancelled: cancelledIds.size,
-      deliverySuccessRate: outcomes === 0 ? 0 : deliveredIds.size / outcomes,
+      timezone,
+      ordersCreated: agg.orders.filter((order) =>
+        inWindow(order.createdAt),
+      ).length,
+      delivered: agg.deliveredIds.size,
+      failed: agg.failedIds.size,
+      returned: agg.returnedIds.size,
+      cancelled: agg.cancelledIds.size,
+      deliverySuccessRate:
+        outcomes === 0 ? 0 : agg.deliveredIds.size / outcomes,
       medianAssignedToDeliveredMinutes: median(assignedMinutes),
       medianCreatedToDeliveredMinutes: median(createdMinutes),
-      codCollectedMinor,
-      codHandedOverMinor,
-      codOutstandingMinor,
-      pendingReturns: returns.filter(
-        (orderReturn) => orderReturn.status === "pending",
-      ).length,
+      codCollectedMinor: agg.codCollectedMinor,
+      codHandedOverMinor: agg.codHandedOverMinor,
+      codAdjustmentsMinor: agg.codAdjustmentsMinor,
+      codOutstandingMinor: agg.codOutstandingMinor,
+      debtCollectedMinor: agg.debtCollectedMinor,
+      debtCollectedByDriverMinor: agg.debtCollectedByDriverMinor,
+      debtCollectedDirectMinor: agg.debtCollectedDirectMinor,
+      debtWrittenOffMinor: agg.debtWrittenOffMinor,
+      customerDebtOutstandingMinor: agg.customerDebtOutstandingMinor,
+      disputedHandovers: agg.disputedHandovers,
+      disputedHandoverMinor: agg.disputedHandoverMinor,
+      pendingReturns: agg.pendingReturns,
       failureReasons,
-      drivers: driverStats,
+      drivers: agg.drivers.map((driver) => {
+        const money = agg.driverMoney(driver.id);
+        return {
+          driverId: driver.id,
+          driverName: driver.name,
+          delivered: agg.actorOutcomeIds("delivered", driver.id).size,
+          failed: agg.actorOutcomeIds("failed", driver.id).size,
+          returned: agg.actorOutcomeIds("returned", driver.id).size,
+          codCollectedMinor: money.collectedMinor,
+          codHandedOverMinor: money.handedOverMinor,
+          adjustmentsMinor: money.adjustmentsMinor,
+          disputedHandovers: money.disputedHandovers,
+          codOutstandingMinor: money.outstandingMinor,
+        };
+      }),
     };
   }
 
@@ -2012,6 +4090,11 @@ export class LogisticsService {
     const collections =
       await this.repo.listCodCollectionsByMerchant(merchantId);
     const handovers = await this.repo.listCodHandoversByMerchant(merchantId);
+    const adjustments =
+      await this.repo.listCashAdjustmentsByMerchant(merchantId);
+    const debtCollections =
+      await this.repo.listDebtCollectionsByMerchant(merchantId);
+    const writeOffs = await this.repo.listDebtWriteOffsByMerchant(merchantId);
     const drivers = await this.repo.listDriversByMerchant(merchantId);
     const driverName = new Map(drivers.map((d) => [d.id, d.name]));
     const rows: SettlementExportRow[] = [
@@ -2042,6 +4125,50 @@ export class LogisticsService {
         partial: null,
         amountMinor: h.amountMinor,
         note: h.note,
+      })),
+      ...adjustments.map((a) => ({
+        recordType: "adjustment" as const,
+        id: a.id,
+        at: a.at,
+        driverId: a.driverId,
+        driverName: driverName.get(a.driverId) ?? null,
+        orderId: null,
+        expectedMinor: null,
+        collectedMinor: null,
+        outstandingMinor: null,
+        partial: null,
+        amountMinor: a.amountMinor,
+        note: `${a.kind}: ${a.reason}`,
+      })),
+      ...debtCollections.map((c) => ({
+        recordType: "debt_collection" as const,
+        id: c.id,
+        at: c.at,
+        driverId: c.driverId,
+        driverName: c.driverId
+          ? (driverName.get(c.driverId) ?? null)
+          : null,
+        orderId: c.orderId,
+        expectedMinor: null,
+        collectedMinor: c.amountMinor,
+        outstandingMinor: null,
+        partial: null,
+        amountMinor: c.amountMinor,
+        note: c.note,
+      })),
+      ...writeOffs.map((w) => ({
+        recordType: "debt_write_off" as const,
+        id: w.id,
+        at: w.at,
+        driverId: null,
+        driverName: null,
+        orderId: w.orderId,
+        expectedMinor: null,
+        collectedMinor: null,
+        outstandingMinor: null,
+        partial: null,
+        amountMinor: w.amountMinor,
+        note: w.reason,
       })),
     ];
     return rows.sort((a, b) => a.at.localeCompare(b.at));
@@ -2211,11 +4338,18 @@ export class LogisticsService {
     }
     // Whole import must fit the plan's remaining monthly orders.
     await this.enforceOrderCreationAllowed(actor, merchantId, inputs.length);
-    const orderIds: string[] = [];
-    for (const input of inputs) {
-      const order = await this.createOrderInternal(actor, merchantId, input);
-      orderIds.push(order.id);
-    }
+    // G-05: execution is one transaction. Validation above cannot
+    // see storage failures or races (e.g. an externalRef inserted
+    // after validation); if any row fails while creating, every
+    // order/event/notification of this import rolls back.
+    const orderIds = await this.repo.transaction(async () => {
+      const ids: string[] = [];
+      for (const input of inputs) {
+        const order = await this.createOrderInternal(actor, merchantId, input);
+        ids.push(order.id);
+      }
+      return ids;
+    });
     return { imported: orderIds.length, orderIds };
   }
 
@@ -2260,6 +4394,7 @@ export class LogisticsService {
     reason: string,
     conditionNote: string | null,
     at: string,
+    reasonCode: OrderReasonCode | null = null,
   ): Promise<OrderReturn> {
     const orderReturn: OrderReturn = {
       id: this.idGen(),
@@ -2268,6 +4403,7 @@ export class LogisticsService {
       driverId: order.driverId,
       reportedBy,
       reason,
+      reasonCode,
       conditionNote,
       status: "pending",
       createdAt: at,
@@ -2322,9 +4458,13 @@ export class LogisticsService {
       createdAt: at,
       updatedAt: at,
     }));
-    for (const plan of plans) {
-      await this.repo.insertPlan(plan);
-    }
+    // Seeding is all-or-nothing: a partial catalogue would be
+    // mistaken for a complete one on the next call (G-02).
+    await this.repo.transaction(async () => {
+      for (const plan of plans) {
+        await this.repo.insertPlan(plan);
+      }
+    });
     return plans;
   }
 
@@ -2470,6 +4610,7 @@ export class LogisticsService {
     merchantName: string;
     managerName: string;
     email: string;
+    timezone?: string;
   }): Promise<SignupResult> {
     const merchantName = requireText(
       input.merchantName,
@@ -2482,6 +4623,7 @@ export class LogisticsService {
       LIMITS.name,
     );
     const email = requireEmail(input.email);
+    const timezone = requireTimezone(input.timezone);
     await this.requireEmailAvailable(email);
     const plan = await this.defaultPlan();
     const at = this.now();
@@ -2489,6 +4631,7 @@ export class LogisticsService {
       id: this.idGen(),
       name: merchantName,
       createdAt: at,
+      timezone,
       status: "active",
       suspendedAt: null,
       suspensionReason: null,
@@ -2499,7 +4642,6 @@ export class LogisticsService {
         merchantOutcomeAlerts: true,
       },
     };
-    await this.repo.insertMerchant(merchant);
     const manager: User = {
       id: this.idGen(),
       merchantId: merchant.id,
@@ -2507,9 +4649,11 @@ export class LogisticsService {
       email,
       role: "merchant_manager",
       emailVerified: false,
+      active: true,
+      disabledAt: null,
+      disabledReason: null,
       createdAt: at,
     };
-    await this.repo.insertUser(manager);
     const trialEndsAt = addDays(at, this.trialDays);
     const subscription: Subscription = {
       id: this.idGen(),
@@ -2524,7 +4668,14 @@ export class LogisticsService {
       createdAt: at,
       updatedAt: at,
     };
-    await this.repo.insertSubscription(subscription);
+    // Merchant + manager + trial subscription commit together
+    // (G-02): no merchant without a manager, no manager without a
+    // subscription, on any mid-flow failure.
+    await this.repo.transaction(async () => {
+      await this.repo.insertMerchant(merchant);
+      await this.repo.insertUser(manager);
+      await this.repo.insertSubscription(subscription);
+    });
     return { merchant, manager, subscription };
   }
 
@@ -2569,9 +4720,20 @@ export class LogisticsService {
   /**
    * Persists lazy transitions for one merchant and generates the
    * invoice for each newly-started unpaid period. Called from
-   * serialized mutating paths and the admin sweep only.
+   * serialized mutating paths and the admin sweep only. Runs in
+   * its own transaction (G-02) — joining an outer one when the
+   * caller already opened it — so period roll + invoices commit
+   * together per merchant, including during the sweep.
    */
   private async refreshSubscription(
+    merchantId: string,
+  ): Promise<Subscription | null> {
+    return this.repo.transaction(() =>
+      this.refreshSubscriptionInternal(merchantId),
+    );
+  }
+
+  private async refreshSubscriptionInternal(
     merchantId: string,
   ): Promise<Subscription | null> {
     const stored = await this.repo.getSubscriptionByMerchant(merchantId);
@@ -2670,9 +4832,12 @@ export class LogisticsService {
           Date.parse(order.createdAt) < Date.parse(periodEnd),
       ).length,
       activeDrivers: drivers.filter((driver) => driver.active).length,
+      // Disabled users do not consume a seat (G-11).
       staffSeats: users.filter(
         (user) =>
-          user.role === "merchant_manager" || user.role === "merchant_staff",
+          (user.role === "merchant_manager" ||
+            user.role === "merchant_staff") &&
+          userActive(user),
       ).length,
     };
   }
@@ -3331,22 +5496,26 @@ export class LogisticsService {
     ) {
       throw new ValidationError("Invoice period end must be after start");
     }
-    const invoice = await this.createInvoiceInternal(subscription, {
-      periodStart,
-      periodEnd,
-      status: input.draft ? "draft" : "issued",
+    // Invoice + audit commit together (G-02); the refresh above
+    // already committed as its own system transition.
+    return this.repo.transaction(async () => {
+      const invoice = await this.createInvoiceInternal(subscription, {
+        periodStart,
+        periodEnd,
+        status: input.draft ? "draft" : "issued",
+      });
+      await this.recordAudit({
+        merchantId,
+        actorId: actor.id,
+        action: "invoice_generated",
+        orderId: null,
+        driverId: null,
+        amountMinor: invoice.totalMinor,
+        note: invoice.number,
+        at: this.now(),
+      });
+      return invoice;
     });
-    await this.recordAudit({
-      merchantId,
-      actorId: actor.id,
-      action: "invoice_generated",
-      orderId: null,
-      driverId: null,
-      amountMinor: invoice.totalMinor,
-      note: invoice.number,
-      at: this.now(),
-    });
-    return invoice;
   }
 
   async issueInvoice(actorId: string, invoiceId: string): Promise<Invoice> {
@@ -3516,6 +5685,7 @@ export class LogisticsService {
     merchant: Merchant;
     profile: MerchantProfile;
     notificationPreferences: MerchantNotificationPreferences;
+    timezone: string;
   }> {
     const actor = await this.requireActor(actorId);
     const merchant = await this.requireMerchant(merchantId);
@@ -3529,6 +5699,7 @@ export class LogisticsService {
       merchant,
       profile: merchantProfile(merchant),
       notificationPreferences: merchantNotificationPreferences(merchant),
+      timezone: merchantTimezone(merchant),
     };
   }
 
@@ -3542,6 +5713,8 @@ export class LogisticsService {
       city?: string | null;
       logoUrl?: string | null;
       notificationPreferences?: Partial<MerchantNotificationPreferences>;
+      /** IANA timezone for report days (G-14). */
+      timezone?: string;
     },
   ): Promise<Merchant> {
     await this.requireMerchantManager(actorId, merchantId);
@@ -3582,6 +5755,10 @@ export class LogisticsService {
         input.name === undefined
           ? merchant.name
           : requireText(input.name, "name", LIMITS.merchantName),
+      timezone:
+        input.timezone === undefined
+          ? merchantTimezone(merchant)
+          : requireTimezone(input.timezone),
       profile,
       notificationPreferences: prefs,
     };
@@ -3732,10 +5909,12 @@ export class LogisticsService {
     // Plan limits apply; the email-verification gate does not (the
     // key was issued by the merchant's manager from the dashboard).
     await this.enforcePlanLimit(apiKey.merchantId, "orders", 1);
-    return this.createOrderInternal(
-      { id: `api-key:${apiKey.id}` },
-      apiKey.merchantId,
-      input,
+    return this.repo.transaction(() =>
+      this.createOrderInternal(
+        { id: `api-key:${apiKey.id}` },
+        apiKey.merchantId,
+        input,
+      ),
     );
   }
 
@@ -3757,7 +5936,7 @@ export class LogisticsService {
     return this.requireOrderByExternalRef(apiKey.merchantId, externalRef);
   }
 
-  async apiDailyReport(apiKey: ApiKey, date: string): Promise<DailyReport> {
+  async apiDailyReport(apiKey: ApiKey, date?: string): Promise<DailyReport> {
     await this.requireMerchantForApiKey(apiKey.merchantId);
     return this.dailyReportInternal(apiKey.merchantId, date);
   }
@@ -4165,6 +6344,11 @@ export class LogisticsService {
     if (!actor) {
       throw new NotFoundError(`User ${actorId} not found`);
     }
+    // Disabled users cannot act at all (G-11). Login/session
+    // refusal is the API layer's half of this rule.
+    if (!userActive(actor)) {
+      throw new ForbiddenError("User is disabled");
+    }
     return actor;
   }
 
@@ -4282,6 +6466,9 @@ export class LogisticsService {
         "Only the assigned driver can advance delivery status",
       );
     }
+    if (!driver.active) {
+      throw new ForbiddenError("Driver is not active");
+    }
   }
 
   /**
@@ -4297,6 +6484,7 @@ export class LogisticsService {
     note: string | null,
     at: string,
     extraCustomerPayload: Record<string, string | number> = {},
+    reasonCode: OrderReasonCode | null = null,
   ): Promise<void> {
     await this.repo.insertOrderEvent({
       id: this.idGen(),
@@ -4306,6 +6494,7 @@ export class LogisticsService {
       toStatus: to,
       actorId,
       note,
+      reasonCode,
       at,
     });
     // Merchant notification toggles (Phase F settings).
@@ -4382,6 +6571,22 @@ export class LogisticsService {
       nextAttemptAt: null,
     });
   }
+}
+
+/**
+ * Payload copy safe to show a manager (G-15): customer secrets are
+ * replaced, operational fields (status, orderId) stay visible.
+ */
+function redactNotificationPayload(
+  payload: Record<string, string | number>,
+): Record<string, string | number> {
+  const redacted: Record<string, string | number> = {};
+  for (const [key, value] of Object.entries(payload)) {
+    redacted[key] = /code|token|secret|password/i.test(key)
+      ? "[redacted]"
+      : value;
+  }
+  return redacted;
 }
 
 /** Optional coordinates: absent/null is fine; present must be a valid point. */
@@ -4504,6 +6709,77 @@ function isRealCalendarDate(date: string): boolean {
 }
 
 
+/** Validates an optional IANA timezone; default Asia/Riyadh (G-14). */
+function requireTimezone(value: string | undefined): string {
+  if (value === undefined) {
+    return DEFAULT_MERCHANT_TIMEZONE;
+  }
+  if (!isValidIanaTimezone(value)) {
+    throw new ValidationError(
+      `timezone must be a valid IANA timezone name, got: ${String(value)}`,
+    );
+  }
+  // Store the canonical name Intl resolves to (alias-safe).
+  return new Intl.DateTimeFormat("en-US", { timeZone: value })
+    .resolvedOptions().timeZone;
+}
+
+/** Calendar date (YYYY-MM-DD) of a UTC instant in a timezone. */
+function localDateOf(iso: string, timezone: string): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(iso));
+  const part = (type: string) =>
+    parts.find((candidate) => candidate.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+/** Offset of a timezone at an instant: local wall time minus UTC. */
+function timezoneOffsetMs(ms: number, timezone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: timezone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const part = (type: string) =>
+    Number(parts.find((candidate) => candidate.type === type)?.value ?? 0);
+  const wallAsUtc = Date.UTC(
+    part("year"),
+    part("month") - 1,
+    part("day"),
+    part("hour"),
+    part("minute"),
+    part("second"),
+  );
+  return wallAsUtc - Math.floor(ms / 1000) * 1000;
+}
+
+/**
+ * UTC instant of local midnight on a YYYY-MM-DD date in a timezone
+ * (G-14 report windows). Iterates the offset twice so DST
+ * transitions on that date resolve correctly.
+ */
+function zonedMidnightUtcMs(date: string, timezone: string): number {
+  const guess = Date.parse(`${date}T00:00:00.000Z`);
+  let candidate = guess - timezoneOffsetMs(guess, timezone);
+  candidate = guess - timezoneOffsetMs(candidate, timezone);
+  return candidate;
+}
+
+/** Adds whole days to a YYYY-MM-DD calendar date. */
+function addDaysToDateString(date: string, days: number): string {
+  const ms = Date.parse(`${date}T00:00:00.000Z`) + days * 24 * 60 * 60 * 1000;
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
 function suspendedError(): DomainError {
   return new DomainError(
     "MERCHANT_SUSPENDED",
@@ -4602,8 +6878,87 @@ function hashesEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
 }
 
-function hashConfirmationCode(code: string): string {
-  return createHash("sha256").update(code).digest("hex");
+const scryptAsync = promisify(scrypt) as (
+  password: string,
+  salt: Buffer,
+  keylen: number,
+  options: Record<string, number>,
+) => Promise<Buffer>;
+
+/**
+ * Salted slow hash of a confirmation code (G-08), encoded
+ * scrypt$N$r$p$saltB64url$hashB64url like password hashes, so the
+ * cost parameters travel with the hash and can be raised later.
+ */
+async function hashConfirmationCode(code: string): Promise<string> {
+  const { N, r, p: parallel, keylen } = CONFIRMATION_CODE_SCRYPT_PARAMS;
+  const salt = randomBytes(16);
+  const derived = await scryptAsync(code, salt, keylen, {
+    N,
+    r,
+    p: parallel,
+    maxmem: 64 * 1024 * 1024,
+  });
+  return [
+    "scrypt",
+    N,
+    r,
+    parallel,
+    salt.toString("base64url"),
+    derived.toString("base64url"),
+  ].join("$");
+}
+
+/**
+ * Verifies a confirmation code against a stored hash. Legacy
+ * pre-Wave-1 hashes (unsalted SHA-256 hex) still verify and are
+ * flagged so the caller can upgrade them on success; anything
+ * unrecognized never matches. Parameter bounds stop a tampered
+ * hash from turning verification into a denial of service.
+ */
+async function verifyConfirmationCode(
+  code: string,
+  stored: string,
+): Promise<{ matches: boolean; legacy: boolean }> {
+  if (/^[a-f0-9]{64}$/.test(stored)) {
+    const legacyHash = createHash("sha256").update(code).digest("hex");
+    return { matches: hashesEqual(legacyHash, stored), legacy: true };
+  }
+  const parts = stored.split("$");
+  if (parts.length !== 6 || parts[0] !== "scrypt") {
+    return { matches: false, legacy: false };
+  }
+  const [, nRaw, rRaw, pRaw, saltB64, hashB64] = parts;
+  const N = Number(nRaw);
+  const r = Number(rRaw);
+  const parallel = Number(pRaw);
+  const expected = Buffer.from(hashB64, "base64url");
+  if (
+    !Number.isInteger(N) || N < 1024 || N > 65_536 ||
+    (N & (N - 1)) !== 0 ||
+    !Number.isInteger(r) || r < 1 || r > 16 ||
+    !Number.isInteger(parallel) || parallel < 1 || parallel > 4 ||
+    expected.length < 16 || expected.length > 64
+  ) {
+    return { matches: false, legacy: false };
+  }
+  let derived: Buffer;
+  try {
+    derived = await scryptAsync(
+      code,
+      Buffer.from(saltB64, "base64url"),
+      expected.length,
+      { N, r, p: parallel, maxmem: 256 * 1024 * 1024 },
+    );
+  } catch {
+    return { matches: false, legacy: false };
+  }
+  return {
+    matches:
+      derived.length === expected.length &&
+      timingSafeEqual(derived, expected),
+    legacy: false,
+  };
 }
 
 const DUMMY_SECRET_HASH = hashSecretValue("dummy-secret-for-constant-time-compare");

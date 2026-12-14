@@ -257,7 +257,10 @@ async function loadCore() {
   if (!inMerchant()) return;
   const [ordersRes, driversRes, returnsRes] = await Promise.all([
     api("GET", mp("/orders")),
-    api("GET", mp("/drivers")),
+    // Drivers cannot list the merchant roster (least privilege).
+    me.role === "driver"
+      ? Promise.resolve({ drivers: [] })
+      : api("GET", mp("/drivers")),
     api("GET", mp("/returns/pending")),
   ]);
   orders = ordersRes.orders;
@@ -607,14 +610,16 @@ function renderDrawer({ order: o, events, proofs }) {
     "</dl>" +
     '<div class="u29">' + actions.join("") + "</div>" +
     '<div><h3 class="u41">سجل الحالة</h3>' + timeline + "</div>" +
-    '<hr class="u35"><div>' +
-    '<h3 class="u42">رابط تتبع العميل</h3>' +
-    '<p class="muted u43">شاركه مع العميل ليرى حالة طلبه دون حساب.</p>' +
-    '<div class="u7"><input readonly dir="ltr" id="drawerTrack" value="' +
-    esc(location.origin + "/track/" + o.trackingToken) + '">' +
-    '<button class="btn secondary" id="drawerCopyTrack" class="u8">نسخ</button></div></div>';
+    (o.trackingToken
+      ? '<hr class="u35"><div>' +
+        '<h3 class="u42">رابط تتبع العميل</h3>' +
+        '<p class="muted u43">شاركه مع العميل ليرى حالة طلبه دون حساب.</p>' +
+        '<div class="u7"><input readonly dir="ltr" id="drawerTrack" value="' +
+        esc(location.origin + "/track/" + o.trackingToken) + '">' +
+        '<button class="btn secondary" id="drawerCopyTrack" class="u8">نسخ</button></div></div>'
+      : "");
   $("drawerClose").onclick = closeDrawer;
-  $("drawerCopyTrack").onclick = async () => {
+  if ($("drawerCopyTrack")) $("drawerCopyTrack").onclick = async () => {
     try {
       await navigator.clipboard.writeText($("drawerTrack").value);
       toast("نُسخ رابط التتبع.");
@@ -653,7 +658,8 @@ function renderDrawer({ order: o, events, proofs }) {
     })) return;
     await act(() => api("POST",
       mp("/orders/" + encodeURIComponent(o.id) + "/status"),
-      { to: "cancelled" }), "أُلغي الطلب.");
+      { to: "cancelled", reasonCode: "merchant_cancelled" }),
+      "أُلغي الطلب.");
   };
   const returnBtn = $("drawerReturn");
   if (returnBtn) returnBtn.onclick = async () => {
@@ -665,7 +671,8 @@ function renderDrawer({ order: o, events, proofs }) {
     });
     if (!reason) return;
     await act(() => api("POST",
-      mp("/orders/" + encodeURIComponent(o.id) + "/return"), { reason }),
+      mp("/orders/" + encodeURIComponent(o.id) + "/return"),
+      { reasonCode: "other", note: reason }),
       "سُجل المرتجع بانتظار تأكيد الاستلام.");
   };
   const confirmBtn = $("drawerConfirmReturn");

@@ -15,10 +15,23 @@ const QUEUE_KEY = "driverQueue.v1";
 const CONFLICTS_KEY = "driverConflicts.v1";
 const CACHE_KEY = "driverTodayCache.v1";
 const ACTIVE = ["assigned", "picked_up", "in_transit", "failed"];
-const FAIL_REASONS = ["العميل لا يرد", "العنوان غير واضح", "رفض العميل الاستلام",
-  "طلب العميل التأجيل", "تعذّر الوصول للعنوان"];
-const RETURN_REASONS = ["رفض العميل الاستلام", "طلب ملغي من العميل",
-  "العنوان خاطئ", "تلف أو نقص في الطلب"];
+// Preset reasons carry the canonical reasonCode the API requires
+// for failed/returned (G-10); free text becomes code "other".
+const FAIL_REASONS = [
+  { label: "العميل لا يرد", code: "customer_no_answer" },
+  { label: "العميل غير موجود", code: "customer_unavailable" },
+  { label: "العنوان غير مكتمل", code: "address_incomplete" },
+  { label: "العنوان خاطئ", code: "address_incorrect" },
+  { label: "تعذّر الوصول للعنوان", code: "access_blocked" },
+  { label: "رفض العميل الدفع", code: "payment_refused" },
+];
+const RETURN_REASONS = [
+  { label: "رفض العميل الاستلام", code: "customer_refused" },
+  { label: "العميل غير موجود", code: "customer_unavailable" },
+  { label: "العنوان خاطئ", code: "address_incorrect" },
+  { label: "تلف أو نقص في الطلب", code: "damaged_goods" },
+  { label: "صنف خاطئ", code: "wrong_item" },
+];
 
 let me = null;
 let today = null; // {driver, location, cod, orders}
@@ -167,8 +180,9 @@ function reasonSheet({ title, sub, reasons, confirmText, danger }) {
       "<h2>" + esc(title) + "</h2>" +
       '<p class="muted u28">' + esc(sub) + "</p>" +
       '<div class="reason-grid">' +
-      reasons.map((r) => '<button type="button" data-reason="' + esc(r) +
-        '">' + esc(r) + "</button>").join("") +
+      reasons.map((r) => '<button type="button" data-reason="' +
+        esc(r.code) + '" data-label="' + esc(r.label) + '">' +
+        esc(r.label) + "</button>").join("") +
       "</div>" +
       '<div class="field"><label for="reasonNote">سبب آخر أو ملاحظة</label>' +
       '<input id="reasonNote" maxlength="300" placeholder="اكتب هنا إن لم يناسبك أي سبب أعلاه"></div>' +
@@ -194,8 +208,11 @@ function reasonSheet({ title, sub, reasons, confirmText, danger }) {
       closeSheet(); resolve(null);
     };
     confirmBtn.onclick = () => {
-      const reason = note.value.trim() || selected;
-      closeSheet(); resolve(reason);
+      const text = note.value.trim();
+      closeSheet();
+      resolve(text
+        ? { reasonCode: selected || "other", note: text }
+        : { reasonCode: selected, note: null });
     };
   });
 }
@@ -443,7 +460,8 @@ async function orderAction(act, orderId, btn) {
       });
       if (!reason) return;
       result = await sendAction("تعذّر تسليم — " + order.customerName,
-        base + "/status", { to: "failed", note: reason });
+        base + "/status",
+        { to: "failed", reasonCode: reason.reasonCode, note: reason.note });
     } else if (act === "return") {
       const reason = await reasonSheet({
         title: "إرجاع طلب " + order.customerName + " للمتجر",
@@ -454,7 +472,8 @@ async function orderAction(act, orderId, btn) {
       });
       if (!reason) return;
       result = await sendAction("إرجاع — " + order.customerName,
-        base + "/return", { reason });
+        base + "/return",
+        { reasonCode: reason.reasonCode, note: reason.note });
     } else {
       const labels = { picked_up: "استلام", in_transit: "بدء توصيل" };
       result = await busy(btn, () => sendAction(

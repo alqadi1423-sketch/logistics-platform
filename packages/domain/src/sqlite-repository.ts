@@ -2,8 +2,11 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   ApiKey,
   AuditEntry,
+  CashAdjustment,
   CodCollection,
   CodHandover,
+  DebtCollection,
+  DebtWriteOff,
   Driver,
   DriverLocation,
   Invoice,
@@ -15,13 +18,17 @@ import type {
   WebhookEndpoint,
   NotificationStatus,
   Order,
+  OrderChange,
   OrderReturn,
   OrderStatusEvent,
   ProofOfDelivery,
   Role,
   User,
 } from "./entities.ts";
-import type { Repository } from "./repository.ts";
+import {
+  RepositoryTransactionRunner,
+  type Repository,
+} from "./repository.ts";
 
 /**
  * Interim persistent Repository on Node's built-in SQLite
@@ -211,6 +218,44 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_merchant
   ON webhook_deliveries (merchant_id);
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_status
   ON webhook_deliveries (status);
+CREATE TABLE IF NOT EXISTS cash_adjustments (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  driver_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cash_adjustments_merchant
+  ON cash_adjustments (merchant_id);
+CREATE INDEX IF NOT EXISTS idx_cash_adjustments_driver
+  ON cash_adjustments (merchant_id, driver_id);
+CREATE TABLE IF NOT EXISTS debt_collections (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_debt_collections_merchant
+  ON debt_collections (merchant_id);
+CREATE TABLE IF NOT EXISTS debt_write_offs (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_debt_write_offs_merchant
+  ON debt_write_offs (merchant_id);
+CREATE TABLE IF NOT EXISTS order_changes (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  merchant_id TEXT NOT NULL,
+  order_id TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_order_changes_order
+  ON order_changes (merchant_id, order_id);
 `;
 
 function payloadOf(entity: unknown): string {
@@ -228,6 +273,7 @@ function parseAll<T>(rows: any[]): T[] {
 export class SqliteRepository implements Repository {
   db: DatabaseSync;
   ownsDb: boolean;
+  private transactions = new RepositoryTransactionRunner();
 
   /**
    * Accepts a database file path (or ":memory:") or an already-open
@@ -328,6 +374,28 @@ export class SqliteRepository implements Repository {
     if (this.ownsDb) {
       this.db.close();
     }
+  }
+
+  /**
+   * Real database transaction (G-02): BEGIN IMMEDIATE takes the
+   * write lock up front so a multi-write flow cannot fail halfway
+   * on lock upgrade; nested calls join the outer transaction.
+   */
+  async transaction<T>(fn: (repo: Repository) => Promise<T>): Promise<T> {
+    return this.transactions.run(
+      {
+        begin: () => {
+          this.db.exec("BEGIN IMMEDIATE");
+        },
+        commit: () => {
+          this.db.exec("COMMIT");
+        },
+        rollback: () => {
+          this.db.exec("ROLLBACK");
+        },
+      },
+      () => fn(this),
+    );
   }
 
   async insertMerchant(merchant: Merchant): Promise<void> {
@@ -814,6 +882,147 @@ export class SqliteRepository implements Repository {
     );
   }
 
+  async updateCodHandover(handover: CodHandover): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO cod_handovers (id, merchant_id, driver_id, payload)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload`,
+      )
+      .run(
+        handover.id,
+        handover.merchantId,
+        handover.driverId,
+        payloadOf(handover),
+      );
+  }
+
+  async getCodHandover(id: string): Promise<CodHandover | null> {
+    return parse<CodHandover>(
+      this.db
+        .prepare("SELECT payload FROM cod_handovers WHERE id = ?")
+        .get(id),
+    );
+  }
+
+  async insertCashAdjustment(adjustment: CashAdjustment): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO cash_adjustments (id, merchant_id, driver_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        adjustment.id,
+        adjustment.merchantId,
+        adjustment.driverId,
+        payloadOf(adjustment),
+      );
+  }
+
+  async listCashAdjustmentsByMerchant(
+    merchantId: string,
+  ): Promise<CashAdjustment[]> {
+    return parseAll<CashAdjustment>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cash_adjustments
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async listCashAdjustmentsByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CashAdjustment[]> {
+    return parseAll<CashAdjustment>(
+      this.db
+        .prepare(
+          `SELECT payload FROM cash_adjustments
+           WHERE merchant_id = ? AND driver_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, driverId),
+    );
+  }
+
+  async insertDebtCollection(collection: DebtCollection): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO debt_collections (id, merchant_id, order_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        collection.id,
+        collection.merchantId,
+        collection.orderId,
+        payloadOf(collection),
+      );
+  }
+
+  async listDebtCollectionsByMerchant(
+    merchantId: string,
+  ): Promise<DebtCollection[]> {
+    return parseAll<DebtCollection>(
+      this.db
+        .prepare(
+          `SELECT payload FROM debt_collections
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertDebtWriteOff(writeOff: DebtWriteOff): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO debt_write_offs (id, merchant_id, order_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(
+        writeOff.id,
+        writeOff.merchantId,
+        writeOff.orderId,
+        payloadOf(writeOff),
+      );
+  }
+
+  async listDebtWriteOffsByMerchant(
+    merchantId: string,
+  ): Promise<DebtWriteOff[]> {
+    return parseAll<DebtWriteOff>(
+      this.db
+        .prepare(
+          `SELECT payload FROM debt_write_offs
+           WHERE merchant_id = ? ORDER BY seq`,
+        )
+        .all(merchantId),
+    );
+  }
+
+  async insertOrderChange(change: OrderChange): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO order_changes (id, merchant_id, order_id, payload)
+         VALUES (?, ?, ?, ?)`,
+      )
+      .run(change.id, change.merchantId, change.orderId, payloadOf(change));
+  }
+
+  async listOrderChanges(
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderChange[]> {
+    return parseAll<OrderChange>(
+      this.db
+        .prepare(
+          `SELECT payload FROM order_changes
+           WHERE merchant_id = ? AND order_id = ? ORDER BY seq`,
+        )
+        .all(merchantId, orderId),
+    );
+  }
+
   async insertOrderReturn(orderReturn: OrderReturn): Promise<void> {
     this.upsertOrderReturn(orderReturn);
   }
@@ -925,6 +1134,12 @@ export class SqliteRepository implements Repository {
         .prepare("SELECT payload FROM driver_locations WHERE driver_id = ?")
         .get(driverId),
     );
+  }
+
+  async deleteDriverLocation(driverId: string): Promise<void> {
+    this.db
+      .prepare("DELETE FROM driver_locations WHERE driver_id = ?")
+      .run(driverId);
   }
 
   async getOrderByExternalRef(

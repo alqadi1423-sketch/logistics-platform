@@ -103,7 +103,11 @@ test("proof: confirmation code delivers; code is stored hashed only", async () =
   const ctx = await setup();
   const order = await orderInTransit(ctx);
   assert.notEqual(order.confirmationCodeHash, "123456");
-  assert.equal(order.confirmationCodeHash.length, 64); // sha256 hex
+  // Salted scrypt, encoded params (G-08) — not a bare SHA-256 hex.
+  assert.match(
+    order.confirmationCodeHash,
+    /^scrypt\$8192\$8\$1\$[A-Za-z0-9_-]+\$[A-Za-z0-9_-]+$/,
+  );
   assert.ok(!JSON.stringify(order).includes("123456"));
 
   const result = await ctx.service.deliverOrder(
@@ -152,11 +156,11 @@ test("proof: photo reference delivers", async () => {
     ctx.driverA.userId,
     ctx.merchantA.id,
     order.id,
-    { proof: { type: "photo", photoRef: "s3://proofs/order-1.jpg" } },
+    { proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" } },
   );
   assert.equal(result.order.status, "delivered");
   assert.equal(result.proof.type, "photo");
-  assert.equal(result.proof.photoRef, "s3://proofs/order-1.jpg");
+  assert.equal(result.proof.photoRef, "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg");
 });
 
 test("proof: only the assigned driver, only from in_transit", async () => {
@@ -175,7 +179,7 @@ test("proof: only the assigned driver, only from in_transit", async () => {
   // Not yet in_transit:
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
     }),
     /Invalid order transition|in_transit/,
   );
@@ -187,7 +191,7 @@ test("proof: only the assigned driver, only from in_transit", async () => {
   );
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
     }),
     /Invalid order transition|in_transit/,
   );
@@ -206,14 +210,14 @@ test("proof: only the assigned driver, only from in_transit", async () => {
   ]) {
     await assert.rejects(
       ctx.service.deliverOrder(actorId, ctx.merchantA.id, order.id, {
-        proof: { type: "photo", photoRef: "x" },
+        proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
       }),
       /Only the assigned driver/,
     );
   }
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverB.userId, ctx.merchantB.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
     }),
     /different merchant|does not belong/,
   );
@@ -234,7 +238,7 @@ test("COD: partial collection must be explicit and tracks outstanding", async ()
   const order = await orderInTransit(ctx);
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
       collectedMinor: 10000,
     }),
     /allowPartial/,
@@ -244,7 +248,7 @@ test("COD: partial collection must be explicit and tracks outstanding", async ()
     ctx.merchantA.id,
     order.id,
     {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
       collectedMinor: 10000,
       allowPartial: true,
     },
@@ -267,14 +271,14 @@ test("COD: over-collection and float amounts are rejected", async () => {
   const order = await orderInTransit(ctx);
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
       collectedMinor: 15001,
     }),
     /exceeds/,
   );
   await assert.rejects(
     ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, order.id, {
-      proof: { type: "photo", photoRef: "x" },
+      proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
       collectedMinor: 10.5,
     }),
     /non-negative integer/,
@@ -373,8 +377,16 @@ test("outbox: every status change enqueues customer notification; outcomes also 
   );
   assert.ok(all.every((n) => n.status === "pending" && n.attempts === 0));
   // The creation notification is how the customer gets token + code:
-  assert.equal(customer[0].payload.trackingToken, order.trackingToken);
-  assert.equal(customer[0].payload.confirmationCode, "123456");
+  // stored payload carries them for the dispatcher, but the manager
+  // outbox view is redacted (G-15).
+  assert.equal(customer[0].payload.trackingToken, "[redacted]");
+  assert.equal(customer[0].payload.confirmationCode, "[redacted]");
+  const stored = await ctx.repo.listNotificationsByMerchant(ctx.merchantA.id);
+  const storedCreation = stored.find(
+    (n) => n.recipientType === "customer" && n.templateKey === "order_new",
+  );
+  assert.equal(storedCreation?.payload.trackingToken, order.trackingToken);
+  assert.equal(storedCreation?.payload.confirmationCode, "123456");
   // Merchant B sees none of merchant A's outbox; drivers cannot read it:
   assert.equal(
     (await ctx.service.listNotifications(ctx.managerB.id, ctx.merchantB.id))
@@ -383,7 +395,12 @@ test("outbox: every status change enqueues customer notification; outcomes also 
   );
   await assert.rejects(
     ctx.service.listNotifications(ctx.driverA.userId, ctx.merchantA.id),
-    /cannot read/,
+    /Only a merchant manager/,
+  );
+  // Staff cannot read the outbox either (G-15):
+  await assert.rejects(
+    ctx.service.listNotifications(ctx.staffA.id, ctx.merchantA.id),
+    /Only a merchant manager/,
   );
 });
 

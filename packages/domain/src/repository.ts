@@ -1,8 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type {
   ApiKey,
   AuditEntry,
+  CashAdjustment,
   CodCollection,
   CodHandover,
+  DebtCollection,
+  DebtWriteOff,
   Driver,
   DriverLocation,
   Invoice,
@@ -14,6 +18,7 @@ import type {
   WebhookEndpoint,
   NotificationStatus,
   Order,
+  OrderChange,
   OrderReturn,
   OrderStatusEvent,
   ProofOfDelivery,
@@ -28,6 +33,19 @@ import type {
  * layer; list methods are merchant-scoped by construction.
  */
 export interface Repository {
+  /**
+   * Runs fn atomically (Wave 1, G-02): every write fn makes through
+   * this repository commits together, or none of them does when fn
+   * throws. A nested transaction call inside fn JOINS the outer
+   * transaction (no savepoints: an inner failure that the outer
+   * catches does not roll back inner writes — let it propagate).
+   * Top-level transactions are serialized per repository instance.
+   * Writes made outside any transaction while one is open are not
+   * isolated from it (single-process store); the service layer
+   * serializes mutations, which is what makes this safe in practice.
+   */
+  transaction<T>(fn: (repo: Repository) => Promise<T>): Promise<T>;
+
   insertMerchant(merchant: Merchant): Promise<void>;
   updateMerchant(merchant: Merchant): Promise<void>;
   getMerchant(id: string): Promise<Merchant | null>;
@@ -94,11 +112,39 @@ export interface Repository {
   listPendingNotifications(limit: number): Promise<Notification[]>;
 
   insertCodHandover(handover: CodHandover): Promise<void>;
+  /** Ack/dispute fields only (G-04); amount/driver/at never change. */
+  updateCodHandover(handover: CodHandover): Promise<void>;
+  getCodHandover(id: string): Promise<CodHandover | null>;
   listCodHandoversByMerchant(merchantId: string): Promise<CodHandover[]>;
   listCodHandoversByDriver(
     merchantId: string,
     driverId: string,
   ): Promise<CodHandover[]>;
+
+  // Wave 1 money ledger (G-01/G-03): append-only, insert + list only.
+  insertCashAdjustment(adjustment: CashAdjustment): Promise<void>;
+  listCashAdjustmentsByMerchant(
+    merchantId: string,
+  ): Promise<CashAdjustment[]>;
+  listCashAdjustmentsByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CashAdjustment[]>;
+
+  insertDebtCollection(collection: DebtCollection): Promise<void>;
+  listDebtCollectionsByMerchant(
+    merchantId: string,
+  ): Promise<DebtCollection[]>;
+
+  insertDebtWriteOff(writeOff: DebtWriteOff): Promise<void>;
+  listDebtWriteOffsByMerchant(merchantId: string): Promise<DebtWriteOff[]>;
+
+  // Wave 1 order edit log (G-10): append-only.
+  insertOrderChange(change: OrderChange): Promise<void>;
+  listOrderChanges(
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderChange[]>;
 
   insertOrderReturn(orderReturn: OrderReturn): Promise<void>;
   updateOrderReturn(orderReturn: OrderReturn): Promise<void>;
@@ -115,6 +161,8 @@ export interface Repository {
 
   upsertDriverLocation(location: DriverLocation): Promise<void>;
   getDriverLocation(driverId: string): Promise<DriverLocation | null>;
+  /** Deletes the stored last location (G-13: sharing turned off). */
+  deleteDriverLocation(driverId: string): Promise<void>;
 
   /** Store-integration lookup; externalRef is unique per merchant. */
   getOrderByExternalRef(
@@ -154,6 +202,53 @@ function clone<T>(value: T): T {
   return structuredClone(value);
 }
 
+/**
+ * Shared transaction plumbing for repository implementations:
+ * nested calls join the outer transaction (detected through
+ * AsyncLocalStorage, so concurrent top-level transactions are not
+ * mistaken for nesting), and top-level transactions run one at a
+ * time per repository instance.
+ */
+export class RepositoryTransactionRunner {
+  private context = new AsyncLocalStorage<true>();
+  private queue: Promise<unknown> = Promise.resolve();
+
+  async run<T, Token>(
+    hooks: {
+      begin: () => Token | Promise<Token>;
+      commit: (token: Token) => void | Promise<void>;
+      rollback: (token: Token) => void | Promise<void>;
+    },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    if (this.context.getStore()) {
+      return fn(); // Nested: join the outer transaction.
+    }
+    const execute = () =>
+      this.context.run(true, async () => {
+        const token = await hooks.begin();
+        try {
+          const result = await fn();
+          await hooks.commit(token);
+          return result;
+        } catch (error) {
+          try {
+            await hooks.rollback(token);
+          } catch {
+            // Rollback failure must not mask the original error.
+          }
+          throw error;
+        }
+      });
+    const run = this.queue.then(execute, execute);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+}
+
 export class InMemoryRepository implements Repository {
   merchants: Map<string, Merchant>;
   users: Map<string, User>;
@@ -173,6 +268,11 @@ export class InMemoryRepository implements Repository {
   apiKeys: Map<string, ApiKey>;
   webhookEndpoints: Map<string, WebhookEndpoint>;
   webhookDeliveries: Map<string, WebhookDelivery>;
+  cashAdjustments: CashAdjustment[];
+  debtCollections: DebtCollection[];
+  debtWriteOffs: DebtWriteOff[];
+  orderChanges: OrderChange[];
+  private transactions = new RepositoryTransactionRunner();
 
   constructor() {
     this.merchants = new Map();
@@ -193,6 +293,58 @@ export class InMemoryRepository implements Repository {
     this.apiKeys = new Map();
     this.webhookEndpoints = new Map();
     this.webhookDeliveries = new Map();
+    this.cashAdjustments = [];
+    this.debtCollections = [];
+    this.debtWriteOffs = [];
+    this.orderChanges = [];
+  }
+
+  /**
+   * Snapshot-rollback transaction: the whole store is deep-cloned
+   * on entry and restored if fn throws. Correct for this
+   * single-process store; the SQLite implementation uses real
+   * BEGIN IMMEDIATE / COMMIT / ROLLBACK instead.
+   */
+  async transaction<T>(fn: (repo: Repository) => Promise<T>): Promise<T> {
+    const fields = [
+      "merchants",
+      "users",
+      "drivers",
+      "orders",
+      "orderEvents",
+      "proofs",
+      "codCollections",
+      "codHandovers",
+      "orderReturns",
+      "auditEntries",
+      "notifications",
+      "driverLocations",
+      "plans",
+      "subscriptions",
+      "invoices",
+      "apiKeys",
+      "webhookEndpoints",
+      "webhookDeliveries",
+      "cashAdjustments",
+      "debtCollections",
+      "debtWriteOffs",
+      "orderChanges",
+    ] as const;
+    return this.transactions.run(
+      {
+        begin: () =>
+          Object.fromEntries(
+            fields.map((field) => [field, clone(this[field])]),
+          ) as Record<(typeof fields)[number], unknown>,
+        commit: () => undefined,
+        rollback: (snapshot) => {
+          for (const field of fields) {
+            (this as any)[field] = snapshot[field];
+          }
+        },
+      },
+      () => fn(this),
+    );
   }
 
   async insertMerchant(merchant: Merchant): Promise<void> {
@@ -460,6 +612,89 @@ export class InMemoryRepository implements Repository {
       .map(clone);
   }
 
+  async updateCodHandover(handover: CodHandover): Promise<void> {
+    const index = this.codHandovers.findIndex(
+      (candidate) => candidate.id === handover.id,
+    );
+    if (index === -1) {
+      this.codHandovers.push(clone(handover));
+    } else {
+      this.codHandovers[index] = clone(handover);
+    }
+  }
+
+  async getCodHandover(id: string): Promise<CodHandover | null> {
+    const handover = this.codHandovers.find(
+      (candidate) => candidate.id === id,
+    );
+    return handover ? clone(handover) : null;
+  }
+
+  async insertCashAdjustment(adjustment: CashAdjustment): Promise<void> {
+    this.cashAdjustments.push(clone(adjustment));
+  }
+
+  async listCashAdjustmentsByMerchant(
+    merchantId: string,
+  ): Promise<CashAdjustment[]> {
+    return this.cashAdjustments
+      .filter((adjustment) => adjustment.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async listCashAdjustmentsByDriver(
+    merchantId: string,
+    driverId: string,
+  ): Promise<CashAdjustment[]> {
+    return this.cashAdjustments
+      .filter(
+        (adjustment) =>
+          adjustment.merchantId === merchantId &&
+          adjustment.driverId === driverId,
+      )
+      .map(clone);
+  }
+
+  async insertDebtCollection(collection: DebtCollection): Promise<void> {
+    this.debtCollections.push(clone(collection));
+  }
+
+  async listDebtCollectionsByMerchant(
+    merchantId: string,
+  ): Promise<DebtCollection[]> {
+    return this.debtCollections
+      .filter((collection) => collection.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async insertDebtWriteOff(writeOff: DebtWriteOff): Promise<void> {
+    this.debtWriteOffs.push(clone(writeOff));
+  }
+
+  async listDebtWriteOffsByMerchant(
+    merchantId: string,
+  ): Promise<DebtWriteOff[]> {
+    return this.debtWriteOffs
+      .filter((writeOff) => writeOff.merchantId === merchantId)
+      .map(clone);
+  }
+
+  async insertOrderChange(change: OrderChange): Promise<void> {
+    this.orderChanges.push(clone(change));
+  }
+
+  async listOrderChanges(
+    merchantId: string,
+    orderId: string,
+  ): Promise<OrderChange[]> {
+    return this.orderChanges
+      .filter(
+        (change) =>
+          change.merchantId === merchantId && change.orderId === orderId,
+      )
+      .map(clone);
+  }
+
   async insertOrderReturn(orderReturn: OrderReturn): Promise<void> {
     this.orderReturns.set(orderReturn.id, clone(orderReturn));
   }
@@ -512,6 +747,10 @@ export class InMemoryRepository implements Repository {
   async getDriverLocation(driverId: string): Promise<DriverLocation | null> {
     const location = this.driverLocations.get(driverId);
     return location ? clone(location) : null;
+  }
+
+  async deleteDriverLocation(driverId: string): Promise<void> {
+    this.driverLocations.delete(driverId);
   }
 
   async getOrderByExternalRef(

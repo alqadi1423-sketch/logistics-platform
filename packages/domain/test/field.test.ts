@@ -116,7 +116,7 @@ test("driver today: own orders only, active first, old completed excluded", asyn
             ctx.driver.userId,
             ctx.merchant.id,
             order.id,
-            { proof: { type: "photo", photoRef: "x" } },
+            { proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" } },
           );
         } else {
           await ctx.service.advanceOrderStatus(
@@ -194,13 +194,13 @@ test("location sharing: opt-in only, driver controls it, off stops updates", asy
     }),
     /Location sharing is off/,
   );
-  // Last known point remains, with its timestamp (staleness visible).
+  // Turning sharing off deletes the stored point (G-13).
   const last = await ctx.service.getDriverLocation(
     ctx.manager.id,
     ctx.merchant.id,
     ctx.driver.id,
   );
-  assert.equal(last?.lat, 24.7);
+  assert.equal(last, null);
 });
 
 test("outbox backoff: failed send is deferred until nextAttemptAt is due", async () => {

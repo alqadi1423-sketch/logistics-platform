@@ -39,6 +39,12 @@ export const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1, keylen: 64 } as const;
 const PASSWORD_MIN_LENGTH = 10;
 const PASSWORD_MAX_LENGTH = 128;
 export const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+/**
+ * User access keys (ak_...) expire by default after 90 days
+ * (Wave 1, G-12); configurable via ACCESS_KEY_TTL_DAYS. An expired
+ * or revoked key never authenticates; reissue replaces it.
+ */
+export const DEFAULT_ACCESS_KEY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 export const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const scryptAsync = promisify(scrypt) as (
   password: string,
@@ -56,7 +62,9 @@ const DUMMY_HASH = hashSecret("dummy-secret-for-constant-time-compare");
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS auth_credentials (
   access_key_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL UNIQUE
+  user_id TEXT NOT NULL UNIQUE,
+  created_at INTEGER,
+  expires_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS auth_sessions (
   token_hash TEXT PRIMARY KEY,
@@ -106,6 +114,14 @@ function secretsEqual(a: string, b: string): boolean {
 
 export interface AuthStoreOptions {
   sessionTtlMs?: number;
+  /** User access-key lifetime (G-12); default 90 days. */
+  accessKeyTtlMs?: number;
+}
+
+export interface AccessKeyInfo {
+  createdAt: string | null;
+  expiresAt: string | null;
+  expired: boolean;
 }
 
 export type OneTimeTokenPurpose = "password_reset" | "email_verification";
@@ -114,11 +130,18 @@ export class AuthStore {
   db: DatabaseSync;
   ownsDb: boolean;
   sessionTtlMs: number;
+  accessKeyTtlMs: number;
 
   constructor(db?: DatabaseSync, options: AuthStoreOptions = {}) {
     this.db = db ?? new DatabaseSync(":memory:");
     this.ownsDb = db === undefined;
     this.sessionTtlMs = options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+    this.accessKeyTtlMs =
+      options.accessKeyTtlMs !== undefined &&
+      Number.isFinite(options.accessKeyTtlMs) &&
+      options.accessKeyTtlMs > 0
+        ? options.accessKeyTtlMs
+        : DEFAULT_ACCESS_KEY_TTL_MS;
     this.db.exec(SCHEMA);
     // Migration for pre-Phase-B databases: CSRF hash per session.
     const cols = this.db
@@ -127,6 +150,32 @@ export class AuthStore {
     if (!cols.some((c) => c.name === "csrf_hash")) {
       this.db.exec("ALTER TABLE auth_sessions ADD COLUMN csrf_hash TEXT");
     }
+    // Migration for pre-G-12 databases: access-key creation/expiry.
+    // Legacy keys have no recorded creation time, so they are
+    // backfilled as created at migration time and expire one TTL
+    // after it — a bounded grace period, never forever.
+    const credCols = this.db
+      .prepare("PRAGMA table_info(auth_credentials)")
+      .all() as any[];
+    if (!credCols.some((c) => c.name === "created_at")) {
+      this.db.exec(
+        "ALTER TABLE auth_credentials ADD COLUMN created_at INTEGER",
+      );
+    }
+    if (!credCols.some((c) => c.name === "expires_at")) {
+      this.db.exec(
+        "ALTER TABLE auth_credentials ADD COLUMN expires_at INTEGER",
+      );
+    }
+    const migratedAt = Date.now();
+    this.db
+      .prepare(
+        `UPDATE auth_credentials
+         SET created_at = COALESCE(created_at, ?),
+             expires_at = COALESCE(expires_at, ?)
+         WHERE created_at IS NULL OR expires_at IS NULL`,
+      )
+      .run(migratedAt, migratedAt + this.accessKeyTtlMs);
   }
 
   close(): void {
@@ -135,19 +184,61 @@ export class AuthStore {
     }
   }
 
-  /** Issues a new access key for a user; the plaintext is returned once. */
-  issueAccessKey(userId: string): string {
+  /**
+   * Issues a new access key for a user; the plaintext is returned
+   * once. One live key per user: re-issuing replaces (revokes) the
+   * previous key. Expires after the configured TTL (G-12).
+   */
+  issueAccessKey(
+    userId: string,
+    options: { ttlMs?: number } = {},
+  ): string {
     const accessKey = `ak_${randomBytes(ACCESS_KEY_BYTES).toString("base64url")}`;
-    // One live key per user: re-issuing replaces the previous hash.
+    const ttlMs =
+      options.ttlMs !== undefined && Number.isFinite(options.ttlMs)
+        ? options.ttlMs
+        : this.accessKeyTtlMs;
+    const now = Date.now();
     this.db
       .prepare("DELETE FROM auth_credentials WHERE user_id = ?")
       .run(userId);
     this.db
       .prepare(
-        "INSERT INTO auth_credentials (access_key_hash, user_id) VALUES (?, ?)",
+        `INSERT INTO auth_credentials
+           (access_key_hash, user_id, created_at, expires_at)
+         VALUES (?, ?, ?, ?)`,
       )
-      .run(hashSecret(accessKey), userId);
+      .run(hashSecret(accessKey), userId, now, now + ttlMs);
     return accessKey;
+  }
+
+  /** Non-secret metadata of a user's access key, or null if none. */
+  accessKeyInfo(userId: string): AccessKeyInfo | null {
+    const row: any = this.db
+      .prepare(
+        "SELECT created_at, expires_at FROM auth_credentials WHERE user_id = ?",
+      )
+      .get(userId);
+    if (!row) return null;
+    const expiresAtMs =
+      row.expires_at === null ? null : Number(row.expires_at);
+    return {
+      createdAt:
+        row.created_at === null
+          ? null
+          : new Date(Number(row.created_at)).toISOString(),
+      expiresAt:
+        expiresAtMs === null ? null : new Date(expiresAtMs).toISOString(),
+      expired: expiresAtMs !== null && expiresAtMs <= Date.now(),
+    };
+  }
+
+  /** Revokes a user's access key immediately. True if one existed. */
+  revokeAccessKey(userId: string): boolean {
+    const result: any = this.db
+      .prepare("DELETE FROM auth_credentials WHERE user_id = ?")
+      .run(userId);
+    return Number(result.changes ?? 0) > 0;
   }
 
   /**
@@ -165,7 +256,7 @@ export class AuthStore {
     const hash = hashSecret(accessKey);
     const row: any = this.db
       .prepare(
-        "SELECT user_id, access_key_hash FROM auth_credentials WHERE access_key_hash = ?",
+        "SELECT user_id, access_key_hash, expires_at FROM auth_credentials WHERE access_key_hash = ?",
       )
       .get(hash);
     // Constant-time compare, including a dummy compare on miss, so
@@ -173,6 +264,13 @@ export class AuthStore {
     // lookup is by hash of a 192-bit secret, never by the secret.
     const matches = secretsEqual(row?.access_key_hash ?? DUMMY_HASH, hash);
     if (!row || !matches) {
+      return null;
+    }
+    // Expired keys never authenticate and are dropped on sight (G-12).
+    if (row.expires_at !== null && Number(row.expires_at) <= Date.now()) {
+      this.db
+        .prepare("DELETE FROM auth_credentials WHERE access_key_hash = ?")
+        .run(hash);
       return null;
     }
     const owner: string = row.user_id;

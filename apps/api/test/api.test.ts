@@ -185,7 +185,7 @@ test("return flow: pending return confirmed by manager", async (t) => {
   });
   const returned = await call(base, "POST", `${orderPath}/return`, {
     token: ctx.driverToken,
-    body: { reason: "Customer refused" },
+    body: { reasonCode: "customer_refused", note: "Customer refused" },
   });
   assert.equal(returned.status, 201);
   assert.equal(returned.data.return.status, "pending");

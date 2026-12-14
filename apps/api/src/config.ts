@@ -14,6 +14,8 @@ export interface AppConfig {
   trustProxy: boolean;
   enableHsts: boolean;
   sessionTtlMs: number;
+  /** User access-key lifetime in days (G-12); default 90. */
+  accessKeyTtlDays: number;
   /**
    * Dev-only: include reset/verification tokens in API responses so
    * flows can be exercised before an email provider exists.
@@ -157,6 +159,15 @@ export function loadConfig(
     problems,
   );
 
+  const accessKeyTtlDays = parseIntInRange(
+    env,
+    "ACCESS_KEY_TTL_DAYS",
+    90,
+    1,
+    365,
+    problems,
+  );
+
   const providerRaw = (env.NOTIFICATION_PROVIDER ?? "").trim().toLowerCase();
   let notificationProvider: AppConfig["notificationProvider"] =
     nodeEnv === "production" ? "none" : "log";
@@ -223,6 +234,7 @@ export function loadConfig(
     trustProxy,
     enableHsts,
     sessionTtlMs: sessionTtlSeconds * 1000,
+    accessKeyTtlDays,
     devAuthTokens,
     notificationProvider,
     notificationIntervalSeconds,

@@ -186,3 +186,81 @@ test("sqlite repository works on :memory:", async () => {
   assert.equal((await repo.listOrdersByMerchant("m1")).length, 1);
   repo.close();
 });
+
+test("wave 1 ledger tables persist across reopen; handover ack updates", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "logistics-sqlite-wave1-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "logistics.db");
+
+  const first = new SqliteRepository(path);
+  await seed(first);
+  await first.insertCashAdjustment({
+    id: "adj1",
+    merchantId: "m1",
+    driverId: "d1",
+    kind: "discrepancy_shortage",
+    amountMinor: -500,
+    magnitudeMinor: 500,
+    reason: "shortage",
+    note: null,
+    handoverId: "h1",
+    collectionId: null,
+    recordedBy: "mgr1",
+    status: "approved",
+    at,
+  });
+  await first.insertDebtCollection({
+    id: "debt1",
+    merchantId: "m1",
+    orderId: "o1",
+    collectionId: "c1",
+    collectedBy: "manager",
+    driverId: null,
+    recordedBy: "mgr1",
+    amountMinor: 1000,
+    note: null,
+    at,
+  });
+  await first.insertDebtWriteOff({
+    id: "wo1",
+    merchantId: "m1",
+    orderId: "o1",
+    collectionId: "c1",
+    amountMinor: 250,
+    reason: "uncollectible",
+    recordedBy: "mgr1",
+    at,
+  });
+  await first.insertOrderChange({
+    id: "chg1",
+    merchantId: "m1",
+    orderId: "o1",
+    actorId: "mgr1",
+    changes: [{ field: "codAmountMinor", from: 15000, to: 14000 }],
+    note: null,
+    at,
+  });
+  const handover = await first.getCodHandover("h1");
+  await first.updateCodHandover({
+    ...handover!,
+    ackStatus: "disputed",
+    disputeReason: "amount mismatch",
+    disputedAt: at,
+  });
+  first.close();
+
+  const repo = new SqliteRepository(path);
+  t.after(() => repo.close());
+  const adjustments = await repo.listCashAdjustmentsByDriver("m1", "d1");
+  assert.equal(adjustments.length, 1);
+  assert.equal(adjustments[0].amountMinor, -500);
+  assert.deepEqual(await repo.listCashAdjustmentsByMerchant("m2"), []);
+  assert.equal((await repo.listDebtCollectionsByMerchant("m1")).length, 1);
+  assert.equal((await repo.listDebtWriteOffsByMerchant("m1"))[0].amountMinor, 250);
+  const changes = await repo.listOrderChanges("m1", "o1");
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].changes[0].field, "codAmountMinor");
+  const reopened = await repo.getCodHandover("h1");
+  assert.equal(reopened?.ackStatus, "disputed");
+  assert.equal(reopened?.amountMinor, 15000);
+});

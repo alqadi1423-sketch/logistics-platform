@@ -202,7 +202,7 @@ export async function seedDemo(
     record(
       (
         await service.deliverOrder(driver1.userId, merchantId, deliveredCod.id, {
-          proof: { type: "photo", photoRef: "demo://proof/delivered-cod" },
+          proof: { type: "photo", photoRef: "proofs/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.jpg" },
           collectedMinor: 23000,
         })
       ).order,
@@ -220,7 +220,7 @@ export async function seedDemo(
           merchantId,
           deliveredPrepaid.id,
           {
-            proof: { type: "photo", photoRef: "demo://proof/delivered-prepaid" },
+            proof: { type: "photo", photoRef: "proofs/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.jpg" },
             collectedMinor: 0,
           },
         )

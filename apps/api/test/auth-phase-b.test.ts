@@ -95,11 +95,12 @@ test("password login, wrong password, change revokes other sessions", async (t) 
   });
   assert.equal(newPw.status, 200);
 
-  // Access key login still works alongside passwords.
+  // Password change revokes the access key (G-12): it must not
+  // survive as a parallel credential.
   const keyLogin = await call(base, "POST", "/login", {
     body: { accessKey: boot.data.accessKey },
   });
-  assert.equal(keyLogin.status, 200);
+  assert.equal(keyLogin.status, 401);
 });
 
 test("set password for access-key user; short password rejected", async (t) => {

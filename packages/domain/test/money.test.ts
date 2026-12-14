@@ -114,7 +114,7 @@ async function deliver(
   allowPartial = false,
 ) {
   return ctx.service.deliverOrder(ctx.driverA.userId, ctx.merchantA.id, orderId, {
-    proof: { type: "photo", photoRef: "photo-1" },
+    proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
     collectedMinor,
     allowPartial,
   });

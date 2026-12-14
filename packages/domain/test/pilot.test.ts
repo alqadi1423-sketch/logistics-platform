@@ -95,7 +95,7 @@ async function toInTransit(ctx: Ctx, orderId: string, driver: any) {
 
 async function deliver(ctx: Ctx, orderId: string, driver: any, collectedMinor?: number) {
   return ctx.service.deliverOrder(driver.userId, ctx.merchantA.id, orderId, {
-    proof: { type: "photo", photoRef: "photo-1" },
+    proof: { type: "photo", photoRef: "proofs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" },
     collectedMinor,
     allowPartial: collectedMinor !== undefined,
   });
@@ -166,7 +166,7 @@ test("weekly report: exact pilot metrics for a known week", async () => {
     reason: "رفض العميل الاستلام",
   });
 
-  // O5: failed with no note -> "unspecified".
+  // O5: failed with no note -> canonical code "other" (G-10).
   ctx.setClock("2026-12-16T08:00:00.000Z");
   const o5 = await createAssigned(ctx, driverA2, 3000);
   await assign(ctx, o5.order.id, driverA2);
@@ -183,8 +183,10 @@ test("weekly report: exact pilot metrics for a known week", async () => {
     amountMinor: 20000,
   });
 
-  // O6: created late in the week, still new.
-  ctx.setClock("2026-12-20T23:00:00.000Z");
+  // O6: created late in the week, still new. 20:00Z is 23:00 in
+  // the merchant timezone (Asia/Riyadh, G-14) on the week's last
+  // local day; 23:00Z would already be the next local day.
+  ctx.setClock("2026-12-20T20:00:00.000Z");
   await createAssigned(ctx, driverA, 2000);
 
   // Outside the week entirely: must not leak into any number.
@@ -212,7 +214,7 @@ test("weekly report: exact pilot metrics for a known week", async () => {
   assert.deepEqual(
     report.failureReasons.slice().sort((a, b) => a.reason.localeCompare(b.reason)),
     [
-      { reason: "unspecified", count: 1 },
+      { reason: "other", count: 1 },
       { reason: "العنوان غير واضح", count: 1 },
     ].sort((a, b) => a.reason.localeCompare(b.reason)),
   );

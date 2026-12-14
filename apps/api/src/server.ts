@@ -13,12 +13,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   DomainError,
   haversineMeters,
+  isOrderReasonCode,
   LogisticsService,
   navigationUrl,
   OrderImportError,
+  REASON_CODES_BY_STATUS,
   SqliteRepository,
   toCsv,
 } from "../../../packages/domain/src/index.ts";
+import {
+  ProofPhotoError,
+  stripProofPhotoMetadata,
+  type ProofPhotoContentType,
+} from "./proof-photo.ts";
 import {
   createNotificationWorker,
   LogNotificationProvider,
@@ -168,6 +175,9 @@ const ERROR_STATUS: Record<string, number> = {
   SUBSCRIPTION_INACTIVE: 402,
   EMAIL_NOT_VERIFIED: 403,
   MERCHANT_SUSPENDED: 403,
+  // Wave 1: confirmation-code lockout (G-08), attempt cap (G-10).
+  CONFIRMATION_CODE_LOCKED: 423,
+  MAX_DELIVERY_ATTEMPTS: 409,
 };
 
 class HttpError extends Error {
@@ -369,14 +379,67 @@ function rejectUnknownKeys(
   }
 }
 
-/** Orders never expose the confirmation-code hash over HTTP. */
-function publicOrder(order: any): any {
-  const { confirmationCodeHash, ...rest } = order;
+/**
+ * Order view over HTTP (G-15 least privilege): confirmation-code
+ * fields never leave the server, and the tracking token — a
+ * bearer credential for the public tracking page — is shown only
+ * to the merchant manager (who shares/rotates the link). Staff,
+ * drivers, and API keys read the order without it.
+ */
+function publicOrder(order: any, includeTrackingToken = false): any {
+  const {
+    confirmationCodeHash,
+    confirmationCodeAttempts,
+    confirmationCodeLockedAt,
+    trackingToken,
+    ...rest
+  } = order;
+  if (includeTrackingToken) {
+    rest.trackingToken = trackingToken;
+  }
   // Normalize Phase D coordinates for pre-Phase-D stored orders.
   rest.pickupLocation = rest.pickupLocation ?? null;
   rest.dropoffLocation = rest.dropoffLocation ?? null;
   rest.externalRef = rest.externalRef ?? null;
+  rest.deliveryAttempts = rest.deliveryAttempts ?? 0;
   return rest;
+}
+
+/**
+ * Response fields that carry a one-time secret (G-07). Stored
+ * idempotency responses have these redacted at any depth, so a
+ * replay can never re-disclose a secret and the database never
+ * holds one in plaintext.
+ */
+const SECRET_RESPONSE_KEYS = new Set([
+  "accessKey",
+  "secret",
+  "token",
+  "csrfToken",
+  "devToken",
+  "trackingToken",
+  "confirmationCode",
+  "confirmationCodeHash",
+  "password",
+  "currentPassword",
+  "newPassword",
+  "keyHash",
+]);
+
+function redactSecretsDeep(value: any): any {
+  if (Array.isArray(value)) {
+    return value.map(redactSecretsDeep);
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, any> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = SECRET_RESPONSE_KEYS.has(key)
+        ? "[redacted]"
+        : redactSecretsDeep(entry);
+    }
+    return out;
+  }
+  return value;
 }
 
 interface Route {
@@ -397,6 +460,15 @@ interface Route {
   maxBodyBytes?: number;
   /** "text" reads a raw CSV body instead of JSON (order import). */
   bodyKind?: "json" | "text";
+  /**
+   * The response carries a one-time secret (access key, API-key or
+   * webhook secret, dev token, session token, tracking token).
+   * Such responses are never stored for idempotent replay in
+   * plaintext: the stored copy is redacted (G-07), so a replay
+   * returns the same resource with the secret as "[redacted]" and
+   * the caller reissues if they lost the original.
+   */
+  secretIssuing?: boolean;
   handler: (
     ctx: any,
   ) => Promise<{ status?: number; body?: unknown; raw?: boolean }>;
@@ -453,6 +525,9 @@ export interface AppOptions {
   webhookRetryBaseMs?: number;
   webhookMaxAttempts?: number;
   webhookAutoDisableAfter?: number;
+  /** User access-key lifetime (G-12); default 90 days / config. */
+  accessKeyTtlDays?: number;
+  accessKeyTtlMs?: number;
 }
 
 export function createApp(options: AppOptions = {}): any {
@@ -478,6 +553,13 @@ export function createApp(options: AppOptions = {}): any {
     options.signupEnabled ?? config?.signupEnabled ?? true;
   const auth = new AuthStore(db, {
     sessionTtlMs: options.sessionTtlMs ?? config?.sessionTtlMs,
+    accessKeyTtlMs:
+      options.accessKeyTtlMs ??
+      (options.accessKeyTtlDays !== undefined
+        ? options.accessKeyTtlDays * 24 * 60 * 60 * 1000
+        : config?.accessKeyTtlDays !== undefined
+          ? config.accessKeyTtlDays * 24 * 60 * 60 * 1000
+          : undefined),
   });
   const trustProxy =
     options.trustProxy ?? config?.trustProxy ?? process.env.TRUST_PROXY === "1";
@@ -532,6 +614,33 @@ export function createApp(options: AppOptions = {}): any {
   db.prepare("DELETE FROM idempotency_keys WHERE created_at < ?").run(
     new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString(),
   );
+  // G-07 migration: rows stored before redaction may hold plaintext
+  // secrets (access keys, tracking tokens). Redact them in place
+  // so no stored response contains a secret after upgrade.
+  {
+    const rows = db
+      .prepare("SELECT actor_id, key, response FROM idempotency_keys")
+      .all() as any[];
+    const update = db.prepare(
+      "UPDATE idempotency_keys SET response = ? WHERE actor_id = ? AND key = ?",
+    );
+    for (const row of rows) {
+      try {
+        const redacted = JSON.stringify(
+          redactSecretsDeep(JSON.parse(row.response)),
+        );
+        if (redacted !== row.response) {
+          update.run(redacted, row.actor_id, row.key);
+        }
+      } catch {
+        // Unparseable stored response: drop it rather than keep a
+        // possible secret; the mutation simply re-runs on replay.
+        db.prepare(
+          "DELETE FROM idempotency_keys WHERE actor_id = ? AND key = ?",
+        ).run(row.actor_id, row.key);
+      }
+    }
+  }
   // Serialize idempotent executions so two parallel replays of the
   // same key cannot both run the mutation.
   let idempotencyQueue: Promise<unknown> = Promise.resolve();
@@ -666,9 +775,20 @@ export function createApp(options: AppOptions = {}): any {
     return {
       ...user,
       emailVerified: user.emailVerified ?? false,
+      active: user.active !== false,
       driverId: driver?.id ?? null,
       merchantName: merchant?.name ?? null,
     };
+  }
+
+  /** Only the merchant manager sees an order's tracking token (G-15). */
+  async function viewerSeesTrackingToken(
+    actorId: string | null,
+    apiKey: any,
+  ): Promise<boolean> {
+    if (apiKey || !actorId) return false;
+    const actor = await repo.getUser(actorId);
+    return actor?.role === "merchant_manager";
   }
 
   function isHttps(req: any): boolean {
@@ -734,31 +854,20 @@ export function createApp(options: AppOptions = {}): any {
   /**
    * Validates and stores an uploaded proof photo (base64). Strict:
    * declared type must match the magic bytes, decoded size capped,
-   * file named by content hash so the stored reference reveals
-   * nothing and identical photos deduplicate. Returns the photoRef.
+   * EXIF/metadata stripped before storage (G-09 — a driver's photo
+   * must not leak GPS/device data), file named by the stripped
+   * content hash so the stored reference reveals nothing and
+   * identical photos deduplicate. Returns the photoRef, the only
+   * shape the domain accepts as photo proof.
    */
   function storeProofPhoto(proof: any): string {
-    const types: Record<string, { ext: string; magic: (b: Buffer) => boolean }> =
-      {
-        "image/jpeg": {
-          ext: "jpg",
-          magic: (b) => b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
-        },
-        "image/png": {
-          ext: "png",
-          magic: (b) =>
-            b.length > 8 &&
-            b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47,
-        },
-        "image/webp": {
-          ext: "webp",
-          magic: (b) =>
-            b.length > 12 &&
-            b.toString("ascii", 0, 4) === "RIFF" &&
-            b.toString("ascii", 8, 12) === "WEBP",
-        },
-      };
-    const spec = types[String(proof?.photoContentType ?? "")];
+    const types: Record<string, { ext: string }> = {
+      "image/jpeg": { ext: "jpg" },
+      "image/png": { ext: "png" },
+      "image/webp": { ext: "webp" },
+    };
+    const contentType = String(proof?.photoContentType ?? "");
+    const spec = types[contentType];
     if (!spec) {
       throw new HttpError(
         400,
@@ -783,17 +892,22 @@ export function createApp(options: AppOptions = {}): any {
         `Proof photo must be at most ${MAX_PROOF_PHOTO_BYTES} bytes`,
       );
     }
-    if (!spec.magic(bytes)) {
-      throw new HttpError(
-        400,
-        "VALIDATION",
-        "Proof photo content does not match its declared type",
+    let stripped: Buffer;
+    try {
+      stripped = stripProofPhotoMetadata(
+        bytes,
+        contentType as ProofPhotoContentType,
       );
+    } catch (error) {
+      if (error instanceof ProofPhotoError) {
+        throw new HttpError(400, "VALIDATION", error.message);
+      }
+      throw error;
     }
-    const hash = createHash("sha256").update(bytes).digest("hex");
+    const hash = createHash("sha256").update(stripped).digest("hex");
     const filename = `${hash}.${spec.ext}`;
     try {
-      writeFileSync(join(proofsDir, filename), bytes, { flag: "wx" });
+      writeFileSync(join(proofsDir, filename), stripped, { flag: "wx" });
     } catch (error: any) {
       if (error?.code !== "EEXIST") throw error;
     }
@@ -831,6 +945,7 @@ export function createApp(options: AppOptions = {}): any {
       pattern: /^\/bootstrap$/,
       rateLimit: "bootstrap", bodyFields: ["name", "email", "password"],
       auth: false,
+      secretIssuing: true,
       handler: async ({ body, req, res }) => {
         let admin;
         try {
@@ -852,6 +967,7 @@ export function createApp(options: AppOptions = {}): any {
           body: {
             user: await userView(admin.id),
             accessKey,
+            accessKeyExpiresAt: auth.accessKeyInfo(admin.id)?.expiresAt ?? null,
             token,
             ...issueVerification(admin.id),
           },
@@ -864,6 +980,7 @@ export function createApp(options: AppOptions = {}): any {
       rateLimit: "login",
       bodyFields: ["accessKey", "userId", "email", "password"],
       auth: false,
+      secretIssuing: true,
       handler: async ({ body, req, res }) => {
         let userId: string | null = null;
         if (body.email !== undefined || body.password !== undefined) {
@@ -888,9 +1005,20 @@ export function createApp(options: AppOptions = {}): any {
             throw new HttpError(401, "UNAUTHORIZED", "Invalid access key");
           }
         }
+        // Disabled users cannot log in by password or access key
+        // (G-11). Checked only after the credential verified, so
+        // the response does not enumerate accounts.
+        const loginUser = await repo.getUser(userId);
+        if (!loginUser || loginUser.active === false) {
+          throw new HttpError(
+            403,
+            "ACCOUNT_DISABLED",
+            "This account is disabled; contact your merchant manager",
+            "هذا الحساب معطّل؛ تواصل مع مدير المتجر.",
+          );
+        }
         // Suspended merchant (Phase F): members cannot log in;
         // platform admin (no merchant) is unaffected.
-        const loginUser = await repo.getUser(userId);
         if (loginUser?.merchantId) {
           const merchant = await repo.getMerchant(loginUser.merchantId);
           if (merchant?.status === "suspended") {
@@ -952,8 +1080,11 @@ export function createApp(options: AppOptions = {}): any {
           throw new HttpError(401, "UNAUTHORIZED", "Invalid current password");
         }
         await maybeSetPassword(actorId, body.newPassword);
-        // Changing the password revokes every other session.
+        // Changing the password revokes every other session and
+        // the access key (G-12): a leaked key must not survive a
+        // password change. Reissue from the account page if needed.
         auth.revokeAllSessions(actorId, token);
+        auth.revokeAccessKey(actorId);
         return { body: { ok: true } };
       },
     },
@@ -963,6 +1094,7 @@ export function createApp(options: AppOptions = {}): any {
       bodyFields: ["email"],
       rateLimit: "passwordReset",
       auth: false,
+      secretIssuing: true,
       handler: async ({ body }) => {
         // Always 202: never reveal whether the email exists.
         const email =
@@ -1008,7 +1140,9 @@ export function createApp(options: AppOptions = {}): any {
           );
         }
         await auth.setPassword(userId, body.newPassword);
+        // Reset revokes all sessions and the access key (G-12).
         auth.revokeAllSessions(userId);
+        auth.revokeAccessKey(userId);
         return { body: { ok: true } };
       },
     },
@@ -1018,6 +1152,7 @@ export function createApp(options: AppOptions = {}): any {
       bodyFields: [],
       rateLimit: "passwordReset",
       auth: true,
+      secretIssuing: true,
       handler: async ({ actorId }) => {
         const user = await repo.getUser(actorId);
         if (user?.emailVerified) {
@@ -1049,6 +1184,46 @@ export function createApp(options: AppOptions = {}): any {
       },
     },
     {
+      // Own access-key metadata (G-12): existence + expiry, never
+      // the key itself.
+      method: "GET",
+      pattern: /^\/auth\/access-key$/,
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { accessKey: auth.accessKeyInfo(actorId) },
+      }),
+    },
+    {
+      // Self-revocation (G-12): kills the caller's access key
+      // immediately; the current session is unaffected.
+      method: "POST",
+      pattern: /^\/auth\/access-key\/revoke$/,
+      bodyFields: [],
+      auth: true,
+      handler: async ({ actorId }) => ({
+        body: { ok: true, revoked: auth.revokeAccessKey(actorId) },
+      }),
+    },
+    {
+      // Self-reissue (G-12): replaces any existing key (the old
+      // one stops working) and returns the new secret once.
+      method: "POST",
+      pattern: /^\/auth\/access-key\/reissue$/,
+      bodyFields: [],
+      auth: true,
+      secretIssuing: true,
+      handler: async ({ actorId }) => {
+        const accessKey = auth.issueAccessKey(actorId);
+        return {
+          body: {
+            accessKey,
+            accessKeyExpiresAt:
+              auth.accessKeyInfo(actorId)?.expiresAt ?? null,
+          },
+        };
+      },
+    },
+    {
       method: "POST",
       pattern: /^\/merchants$/,
       bodyFields: ["name"],
@@ -1064,6 +1239,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/users$/,
       auth: true,
+      secretIssuing: true,
       bodyFields: ["name", "email", "role", "password"],
       handler: async ({ actorId, params, body }) => {
         const user = await service.createUser(actorId, params.merchantId, {
@@ -1075,7 +1251,12 @@ export function createApp(options: AppOptions = {}): any {
         const accessKey = auth.issueAccessKey(user.id);
         return {
           status: 201,
-          body: { user, accessKey, ...issueVerification(user.id) },
+          body: {
+            user,
+            accessKey,
+            accessKeyExpiresAt: auth.accessKeyInfo(user.id)?.expiresAt ?? null,
+            ...issueVerification(user.id),
+          },
         };
       },
     },
@@ -1088,9 +1269,110 @@ export function createApp(options: AppOptions = {}): any {
       }),
     },
     {
+      // Disable a member login (G-11): manager/platform-admin,
+      // last-manager protected in the domain; live sessions are
+      // revoked here so access ends immediately.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/users\/(?<userId>[^/]+)\/disable$/,
+      auth: true,
+      bodyFields: ["reason"],
+      handler: async ({ actorId, params, body }) => {
+        const user = await service.disableUser(
+          actorId,
+          params.merchantId,
+          params.userId,
+          { reason: body.reason ?? null },
+        );
+        auth.revokeAllSessions(user.id);
+        return { body: { user } };
+      },
+    },
+    {
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/users\/(?<userId>[^/]+)\/enable$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => ({
+        body: {
+          user: await service.enableUser(
+            actorId,
+            params.merchantId,
+            params.userId,
+          ),
+        },
+      }),
+    },
+    {
+      // Role change manager<->staff (G-11); demoting the last
+      // active manager is rejected by the domain.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/users\/(?<userId>[^/]+)\/role$/,
+      auth: true,
+      bodyFields: ["role"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          user: await service.changeUserRole(
+            actorId,
+            params.merchantId,
+            params.userId,
+            body.role,
+          ),
+        },
+      }),
+    },
+    {
+      // Manager revokes a member's access key (G-12).
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/users\/(?<userId>[^/]+)\/access-key\/revoke$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => {
+        const target = await service.authorizeMerchantUserAdministration(
+          actorId,
+          params.merchantId,
+          params.userId,
+        );
+        return {
+          body: { ok: true, revoked: auth.revokeAccessKey(target.id) },
+        };
+      },
+    },
+    {
+      // Manager reissues a member's access key (G-12): the old key
+      // stops working; the new secret is returned once for the
+      // manager to hand over.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/users\/(?<userId>[^/]+)\/access-key\/reissue$/,
+      auth: true,
+      bodyFields: [],
+      secretIssuing: true,
+      handler: async ({ actorId, params }) => {
+        const target = await service.authorizeMerchantUserAdministration(
+          actorId,
+          params.merchantId,
+          params.userId,
+        );
+        const accessKey = auth.issueAccessKey(target.id);
+        return {
+          body: {
+            userId: target.id,
+            accessKey,
+            accessKeyExpiresAt:
+              auth.accessKeyInfo(target.id)?.expiresAt ?? null,
+          },
+        };
+      },
+    },
+    {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/drivers$/,
       auth: true,
+      secretIssuing: true,
       bodyFields: ["name", "email", "phone", "vehicle", "password"],
       handler: async ({ actorId, params, body }) => {
         const driver = await service.createDriver(actorId, params.merchantId, {
@@ -1103,7 +1385,13 @@ export function createApp(options: AppOptions = {}): any {
         const accessKey = auth.issueAccessKey(driver.userId);
         return {
           status: 201,
-          body: { driver, accessKey, ...issueVerification(driver.userId) },
+          body: {
+            driver,
+            accessKey,
+            accessKeyExpiresAt:
+              auth.accessKeyInfo(driver.userId)?.expiresAt ?? null,
+            ...issueVerification(driver.userId),
+          },
         };
       },
     },
@@ -1113,6 +1401,27 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       handler: async ({ actorId, params }) => ({
         body: { drivers: await service.listDrivers(actorId, params.merchantId) },
+      }),
+    },
+    {
+      // Activate/deactivate a driver profile (G-11). Deactivation
+      // blocks assignment and field work immediately; the login
+      // stays usable for read/acknowledge unless also disabled.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/active$/,
+      auth: true,
+      bodyFields: ["active", "reason"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          driver: await service.setDriverActive(
+            actorId,
+            params.merchantId,
+            params.driverId,
+            body.active,
+            { reason: body.reason ?? null },
+          ),
+        },
       }),
     },
     {
@@ -1140,7 +1449,15 @@ export function createApp(options: AppOptions = {}): any {
         const order = apiKey
           ? await service.apiCreateOrder(apiKey, input)
           : await service.createOrder(actorId, params.merchantId, input);
-        return { status: 201, body: { order: publicOrder(order) } };
+        return {
+          status: 201,
+          body: {
+            order: publicOrder(
+              order,
+              await viewerSeesTrackingToken(actorId, apiKey),
+            ),
+          },
+        };
       },
     },
     {
@@ -1152,7 +1469,10 @@ export function createApp(options: AppOptions = {}): any {
         const orders = apiKey
           ? await service.apiListOrders(apiKey)
           : await service.listOrders(actorId, params.merchantId);
-        return { body: { orders: orders.map(publicOrder) } };
+        const includeToken = await viewerSeesTrackingToken(actorId, apiKey);
+        return {
+          body: { orders: orders.map((o) => publicOrder(o, includeToken)) },
+        };
       },
     },
     {
@@ -1173,7 +1493,41 @@ export function createApp(options: AppOptions = {}): any {
               params.merchantId,
               params.externalRef,
             );
-        return { body: { order: publicOrder(order) } };
+        return {
+          body: {
+            order: publicOrder(
+              order,
+              await viewerSeesTrackingToken(actorId, apiKey),
+            ),
+          },
+        };
+      },
+    },
+    {
+      // Stuck-order escalation list (G-10); before /orders/:orderId
+      // so "stuck" is not read as an order id.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/orders\/stuck$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => {
+        const raw = query.get("thresholdHours");
+        const stuck = await service.listStuckOrders(
+          actorId,
+          params.merchantId,
+          raw === null ? {} : { thresholdHours: Number(raw) },
+        );
+        const includeToken = await viewerSeesTrackingToken(actorId, null);
+        return {
+          body: {
+            stuckOrders: stuck.map((entry) => ({
+              order: publicOrder(entry.order, includeToken),
+              statusSince: entry.statusSince,
+              ageHours: entry.ageHours,
+              deliveryAttempts: entry.deliveryAttempts,
+              awaitingManagerDecision: entry.awaitingManagerDecision,
+            })),
+          },
+        };
       },
     },
     {
@@ -1185,7 +1539,9 @@ export function createApp(options: AppOptions = {}): any {
         const order = apiKey
           ? await service.apiGetOrder(apiKey, params.orderId)
           : await service.getOrder(actorId, params.merchantId, params.orderId);
-        if (apiKey) return { body: { order: publicOrder(order) } };
+        if (apiKey) {
+          return { body: { order: publicOrder(order, false) } };
+        }
         // Detail drawer (UX rebuild): status timeline + proof kinds.
         // Photo storage references stay internal.
         const events = await service.listOrderEvents(
@@ -1198,16 +1554,26 @@ export function createApp(options: AppOptions = {}): any {
           params.merchantId,
           params.orderId,
         );
+        const changes = await service.listOrderChanges(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
         return {
           body: {
-            order: publicOrder(order),
+            order: publicOrder(
+              order,
+              await viewerSeesTrackingToken(actorId, null),
+            ),
             events: events.map((e) => ({
               fromStatus: e.fromStatus,
               toStatus: e.toStatus,
               note: e.note,
+              reasonCode: e.reasonCode ?? null,
               at: e.at,
             })),
             proofs: proofs.map((pr) => ({ type: pr.type, at: pr.at })),
+            changes,
           },
         };
       },
@@ -1229,7 +1595,7 @@ export function createApp(options: AppOptions = {}): any {
           params.orderId,
           body.driverId,
         );
-        return { body: { order: publicOrder(order) } };
+        return { body: { order: publicOrder(order, true) } };
       },
     },
     {
@@ -1244,7 +1610,7 @@ export function createApp(options: AppOptions = {}): any {
           params.merchantId,
           params.orderId,
         );
-        return { body: { order: publicOrder(order) } };
+        return { body: { order: publicOrder(order, true) } };
       },
     },
     {
@@ -1252,16 +1618,42 @@ export function createApp(options: AppOptions = {}): any {
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/status$/,
       auth: true,
-      bodyFields: ["to", "note"],
+      bodyFields: ["to", "note", "reasonCode"],
       handler: async ({ actorId, params, body }) => {
+        // Canonical reason codes are required at HTTP for outcome
+        // transitions (G-10); the domain validates the same rule
+        // for structured callers.
+        if (["failed", "returned", "cancelled"].includes(body.to)) {
+          const allowed =
+            REASON_CODES_BY_STATUS[
+              body.to as "failed" | "returned" | "cancelled"
+            ];
+          if (
+            !isOrderReasonCode(body.reasonCode) ||
+            !allowed.includes(body.reasonCode)
+          ) {
+            throw new HttpError(
+              400,
+              "VALIDATION",
+              `reasonCode is required for ${body.to} and must be one of: ${allowed.join(", ")}`,
+            );
+          }
+        }
         const order = await service.advanceOrderStatus(
           actorId,
           params.merchantId,
           params.orderId,
           body.to,
-          body.note ?? null,
+          { reasonCode: body.reasonCode, note: body.note ?? null },
         );
-        return { body: { order: publicOrder(order) } };
+        return {
+          body: {
+            order: publicOrder(
+              order,
+              await viewerSeesTrackingToken(actorId, null),
+            ),
+          },
+        };
       },
     },
     {
@@ -1281,7 +1673,17 @@ export function createApp(options: AppOptions = {}): any {
         // Photo upload (Phase D): validate + store the file here,
         // the domain only ever sees the resulting reference.
         let proof = body.proof;
-        if (proof?.type === "photo" && proof.photoBase64 !== undefined) {
+        if (proof?.type === "photo") {
+          // Only an uploaded photo counts (G-09): a caller-supplied
+          // photoRef is never accepted over HTTP, so a stored
+          // reference cannot be replayed as proof for another order.
+          if (proof.photoBase64 === undefined) {
+            throw new HttpError(
+              400,
+              "VALIDATION",
+              "Photo proof must be uploaded as photoBase64 with photoContentType",
+            );
+          }
           proof = { type: "photo", photoRef: storeProofPhoto(proof) };
         }
         const result = await service.deliverOrder(
@@ -1297,7 +1699,7 @@ export function createApp(options: AppOptions = {}): any {
         );
         return {
           body: {
-            order: publicOrder(result.order),
+            order: publicOrder(result.order, false),
             proof: result.proof,
             cod: result.cod,
           },
@@ -1309,15 +1711,132 @@ export function createApp(options: AppOptions = {}): any {
       pattern:
         /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/return$/,
       auth: true,
-      bodyFields: ["reason", "conditionNote"],
+      bodyFields: ["reason", "reasonCode", "note", "conditionNote"],
       handler: async ({ actorId, params, body }) => {
+        if (
+          !isOrderReasonCode(body.reasonCode) ||
+          !REASON_CODES_BY_STATUS.returned.includes(body.reasonCode)
+        ) {
+          throw new HttpError(
+            400,
+            "VALIDATION",
+            `reasonCode is required for returned and must be one of: ${REASON_CODES_BY_STATUS.returned.join(", ")}`,
+          );
+        }
         const orderReturn = await service.markOrderReturned(
           actorId,
           params.merchantId,
           params.orderId,
-          { reason: body.reason, conditionNote: body.conditionNote ?? null },
+          {
+            reasonCode: body.reasonCode,
+            // Legacy free-text "reason" is kept as the note.
+            note: body.note ?? body.reason ?? null,
+            conditionNote: body.conditionNote ?? null,
+          },
         );
         return { status: 201, body: { return: orderReturn } };
+      },
+    },
+    {
+      // Edit an order before pickup (G-10); change-logged in domain.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/edit$/,
+      auth: true,
+      bodyFields: [
+        "customerName", "customerPhone", "pickupAddress",
+        "dropoffAddress", "pickupLocation", "dropoffLocation",
+        "items", "codAmountMinor", "note",
+      ],
+      handler: async ({ actorId, params, body }) => {
+        rejectUnknownKeys(body.items, ["description", "quantity"], "items");
+        rejectUnknownKeys(body.pickupLocation, ["lat", "lng"], "pickupLocation");
+        rejectUnknownKeys(body.dropoffLocation, ["lat", "lng"], "dropoffLocation");
+        const order = await service.editOrder(
+          actorId,
+          params.merchantId,
+          params.orderId,
+          body,
+        );
+        return {
+          body: {
+            order: publicOrder(
+              order,
+              await viewerSeesTrackingToken(actorId, null),
+            ),
+          },
+        };
+      },
+    },
+    {
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/changes$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          changes: await service.listOrderChanges(
+            actorId,
+            params.merchantId,
+            params.orderId,
+          ),
+        },
+      }),
+    },
+    {
+      // Manager approves one retry past the attempt cap (G-10).
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/approve-retry$/,
+      auth: true,
+      bodyFields: ["note"],
+      handler: async ({ actorId, params, body }) => {
+        const order = await service.approveDeliveryRetry(
+          actorId,
+          params.merchantId,
+          params.orderId,
+          { note: body.note ?? null },
+        );
+        return { body: { order: publicOrder(order, true) } };
+      },
+    },
+    {
+      // Manager resets the confirmation code (G-08): fresh code to
+      // the customer via outbox, attempts/lock cleared. The code
+      // itself is never in this response.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/confirmation-code\/reset$/,
+      auth: true,
+      bodyFields: [],
+      handler: async ({ actorId, params }) => {
+        const order = await service.resetOrderConfirmationCode(
+          actorId,
+          params.merchantId,
+          params.orderId,
+        );
+        return { body: { ok: true, order: publicOrder(order, true) } };
+      },
+    },
+    {
+      // Manager rotates the tracking token (G-08): old link 404s,
+      // new token returned once and sent to the customer.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/tracking-token\/rotate$/,
+      auth: true,
+      bodyFields: [],
+      secretIssuing: true,
+      handler: async ({ actorId, params }) => {
+        const { order, trackingToken } =
+          await service.rotateOrderTrackingToken(
+            actorId,
+            params.merchantId,
+            params.orderId,
+          );
+        return {
+          body: { trackingToken, order: publicOrder(order, true) },
+        };
       },
     },
     {
@@ -1357,10 +1876,230 @@ export function createApp(options: AppOptions = {}): any {
       method: "GET",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/handovers$/,
       auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: {
+          handovers: await service.listCodHandovers(
+            actorId,
+            params.merchantId,
+            query.get("driverId") ?? undefined,
+          ),
+        },
+      }),
+    },
+    {
+      // Driver acknowledges a cash handover (G-04), own only.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/handovers\/(?<handoverId>[^/]+)\/acknowledge$/,
+      auth: true,
+      bodyFields: [],
       handler: async ({ actorId, params }) => ({
         body: {
-          handovers: await service.listCodHandovers(actorId, params.merchantId),
+          handover: await service.acknowledgeCodHandover(
+            actorId,
+            params.merchantId,
+            params.handoverId,
+          ),
         },
+      }),
+    },
+    {
+      // Driver disputes a cash handover with a reason (G-04).
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/handovers\/(?<handoverId>[^/]+)\/dispute$/,
+      auth: true,
+      bodyFields: ["reason"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          handover: await service.disputeCodHandover(
+            actorId,
+            params.merchantId,
+            params.handoverId,
+            { reason: body.reason },
+          ),
+        },
+      }),
+    },
+    {
+      // Manager resolves a handover dispute (G-04).
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/handovers\/(?<handoverId>[^/]+)\/resolve-dispute$/,
+      auth: true,
+      bodyFields: ["resolutionNote", "note"],
+      handler: async ({ actorId, params, body }) => ({
+        body: {
+          handover: await service.resolveCodHandoverDispute(
+            actorId,
+            params.merchantId,
+            params.handoverId,
+            { resolutionNote: body.resolutionNote ?? body.note },
+          ),
+        },
+      }),
+    },
+    {
+      // Reverse (part of) a handover via the cash ledger (G-01).
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/handovers\/(?<handoverId>[^/]+)\/reverse$/,
+      auth: true,
+      bodyFields: ["amountMinor", "reason", "note"],
+      handler: async ({ actorId, params, body }) => ({
+        status: 201,
+        body: {
+          adjustment: await service.reverseCodHandover(
+            actorId,
+            params.merchantId,
+            params.handoverId,
+            {
+              amountMinor: body.amountMinor,
+              reason: body.reason,
+              note: body.note ?? null,
+            },
+          ),
+        },
+      }),
+    },
+    {
+      // Record a cash adjustment for a driver (G-01), manager only.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/drivers\/(?<driverId>[^/]+)\/cash-adjustments$/,
+      auth: true,
+      bodyFields: [
+        "kind", "amountMinor", "reason", "note",
+        "handoverId", "collectionId",
+      ],
+      handler: async ({ actorId, params, body }) => ({
+        status: 201,
+        body: {
+          adjustment: await service.recordCashAdjustment(
+            actorId,
+            params.merchantId,
+            params.driverId,
+            {
+              kind: body.kind,
+              amountMinor: body.amountMinor,
+              reason: body.reason,
+              note: body.note ?? null,
+              handoverId: body.handoverId ?? null,
+              collectionId: body.collectionId ?? null,
+            },
+          ),
+        },
+      }),
+    },
+    {
+      // Cash adjustment ledger (G-01): manager all, driver own.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/cash-adjustments$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: {
+          adjustments: await service.listCashAdjustments(
+            actorId,
+            params.merchantId,
+            query.get("driverId") ?? undefined,
+          ),
+        },
+      }),
+    },
+    {
+      // Customer debts from partial COD (G-03).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/customer-debts$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: {
+          debts: await service.listCustomerDebts(actorId, params.merchantId, {
+            onlyOutstanding: query.get("onlyOutstanding") !== "false",
+          }),
+        },
+      }),
+    },
+    {
+      method: "GET",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/customer-debt$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: {
+          debt: await service.getCustomerDebt(
+            actorId,
+            params.merchantId,
+            params.orderId,
+          ),
+        },
+      }),
+    },
+    {
+      // Later collection of a customer debt (G-03), manager records.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/debt-collections$/,
+      auth: true,
+      bodyFields: ["amountMinor", "collectedBy", "driverId", "note"],
+      handler: async ({ actorId, params, body }) => ({
+        status: 201,
+        body: {
+          collection: await service.recordDebtCollection(
+            actorId,
+            params.merchantId,
+            params.orderId,
+            {
+              amountMinor: body.amountMinor,
+              collectedBy: body.collectedBy,
+              driverId: body.driverId ?? null,
+              note: body.note ?? null,
+            },
+          ),
+        },
+      }),
+    },
+    {
+      // Write off (part of) a customer debt (G-03), manager only.
+      method: "POST",
+      pattern:
+        /^\/merchants\/(?<merchantId>[^/]+)\/orders\/(?<orderId>[^/]+)\/debt-write-off$/,
+      auth: true,
+      bodyFields: ["amountMinor", "reason"],
+      handler: async ({ actorId, params, body }) => ({
+        status: 201,
+        body: {
+          writeOff: await service.writeOffCustomerDebt(
+            actorId,
+            params.merchantId,
+            params.orderId,
+            { amountMinor: body.amountMinor, reason: body.reason },
+          ),
+        },
+      }),
+    },
+    {
+      // Notification outbox (G-15): manager only, payloads redacted
+      // by the domain service.
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/notifications$/,
+      auth: true,
+      handler: async ({ actorId, params, query }) => ({
+        body: {
+          notifications: await service.listNotifications(
+            actorId,
+            params.merchantId,
+            (query.get("status") ?? undefined) as any,
+          ),
+        },
+      }),
+    },
+    {
+      // Merchant audit log (manager only in the domain).
+      method: "GET",
+      pattern: /^\/merchants\/(?<merchantId>[^/]+)\/audit$/,
+      auth: true,
+      handler: async ({ actorId, params }) => ({
+        body: { audit: await service.listAuditLog(actorId, params.merchantId) },
       }),
     },
     {
@@ -1403,8 +2142,9 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       apiKeyScope: "reports:read",
       handler: async ({ actorId, apiKey, params, query }) => {
-        const date =
-          query.get("date") ?? new Date().toISOString().slice(0, 10);
+        // Default date is merchant-local today (G-14), resolved in
+        // the domain from the merchant timezone — never UTC today.
+        const date = query.get("date") ?? undefined;
         return {
           body: {
             report: apiKey
@@ -1422,11 +2162,9 @@ export function createApp(options: AppOptions = {}): any {
       handler: async ({ actorId, params, query }) => {
         let weekStart = query.get("weekStart");
         if (!weekStart) {
-          // Default: Monday of the current UTC week.
-          const now = new Date();
-          const monday = new Date(
-            Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
-          );
+          // Default: Monday of the merchant-local current week.
+          const today = await service.merchantLocalToday(params.merchantId);
+          const monday = new Date(`${today}T00:00:00.000Z`);
           monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7));
           weekStart = monday.toISOString().slice(0, 10);
         }
@@ -1582,7 +2320,10 @@ export function createApp(options: AppOptions = {}): any {
       auth: true,
       handler: async ({ actorId }) => {
         const { driver, orders } = await service.listDriverToday(actorId);
-        const location = await repo.getDriverLocation(driver.id);
+        const location =
+          driver.locationSharing === true
+            ? await repo.getDriverLocation(driver.id)
+            : null;
         const cod = await service.driverCodSummary(
           actorId,
           driver.merchantId,
@@ -1600,8 +2341,7 @@ export function createApp(options: AppOptions = {}): any {
             cod,
             orders: orders.map((order) => ({
               // Driver never needs the customer's tracking token.
-              ...publicOrder({ ...order, trackingToken: undefined }),
-              trackingToken: undefined,
+              ...publicOrder(order, false),
               distanceMeters:
                 location && order.dropoffLocation
                   ? haversineMeters(location, order.dropoffLocation)
@@ -1706,6 +2446,7 @@ export function createApp(options: AppOptions = {}): any {
       rateLimit: "signup",
       bodyFields: ["merchantName", "managerName", "email", "password"],
       auth: false,
+      secretIssuing: true,
       handler: async ({ body }) => {
         if (!signupEnabled) {
           throw new HttpError(
@@ -1784,7 +2525,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/settings$/,
       auth: true,
-      bodyFields: ["name", "phone", "city", "logoUrl", "notificationPreferences"],
+      bodyFields: ["name", "phone", "city", "logoUrl", "notificationPreferences", "timezone"],
       handler: async ({ actorId, params, body }) => {
         rejectUnknownKeys(
           body.notificationPreferences,
@@ -1800,6 +2541,7 @@ export function createApp(options: AppOptions = {}): any {
             city: body.city,
             logoUrl: body.logoUrl,
             notificationPreferences: body.notificationPreferences,
+            timezone: body.timezone,
           },
         );
         return { body: { merchant } };
@@ -1856,6 +2598,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/api-keys$/,
       auth: true,
+      secretIssuing: true,
       bodyFields: ["name", "scopes"],
       handler: async ({ actorId, params, body }) => {
         const { apiKey, secret } = await service.createApiKey(
@@ -1897,6 +2640,7 @@ export function createApp(options: AppOptions = {}): any {
       method: "POST",
       pattern: /^\/merchants\/(?<merchantId>[^/]+)\/webhooks$/,
       auth: true,
+      secretIssuing: true,
       bodyFields: ["url", "events"],
       handler: async ({ actorId, params, body }) => {
         await assertWebhookUrl(body.url);
@@ -2531,10 +3275,21 @@ export function createApp(options: AppOptions = {}): any {
             );
             return;
           }
-          // Suspension takes effect immediately, even for sessions
-          // opened before it (logout stays available).
+          // Disabled users and suspended merchants lose access
+          // immediately, even for sessions opened before (G-11;
+          // logout stays available).
           if (path !== "/logout") {
             const actor = await repo.getUser(actorId);
+            if (!actor || actor.active === false) {
+              sendError(
+                res,
+                403,
+                "ACCOUNT_DISABLED",
+                "This account is disabled; contact your merchant manager",
+                { messageAr: "هذا الحساب معطّل؛ تواصل مع مدير المتجر." },
+              );
+              return;
+            }
             if (actor?.merchantId) {
               const merchant = await repo.getMerchant(actor.merchantId);
               if (merchant?.status === "suspended") {
@@ -2608,17 +3363,18 @@ export function createApp(options: AppOptions = {}): any {
       // different request is a clear 409 conflict. Only successful
       // merchant/driver mutations are stored.
       const idempotencyKey = req.headers["idempotency-key"];
-      // Secret-issuing routes are never stored for replay: their
-      // responses carry a one-time secret.
-      const secretIssuingRoute =
-        /\/api-keys$/.test(path) || /\/webhooks$/.test(path);
+      // Secret-issuing routes (route.secretIssuing) participate in
+      // deduplication but their stored response is redacted (G-07):
+      // the database never holds a plaintext secret and a replay
+      // returns "[redacted]" in its place. The same redaction is
+      // applied to every stored response, since ordinary order
+      // views can carry a tracking token for the manager.
       const idempotencyActor =
         actorId ?? (apiKey ? `api-key:${apiKey.id}` : null);
       const idempotent =
         req.method === "POST" &&
         route.auth &&
         idempotencyActor !== null &&
-        !secretIssuingRoute &&
         (path.startsWith("/merchants/") || path.startsWith("/driver/")) &&
         typeof idempotencyKey === "string" &&
         idempotencyKey.length > 0;
@@ -2665,7 +3421,7 @@ export function createApp(options: AppOptions = {}): any {
               path,
               requestHash,
               status,
-              JSON.stringify(result.body ?? {}),
+              JSON.stringify(redactSecretsDeep(result.body ?? {})),
               new Date().toISOString(),
             );
           }

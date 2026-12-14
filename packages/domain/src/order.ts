@@ -15,7 +15,10 @@ const TRANSITIONS: Record<OrderStatus, readonly OrderStatus[]> = {
   assigned: ["picked_up", "new", "cancelled"],
   picked_up: ["in_transit", "returned"],
   in_transit: ["delivered", "failed", "returned"],
-  failed: ["in_transit", "returned"],
+  // failed -> cancelled exists for the manager decision after the
+  // delivery-attempt cap is exhausted (G-10); the service layer
+  // rejects it before the cap, so the table alone is not the rule.
+  failed: ["in_transit", "returned", "cancelled"],
   delivered: [],
   returned: [],
   cancelled: [],

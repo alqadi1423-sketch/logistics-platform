@@ -29,11 +29,42 @@ export interface MerchantNotificationPreferences {
   merchantOutcomeAlerts: boolean;
 }
 
+/** Default merchant timezone (Wave 1, G-14): first market is Saudi Arabia. */
+export const DEFAULT_MERCHANT_TIMEZONE = "Asia/Riyadh";
+
+/**
+ * True for a usable IANA timezone name. Intl is the authority; a
+ * bare UTC offset such as "+03:00" is not an IANA name and is
+ * rejected even though some Intl implementations accept it.
+ */
+export function isValidIanaTimezone(value: unknown): value is string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 64 ||
+    !/^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+)*$/.test(value)
+  ) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** A tenant. Every operational record belongs to exactly one merchant. */
 export interface Merchant {
   id: string;
   name: string;
   createdAt: string;
+  /**
+   * IANA timezone defining the merchant's business day for reports
+   * (G-14). Absent on pre-Wave-1 records = DEFAULT_MERCHANT_TIMEZONE.
+   * Timestamps themselves stay ISO-8601 UTC everywhere.
+   */
+  timezone?: string;
   /** Phase F. Absent on pre-Phase-F records = "active". */
   status?: MerchantStatus;
   suspendedAt?: string | null;
@@ -42,6 +73,12 @@ export interface Merchant {
   origin?: MerchantOrigin;
   profile?: MerchantProfile;
   notificationPreferences?: MerchantNotificationPreferences;
+}
+
+export function merchantTimezone(merchant: Merchant): string {
+  return isValidIanaTimezone(merchant.timezone)
+    ? merchant.timezone
+    : DEFAULT_MERCHANT_TIMEZONE;
 }
 
 export function merchantStatus(merchant: Merchant): MerchantStatus {
@@ -186,7 +223,19 @@ export interface User {
   role: Role;
   /** Set true only via the email-verification token flow (Phase B). */
   emailVerified?: boolean;
+  /**
+   * Wave 1 (G-11): false = disabled login. Absent on older records
+   * means active. A disabled user cannot act in the domain at all;
+   * the API layer must also refuse login/session use (Part B).
+   */
+  active?: boolean;
+  disabledAt?: string | null;
+  disabledReason?: string | null;
   createdAt: string;
+}
+
+export function userActive(user: User): boolean {
+  return user.active !== false;
 }
 
 export interface Driver {
@@ -197,7 +246,10 @@ export interface Driver {
   name: string;
   phone: string;
   vehicle: string | null;
+  /** False = deactivated driver (G-11): no assignment or field work. */
   active: boolean;
+  disabledAt?: string | null;
+  disabledReason?: string | null;
   /**
    * Location-sharing opt-in (Phase D). Defaults to false; the driver
    * turns it on explicitly in the driver view and can turn it off at
@@ -211,6 +263,80 @@ export interface Driver {
 export interface OrderItem {
   description: string;
   quantity: number;
+}
+
+/**
+ * Canonical outcome reason codes (Wave 1, G-10 / BR-031). Closed
+ * enum: a failed/returned/cancelled transition records exactly one
+ * of these plus an optional free-text note. The list is a starting
+ * catalogue pending owner approval (SPEC Q-008); adding a code is a
+ * spec change, not a data change.
+ */
+export const ORDER_REASON_CODES = [
+  "customer_unavailable",
+  "customer_no_answer",
+  "customer_refused",
+  "customer_cancelled",
+  "address_incorrect",
+  "address_incomplete",
+  "access_blocked",
+  "payment_refused",
+  "payment_issue",
+  "damaged_goods",
+  "wrong_item",
+  "out_of_stock",
+  "duplicate_order",
+  "merchant_cancelled",
+  "merchant_recall",
+  "vehicle_issue",
+  "weather",
+  "other",
+] as const;
+
+export type OrderReasonCode = (typeof ORDER_REASON_CODES)[number];
+
+/** Which codes are meaningful for each outcome status. */
+export const REASON_CODES_BY_STATUS: Record<
+  "failed" | "returned" | "cancelled",
+  readonly OrderReasonCode[]
+> = {
+  failed: [
+    "customer_unavailable",
+    "customer_no_answer",
+    "address_incorrect",
+    "address_incomplete",
+    "access_blocked",
+    "payment_refused",
+    "vehicle_issue",
+    "weather",
+    "other",
+  ],
+  returned: [
+    "customer_refused",
+    "customer_unavailable",
+    "address_incorrect",
+    "payment_refused",
+    "damaged_goods",
+    "wrong_item",
+    "merchant_recall",
+    "other",
+  ],
+  cancelled: [
+    "customer_cancelled",
+    "merchant_cancelled",
+    "duplicate_order",
+    "out_of_stock",
+    "payment_issue",
+    "address_incorrect",
+    "other",
+  ],
+};
+
+export function isOrderReasonCode(value: unknown): value is OrderReasonCode {
+  return (
+    typeof value === "string" &&
+    (ORDER_REASON_CODES as readonly string[]).includes(value)
+  );
 }
 
 export interface Order {
@@ -238,14 +364,59 @@ export interface Order {
   /** Unguessable token for the public customer tracking page. */
   trackingToken: string;
   /**
-   * SHA-256 hash of the customer confirmation code. The plaintext code
-   * is only ever sent to the customer (via the notification outbox);
-   * it is never stored on the order.
+   * Salted scrypt hash of the customer confirmation code, encoded
+   * scrypt$N$r$p$salt$hash (Wave 1, G-08). Pre-Wave-1 orders carry a
+   * legacy unsalted SHA-256 hex hash; it still verifies once and is
+   * upgraded to scrypt on success (or invalidated by a manager
+   * reset). The plaintext code is only ever sent to the customer
+   * (via the notification outbox); it is never stored on the order.
    */
   confirmationCodeHash: string;
+  /**
+   * Failed confirmation-code attempts (G-08). At the cap the code
+   * proof locks (photo proof stays allowed) until a manager resets
+   * the code. Absent on older records = 0.
+   */
+  confirmationCodeAttempts?: number;
+  /** When code proof locked after too many failures, else null. */
+  confirmationCodeLockedAt?: string | null;
+  /**
+   * Failed delivery attempts so far (G-10). Absent on older records;
+   * the service also derives it from failed status events, so the
+   * larger of the two wins.
+   */
+  deliveryAttempts?: number;
+  /**
+   * One manager-approved retry beyond the attempt cap (G-10).
+   * Consumed by the next failed -> in_transit transition.
+   */
+  retryOverrideApprovedBy?: string | null;
+  retryOverrideApprovedAt?: string | null;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One field-level change inside an OrderChange record. */
+export interface OrderFieldChange {
+  field: string;
+  from: unknown;
+  to: unknown;
+}
+
+/**
+ * Append-only order edit log (G-10 / BR-018): who changed which
+ * fields from what to what, and when. Edits never rewrite history;
+ * the status-event timeline stays the lifecycle record.
+ */
+export interface OrderChange {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  actorId: string;
+  changes: OrderFieldChange[];
+  note: string | null;
+  at: string;
 }
 
 /** Append-only audit record of every order status change. */
@@ -257,10 +428,30 @@ export interface OrderStatusEvent {
   toStatus: OrderStatus;
   actorId: string;
   note: string | null;
+  /**
+   * Canonical reason code for failed/returned/cancelled (G-10);
+   * null/absent for other transitions and pre-Wave-1 events.
+   */
+  reasonCode?: OrderReasonCode | null;
   at: string;
 }
 
 export type ProofType = "confirmation_code" | "photo";
+
+/**
+ * The only photo reference the domain accepts as delivery proof
+ * (Wave 1, G-09): a photo the API layer validated, stripped of
+ * EXIF/metadata, and stored under its content hash. A bare or
+ * external reference (a URL, a made-up string) is not proof.
+ */
+export const STORED_PROOF_PHOTO_REF_PATTERN =
+  /^proofs\/[a-f0-9]{64}\.(jpg|png|webp)$/;
+
+export function isStoredProofPhotoRef(value: unknown): value is string {
+  return (
+    typeof value === "string" && STORED_PROOF_PHOTO_REF_PATTERN.test(value)
+  );
+}
 
 /** Proof that an order was handed to the customer. Append-only. */
 export interface ProofOfDelivery {
@@ -329,10 +520,17 @@ export interface DriverLocation {
   at: string;
 }
 
+export type HandoverAckStatus = "pending" | "acknowledged" | "disputed";
+
 /**
- * Cash a driver hands back to the merchant. Append-only: a mistake is
- * corrected by a new record, never by editing or deleting. Recorded
- * by the merchant manager who received the cash.
+ * Cash a driver hands back to the merchant. Append-only in amount:
+ * a mistake is corrected by a CashAdjustment, never by editing or
+ * deleting. Recorded by the merchant manager who received the cash.
+ *
+ * Wave 1 (G-04): the driver acknowledges or disputes the recorded
+ * handover. Only the ack fields below ever change after creation,
+ * and every change is audit-logged; amount/driver/at are immutable.
+ * Absent ackStatus on pre-Wave-1 records means "pending".
  */
 export interface CodHandover {
   id: string;
@@ -341,6 +539,110 @@ export interface CodHandover {
   amountMinor: number;
   recordedBy: string;
   note: string | null;
+  at: string;
+  ackStatus?: HandoverAckStatus;
+  acknowledgedAt?: string | null;
+  /** Driver's user id who acknowledged. */
+  acknowledgedBy?: string | null;
+  disputeReason?: string | null;
+  disputedAt?: string | null;
+  /** Manager's resolution note; resolving sets ackStatus acknowledged. */
+  disputeResolutionNote?: string | null;
+  disputeResolvedAt?: string | null;
+  disputeResolvedBy?: string | null;
+}
+
+export function handoverAckStatus(handover: CodHandover): HandoverAckStatus {
+  return handover.ackStatus === "acknowledged" ||
+    handover.ackStatus === "disputed"
+    ? handover.ackStatus
+    : "pending";
+}
+
+export type CashAdjustmentKind =
+  | "discrepancy_shortage"
+  | "discrepancy_overage"
+  | "reversal"
+  | "correction";
+
+/**
+ * Append-only cash discrepancy / reversal / correction ledger
+ * (Wave 1, G-01 / BR-034). History is never edited: a wrong or
+ * mismatched cash record is offset by one of these, recorded by a
+ * merchant manager (recording IS the approval in this wave; a
+ * two-person approve flow is an owner decision).
+ *
+ * `amountMinor` is the SIGNED effect on the driver's outstanding
+ * cash (collected - handed over + adjustments):
+ * - discrepancy_shortage: cash missing at handover, written off
+ *   against the driver balance -> negative.
+ * - discrepancy_overage: extra cash in the driver's hands beyond
+ *   recorded collections -> positive (a later handover clears it).
+ * - reversal: undoes (part of) a recorded handover -> positive;
+ *   handoverId is required and total reversals against a handover
+ *   can never exceed its amount.
+ * - correction: recording-error fix, sign as supplied.
+ * `magnitudeMinor` is the absolute value for display.
+ */
+export interface CashAdjustment {
+  id: string;
+  merchantId: string;
+  driverId: string;
+  kind: CashAdjustmentKind;
+  /** Signed effect on driver outstanding, integer minor units. */
+  amountMinor: number;
+  magnitudeMinor: number;
+  /** Required human reason; an adjustment without one is rejected. */
+  reason: string;
+  note: string | null;
+  /** Referenced handover (required for reversal), else null. */
+  handoverId: string | null;
+  /** Referenced COD collection, else null. */
+  collectionId: string | null;
+  /** Manager who recorded (= approved) the adjustment. */
+  recordedBy: string;
+  status: "approved";
+  at: string;
+}
+
+/**
+ * Later collection of a partial-COD customer debt (G-03 / BR-030).
+ * Recorded by a manager in both cases:
+ * - collectedBy "driver": the driver physically took the cash, so
+ *   it increases that driver's cash-in-hand (outstanding) exactly
+ *   like a delivery collection.
+ * - collectedBy "manager": the customer paid the merchant directly;
+ *   the debt falls but no driver's cash-in-hand changes.
+ * Append-only; over-collection beyond the remaining debt is rejected.
+ */
+export interface DebtCollection {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  /** Original partial CodCollection this debt came from. */
+  collectionId: string;
+  collectedBy: "driver" | "manager";
+  /** Collecting driver when collectedBy is "driver", else null. */
+  driverId: string | null;
+  /** Manager who recorded the collection. */
+  recordedBy: string;
+  amountMinor: number;
+  note: string | null;
+  at: string;
+}
+
+/**
+ * Manager write-off of (part of) a customer debt (G-03). Append-only
+ * with a required reason; never exceeds the remaining debt.
+ */
+export interface DebtWriteOff {
+  id: string;
+  merchantId: string;
+  orderId: string;
+  collectionId: string;
+  amountMinor: number;
+  reason: string;
+  recordedBy: string;
   at: string;
 }
 
@@ -358,6 +660,8 @@ export interface OrderReturn {
   driverId: string | null;
   reportedBy: string;
   reason: string;
+  /** Canonical reason code (G-10); absent on pre-Wave-1 returns. */
+  reasonCode?: OrderReasonCode | null;
   conditionNote: string | null;
   status: ReturnStatus;
   createdAt: string;
@@ -369,6 +673,23 @@ export type AuditAction =
   | "cod_collected"
   | "cod_handed_over"
   | "return_confirmed"
+  // Wave 1 money/data core.
+  | "cash_adjustment_recorded"
+  | "debt_collected"
+  | "debt_written_off"
+  | "handover_acknowledged"
+  | "handover_disputed"
+  | "handover_dispute_resolved"
+  | "order_edited"
+  | "delivery_retry_approved"
+  | "user_disabled"
+  | "user_enabled"
+  | "user_role_changed"
+  | "driver_disabled"
+  | "driver_enabled"
+  // Wave 1 security/field (G-08): code reset + tracking rotation.
+  | "confirmation_code_reset"
+  | "tracking_token_rotated"
   // Integrations: API keys and webhooks.
   | "api_key_created"
   | "api_key_revoked"
